@@ -10,4 +10,5 @@
 
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-exec python "$here/run.py" "$@"
+root="$(cd -- "$here/../../../.." && pwd)"
+exec "$root/.venv/bin/python" -s "$here/run.py" "$@"

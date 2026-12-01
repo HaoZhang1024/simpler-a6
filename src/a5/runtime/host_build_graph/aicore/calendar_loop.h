@@ -11,6 +11,24 @@
 
 #pragma once
 
+inline __aicore__ uint32_t percounter_calendar_gm_add(__gm__ volatile uint32_t &word, uint32_t count) {
+    return percounter_scalar_memory_result(ProfilePhase::AtomicFetchAdd, [&]() __aicore__ {
+#if defined(__CCE_AICORE__)
+        return atomicAdd(const_cast<__gm__ uint32_t *>(&word), count);
+#else
+        return __atomic_fetch_add(&word, count, __ATOMIC_ACQ_REL);
+#endif
+    });
+}
+
+inline __aicore__ uint32_t percounter_calendar_read(__gm__ volatile uint32_t &word) {
+    if constexpr (CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_ATOMIC)
+        return percounter_calendar_gm_add(word, 0);
+    if constexpr (CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_LDDEV)
+        return percounter_gm_read(word);
+    return percounter_soc_sram_read(word);
+}
+
 template <typename T>
 inline __aicore__ const __gm__ T *
 percounter_calendar_table(const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint64_t count) {
@@ -71,7 +89,7 @@ inline __aicore__ bool percounter_calendar_wait_threshold(
     return percounter_calendar_wait(
         cfg,
         [&]() __aicore__ {
-            const uint32_t observed = percounter_soc_sram_read(*counter) & CALENDAR_COUNT_MASK;
+            const uint32_t observed = percounter_calendar_read(*counter) & CALENDAR_COUNT_MASK;
             if (observed >= target) return true;
             const uint32_t remaining = target - observed;
             // A large distance to the last credit can tolerate a longer retry
@@ -84,7 +102,13 @@ inline __aicore__ bool percounter_calendar_wait_threshold(
 }
 
 inline __aicore__ void percounter_calendar_add(uint64_t address) {
-    if (address != 0) percounter_soc_sram_increment(address);
+    if (address == 0) return;
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        auto *word = reinterpret_cast<__gm__ volatile uint32_t *>(address);
+        (void)percounter_calendar_gm_add(*word, 1);
+    } else {
+        percounter_soc_sram_increment(address);
+    }
 }
 
 #if !defined(SIMPLER_PLATFORM_A6)
@@ -273,7 +297,7 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
     const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
     auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
     if (tag == CALENDAR_WAIT_NOTIFY)
-        return (percounter_soc_sram_read(*counter) & CALENDAR_COUNT_MASK) >= target ? CompletionPollState::READY :
+        return (percounter_calendar_read(*counter) & CALENDAR_COUNT_MASK) >= target ? CompletionPollState::READY :
                                                                                       CompletionPollState::PENDING;
     const uint32_t task = static_cast<uint32_t>(target >> 32);
     const uint32_t bit_index = static_cast<uint8_t>(target >> 24);
@@ -281,7 +305,7 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, task, bit_index);
         return CompletionPollState::FAILED;
     }
-    const uint32_t word = percounter_soc_sram_read(*counter);
+    const uint32_t word = percounter_calendar_read(*counter);
     const uint32_t observed = word & CALENDAR_COUNT_MASK;
     const uint32_t required = static_cast<uint32_t>(target) & CALENDAR_COUNT_MASK;
     if (observed >= required) return CompletionPollState::READY;
@@ -306,7 +330,7 @@ inline __aicore__ bool percounter_calendar_wait_list(
             if (!percounter_calendar_wait(
                     cfg,
                     [&]() __aicore__ {
-                        return (percounter_soc_sram_read(*notify) & CALENDAR_COUNT_MASK) >= target;
+                        return (percounter_calendar_read(*notify) & CALENDAR_COUNT_MASK) >= target;
                     },
                     retry_cycles
                 ))
@@ -353,7 +377,7 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_fused_fanin(
     uint32_t *remaining = nullptr
 ) {
     auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(address);
-    const uint32_t word = percounter_soc_sram_read(*counter);
+    const uint32_t word = percounter_calendar_read(*counter);
     const uint32_t observed = word & CALENDAR_COUNT_MASK;
     if (observed >= target) return CompletionPollState::READY;
     const bool has_defer = (word & bit) != 0;
@@ -427,7 +451,7 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
         uint64_t cursors[CALENDAR_FANIN_TASKS_PER_LANE]{};
         uint32_t pending = (1U << count) - 1;
         bool failed = false;
-        const uint64_t add = percounter_soc_sram_add_address(address);
+        const uint64_t add = CALENDAR_COMPLETION_IN_GM ? address : percounter_soc_sram_add_address(address);
         const auto *assigned = waits + 1 + begin;
         if (!percounter_calendar_wait(
                 cfg,
@@ -749,7 +773,7 @@ inline __aicore__ bool percounter_calendar_wait_cluster_input(
                 if (++attempts % interval != 0) return false;
                 if constexpr (Summarized) {
                     // A follower has no assigned producer to service.
-                    return (percounter_soc_sram_read(*summary) & CALENDAR_COUNT_MASK) >= threshold;
+                    return (percounter_calendar_read(*summary) & CALENDAR_COUNT_MASK) >= threshold;
                 } else {
                     const auto state = percounter_calendar_poll_completion(cfg, command, target, &cursor);
                     failed = state == CompletionPollState::FAILED;
@@ -991,7 +1015,7 @@ inline __aicore__ bool percounter_send_spmd_return_hint(
             if ((tag != CALENDAR_WAIT_NOTIFY && tag != CALENDAR_WAIT_DEFER) || address == 0 || target == 0)
                 return false;
             auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(address);
-            if ((percounter_soc_sram_read(*counter) & CALENDAR_COUNT_MASK) < target) return true;
+            if ((percounter_calendar_read(*counter) & CALENDAR_COUNT_MASK) < target) return true;
         }
     }
     if (count > 1)
@@ -1288,6 +1312,12 @@ inline __aicore__ bool percounter_calendar_execute_range(
 }
 
 inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t offset, uint64_t image_bytes) {
+#if defined(SIMPLER_PLATFORM_A6)
+    if (cfg.control->completion_counter_mode != CALENDAR_COUNTER_MODE) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return;
+    }
+#endif
     if (cfg.aiv_per_cluster != PLATFORM_AIV_CORES_PER_BLOCKDIM || offset < sizeof(PercounterControl) ||
         offset % alignof(CalendarRangeHeader) != 0 || offset > image_bytes ||
         image_bytes - offset < sizeof(CalendarRangeHeader)) {

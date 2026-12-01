@@ -234,6 +234,12 @@ inline int publish_calendar_state(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        if (!graph.invocations.empty()) {
+            LOG_ERROR("A6 calendar: GM completion experiment requires synchronous task rows");
+            return false;
+        }
+    }
     std::vector<int32_t> edges;
     std::vector<size_t> edge_begin(task_count, 0);
     uint64_t mix_task_count = 0;
@@ -467,6 +473,14 @@ inline int publish_calendar_state(
         allocation_size = dump_offset + dump.layout.total_size;
     }
     const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
+    uint64_t gm_counters_offset = 0;
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        const uint64_t counter_bytes = uint64_t{calendar_header.notify_slots_count} * sizeof(CalendarGmCounter);
+        if (!scheduler_layout_reserve(&allocation_size, counter_bytes, alignof(CalendarGmCounter), &gm_counters_offset)) {
+            LOG_ERROR("A6 calendar: GM completion counter allocation overflow");
+            return false;
+        }
+    }
     void *device_state = nullptr;
     void *host_base = nullptr;
     if (api->acquire_scheduler_state_storage(
@@ -481,7 +495,7 @@ inline int publish_calendar_state(
     SchedulerDoneNotifications notifications{};
     // The last SET slot is a run-wide lifecycle word. Keep it out of the
     // calendar slot table: lanes sample the previous generation before discovery.
-    const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
+    const size_t requested = CALENDAR_COMPLETION_IN_GM ? 1 : static_cast<size_t>(calendar_header.notify_slots_count) + 1;
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
     if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
@@ -521,6 +535,12 @@ inline int publish_calendar_state(
 #endif
     const uint64_t lifecycle_notify = notifications.addresses.back();
     notifications.addresses.pop_back();
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        if (allocation_size > UINT64_MAX - device_base) return false;
+        notifications.addresses.reserve(calendar_header.notify_slots_count);
+        for (uint32_t slot = 0; slot < calendar_header.notify_slots_count; ++slot)
+            notifications.addresses.push_back(device_base + gm_counters_offset + uint64_t{slot} * sizeof(CalendarGmCounter));
+    }
 
     ExternalAddresses external{};
     external.graph_storage = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) + device_segments.storage;
@@ -607,14 +627,22 @@ inline int publish_calendar_state(
             );
         }
         if (!bind_range_calendar(calendar, device_base, layout, host_base, notifications.addresses)) {
-            LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
+            LOG_ERROR("calendar: failed to bind completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
 #if defined(SIMPLER_PLATFORM_A6)
-        LOG_INFO(
-            "A6 calendar: CntNotify bind add_offset=0x%" PRIx64 " slots=%zu expected=%zu",
-            SOC_SRAM_ADD_OFFSET, notifications.addresses.size() + 1, requested
-        );
+        if constexpr (CALENDAR_COMPLETION_IN_GM) {
+            constexpr const char *mode = CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_ATOMIC ? "gm-atomic" : "gm-lddev";
+            LOG_INFO(
+                "A6 calendar: GM completion bind mode=%s slots=%zu expected=%u", mode, notifications.addresses.size(),
+                calendar_header.notify_slots_count
+            );
+        } else {
+            LOG_INFO(
+                "A6 calendar: CntNotify bind add_offset=0x%" PRIx64 " slots=%zu expected=%zu",
+                SOC_SRAM_ADD_OFFSET, notifications.addresses.size() + 1, requested
+            );
+        }
 #endif
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);

@@ -903,8 +903,14 @@ inline bool build_range_calendar(
     return true;
 }
 
+inline uint64_t calendar_counter_add_command(uint64_t address) {
+    if constexpr (CALENDAR_COMPLETION_IN_GM)
+        return address % alignof(CalendarGmCounter) == 0 ? address : 0;
+    return a5_soc_sram_add_address(address);
+}
+
 inline uint64_t range_add_command(const PercounterCounter &counter) {
-    return a5_soc_sram_add_address(counter.completion_notify_address);
+    return calendar_counter_add_command(counter.completion_notify_address);
 }
 
 inline CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task) {
@@ -925,7 +931,7 @@ inline bool bind_range_calendar(
     if (image.completion.tasks.size() != layout.task_count || notifications.size() != header.notify_slots_count)
         return false;
     for (size_t i = 0; i < notifications.size(); ++i) {
-        if (a5_soc_sram_add_address(notifications[i]) == 0) return false;
+        if (calendar_counter_add_command(notifications[i]) == 0) return false;
         image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
     }
     auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
@@ -984,7 +990,7 @@ inline bool bind_range_calendar(
         } else if (end.slot != UINT32_MAX) {
             const uint64_t set = notifications[first_phase_slot + end.slot];
             phase_waits[phase] = {set | CALENDAR_WAIT_NOTIFY, end.contributors};
-            phase_add[phase] = a5_soc_sram_add_address(set);
+            phase_add[phase] = calendar_counter_add_command(set);
         }
     }
     for (const auto &patch : image.waits) {

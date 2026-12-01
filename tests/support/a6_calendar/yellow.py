@@ -22,14 +22,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
-GM_REPO = "https://github.com/mihudaner/simpler-a6.git"
-GM_LDDEV = "2f3053ca09bbaa46bd92ca1ffd00f6af5c676293"
+GM_BACKENDS = ("gm-lddev", "gm-atomic")
 REUSABLE_RESULTS = {
     "gm": "summary.json",
-    "gm_source": "source/.git/HEAD",
-    "gm_build": "bundle/prepared.json",
     "gm_live": "capture/summary.json",
-    "probe_build": "bin/cntnotify_probe",
     "board": "device.json",
     "inc": "probe.json",
 }
@@ -96,7 +92,7 @@ def execute(batch, state, key, make_command, *, result=None, summarize=None, std
 
 def gm_values(report):
     trace = report["representative_trace"]
-    return {"source": report["evidence"], "L0_L2_means_us": report["averages_us"],
+    return {"source": "prior_reported_measurements", "L0_L2_means_us": report["averages_us"],
             "run9_worker_us": trace["worker_wall_us"], "run9_gaps_us": trace["handoff_us"]}
 
 
@@ -120,21 +116,44 @@ def register_hscb(state, references):
 
 def chain_values(report):
     capture = report["L2"]["captures"][0]
-    return {"bind_slots": report["L0"]["cntnotify_bind_slots"], "L0": report["L0"]["timing"],
+    return {"bind_slots": report["L0"]["counter_bind_slots"], "L0": report["L0"]["timing"],
             "executions": capture["executions"], "handoff_us": capture["handoff_us"],
-            "t3_to_t4": capture["t3_to_t4"]}
+            "t3_to_t4": capture["t3_to_t4"], "placement_sha256": capture["placement_sha256"]}
 
 
 def live_gm_values(report):
     traces = report["L2"]["worker_traces"]
     return {
-        "source": report["evidence"],
+        "source": "prior_device_measurement",
         "version": report["runtime_commit"],
         "callable": report["callable_sha256"],
         "L0_aicore_us": report["L0"]["aicore_us_mean"],
         "L0_device_us": report["L0"]["device_us_mean"],
         "L2_t3_to_t4_us": {key: value["handoff_us"]["t3->t4"] for key, value in traces.items()},
     }
+
+
+def current_gm_values(report, baseline):
+    gm = report["L0"]
+    cnt = baseline["L0"]
+    for field in ("device", "callable_sha256"):
+        if gm[field] != cnt[field]:
+            raise ValueError(f"current GM and CntNotify differ on {field}")
+    for field in ("revision", "runtime_source_sha256", "pto_isa_pin"):
+        if gm["provenance"][field] != cnt["provenance"][field]:
+            raise ValueError(f"current GM and CntNotify differ on {field}")
+    values = chain_values(report)
+    values["backend"] = gm["provenance"]["backend"]
+    values["source"] = "current_checkout"
+    values["version"] = gm["provenance"]["revision"]
+    values["callable_sha256"] = gm["callable_sha256"]
+    values["cntnotify_aicore_us"] = cnt["timing"]["aicore_us"]["mean"]
+    values["gm_minus_cntnotify_aicore_us"] = gm["timing"]["aicore_us"]["mean"] - values["cntnotify_aicore_us"]
+    cnt_capture = baseline["L2"]["captures"][0]
+    values["cntnotify_l2_placement_sha256"] = cnt_capture["placement_sha256"]
+    values["same_l2_placement"] = values["placement_sha256"] == cnt_capture["placement_sha256"]
+    values["comparison_scope"] = "same_observed_l2_placement" if values["same_l2_placement"] else "unpaired_placement"
+    return values
 
 
 def swa_values(report):
@@ -146,22 +165,16 @@ def swa_values(report):
 
 def reusable_values(key, result, device):
     """Validate the independent observation before marking it successful in a new batch."""
-    if key in ("gm_source", "probe_build"):
-        return None
     report = read_json(result)
     if key == "gm":
         if report["evidence"] != "historical_reported_averages":
             raise ValueError("expected the historical GM report")
         return gm_values(report)
-    if key == "gm_build":
-        if report["variant"] != "lddev" or report["runtime_commit"] != GM_LDDEV:
-            raise ValueError("expected the pinned ld_dev GM package")
-        return None
     if report["device"] != device:
         raise ValueError("recorded device differs")
     if key == "gm_live":
-        if report["evidence"] != "new_device_run" or report["variant"] != "lddev" or report["runtime_commit"] != GM_LDDEV:
-            raise ValueError("expected a fresh result from the pinned ld_dev GM runtime")
+        if report["evidence"] != "new_device_run" or report["variant"] != "lddev":
+            raise ValueError("expected the prior ld_dev GM result")
         return live_gm_values(report)
     if report["passed"] is not True:
         raise ValueError("device check did not pass")
@@ -220,10 +233,6 @@ def resume_batch(batch, source, revision, pto_pin, selected_device):
         check=False,
     ).returncode == 0
     allowed = {"gm"}
-    if same_host:
-        allowed.update(("gm_source", "gm_build"))
-        if probe_unchanged:
-            allowed.add("probe_build")
     if same_device:
         allowed.update(("gm_live", "board"))
         if probe_unchanged:
@@ -239,7 +248,6 @@ def resume_batch(batch, source, revision, pto_pin, selected_device):
         "revision": revision,
         "pto_isa_pin": pto_pin,
         "steps": steps,
-        "fresh_gm": old.get("fresh_gm", True),
         "hscb": old.get("hscb", {"status": "awaiting_yellow_return"}),
         "resume": {
             "source_batch": os.path.relpath(source, batch),
@@ -250,16 +258,13 @@ def resume_batch(batch, source, revision, pto_pin, selected_device):
     }
     if same_device:
         state.update(device=old_device, device_host=host)
-    checkout = old.get("gm_checkout")
-    if same_host and checkout and Path(checkout).is_dir():
-        state["gm_checkout"] = checkout
     return state
 
 
 def dispatch(args, state):
     batch = args.output
     run = partial(execute, batch, state)
-    py = sys.executable
+    py = REPO / ".venv/bin/python"
 
     def probe_build():
         return run("probe_build", lambda d: ["bash", HERE / "cnt_probe/build.sh", REPO / "build/pto-isa", d / "bin"],
@@ -276,34 +281,27 @@ def dispatch(args, state):
 
     if args.probe:
         return done("inc") or (probe_build() and inc())
-    gm_ok = run("gm", lambda d: ["bash", HERE / "gm/run.sh", "reported", d], result="summary.json", summarize=gm_values)
-    fresh_gm = state["fresh_gm"]
-    gm_live_done = done("gm_live")
-    gm_built = True
-    if fresh_gm and not gm_live_done and not done("gm_build"):
-        gm_source = state.get("gm_checkout")
-        if not gm_source:
-            # Fetch the measured revision into a dedicated checkout. Never switch the operator's working branch.
-            source_ok = run("gm_source", lambda d: [
-                "bash", "-ec", 'git init -q "$1"; GIT_TERMINAL_PROMPT=0 git -C "$1" fetch -q --depth=1 "$2" "$3"; '
-                'git -C "$1" checkout -q --detach FETCH_HEAD',
-                "fetch-007", d / "source", GM_REPO, GM_LDDEV,
-            ], result="source/.git/HEAD")
-            if source_ok:
-                gm_source = batch / state["steps"]["gm_source"]["directory"] / "source"
-        gm_built = bool(gm_source) and run("gm_build", lambda d: [
-            "bash", HERE / "gm/run.sh", "prepare", "lddev", d / "bundle", gm_source
-        ], result="bundle/prepared.json")
     artifacts = REPO / "build/lib/a6/onboard/host_build_graph"
-    if not all((artifacts / f).is_file() for f in ("libhost_runtime.so", "aicore_kernel.o", "libaicpu_kernel.so")):
+    if not (REPO / "build/a6-runtime.json").is_file() or not all(
+        (artifacts / f).is_file() for f in ("libhost_runtime.so", "aicore_kernel.o", "libaicpu_kernel.so")
+    ):
         state["steps"].pop("runtime", None)
     built = run("runtime", lambda _: ["bash", HERE / "build_a6.sh"])
+    comparison = state.get("gm_comparison")
+    gm_built = True
+    if comparison:
+        manifest = REPO / "build/a6-comparison" / comparison / "a6-runtime.json"
+        if not manifest.is_file():
+            state["steps"].pop("gm_compare_build", None)
+        gm_built = built and run("gm_compare_build", lambda _: [
+            "bash", HERE / "gm/run.sh", "prepare", comparison
+        ])
     probe_built = (done("board") and done("inc")) or probe_build()
     swa_built = built and run("swa_build", lambda d: [
         py, HERE / "swa/prepare.py", "--pto-isa", REPO / "build/pto-isa", "--build-dir", d / "bundle"
     ], result="bundle/build.json")
     if args.action == "prepare":
-        return all((gm_ok, gm_built, built, swa_built, probe_built))
+        return all((gm_built, built, swa_built, probe_built))
 
     if not probe_built:
         return False
@@ -312,12 +310,6 @@ def dispatch(args, state):
         if not run("board", lambda _: [probe, str(args.device), "--identify"],
                    result="device.json", summarize=dict, stdout_json=True):
             return False
-    gm_live_ok = True
-    if fresh_gm and gm_built and not gm_live_done:
-        prepared = batch / state["steps"]["gm_build"]["directory"] / "bundle"
-        gm_live_ok = run("gm_live", lambda d: [
-            "bash", HERE / "gm/run.sh", "collect", str(args.device), prepared, d / "capture"
-        ], result="capture/summary.json", summarize=live_gm_values)
     inc_ok = inc()
     chain_ok = inc_ok and built and run("chain", lambda d: [
         "bash", HERE / "run_full_wave.sh", str(args.device), d / "capture"
@@ -329,7 +321,14 @@ def dispatch(args, state):
         ], result="capture/summary.json", summarize=swa_values)
     else:
         swa_ok = False
-    return all((gm_ok, gm_built, gm_live_ok, chain_ok, swa_ok))
+    gm_ok = not comparison
+    if comparison and gm_built and chain_ok:
+        baseline_dir = batch / state["steps"]["chain"]["directory"]
+        baseline = read_json(baseline_dir / "capture/summary.json")
+        gm_ok = run("gm_compare", lambda d: [
+            "bash", HERE / "gm/run.sh", "collect", comparison, str(args.device), d / "capture"
+        ], result="capture/summary.json", summarize=lambda report: current_gm_values(report, baseline))
+    return all((gm_ok, chain_ok, swa_ok))
 
 
 def main():
@@ -339,15 +338,16 @@ def main():
     parser.add_argument("--device", type=int)
     parser.add_argument("--resume-from", type=Path, help="Import completed independent evidence into a new batch")
     parser.add_argument("--result", action="append", default=[], help="Existing HSCB report, trace file, or internal link")
-    gm_option = parser.add_mutually_exclusive_group()
-    gm_option.add_argument("--gm-checkout", type=Path, help="Reuse a local 007 source checkout")
-    gm_option.add_argument("--gm-archive-only", action="store_true", help="Use the reported GM evidence without a fresh run")
+    parser.add_argument(
+        "--compare-gm", nargs="?", const="gm-lddev", choices=GM_BACKENDS,
+        help="Opt in to an additional six-stage run with a GM backend built from this checkout",
+    )
     parser.add_argument("--probe", action="store_true", help="Run only the isolated CntNotify control on device")
     args = parser.parse_args()
     if (args.action == "hscb") != bool(args.result):
         parser.error("Use hscb with one or more --result references")
-    if args.action == "hscb" and (args.gm_checkout or args.gm_archive_only or args.resume_from):
-        parser.error("GM options and --resume-from apply to prepare or run")
+    if args.action == "hscb" and (args.compare_gm or args.resume_from):
+        parser.error("--compare-gm and --resume-from apply to prepare or run")
     if args.action == "run":
         if args.device is None or args.device < 0 or os.getenv("TASK_DEVICE", str(args.device)) != str(args.device):
             parser.error("run requires the allocated logical A6 --device")
@@ -400,18 +400,10 @@ def main():
                 parser.error("Use a new batch directory on a different device host")
             state["device_host"] = socket.gethostname()
             state["device"] = args.device
-        if args.gm_archive_only:
-            state["fresh_gm"] = False
-        else:
-            state.setdefault("fresh_gm", True)
-        if args.gm_checkout:
-            source = args.gm_checkout.resolve()
-            if not source.is_dir():
-                parser.error("--gm-checkout must be a local copy of the 007 source")
-            if state.get("gm_checkout", str(source)) != str(source):
-                parser.error("Use a new batch directory for a different 007 checkout")
-            state["gm_checkout"] = str(source)
-            state["fresh_gm"] = True
+        if args.compare_gm:
+            if state.get("gm_comparison", args.compare_gm) != args.compare_gm:
+                parser.error("Use a new batch to select a different GM comparison backend")
+            state["gm_comparison"] = args.compare_gm
         feedback(args.output, state)
         success = dispatch(args, state)
     print(f"Feedback: {state_file}")

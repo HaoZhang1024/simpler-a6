@@ -36,6 +36,25 @@
 
 namespace simpler::percounter {
 
+inline constexpr uint64_t CALENDAR_COUNTER_CNTNOTIFY = 0;
+inline constexpr uint64_t CALENDAR_COUNTER_GM_LDDEV = 1;
+inline constexpr uint64_t CALENDAR_COUNTER_GM_ATOMIC = 2;
+#if defined(SIMPLER_A6_GM_COUNTER_LOAD)
+#if !defined(SIMPLER_PLATFORM_A6)
+#error "GM completion counters require A6"
+#endif
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = SIMPLER_A6_GM_COUNTER_LOAD;
+static_assert(CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_LDDEV || CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_ATOMIC);
+#else
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = CALENDAR_COUNTER_CNTNOTIFY;
+#endif
+inline constexpr bool CALENDAR_COMPLETION_IN_GM = CALENDAR_COUNTER_MODE != CALENDAR_COUNTER_CNTNOTIFY;
+
+struct alignas(64) CalendarGmCounter {
+    uint32_t value;
+};
+static_assert(sizeof(CalendarGmCounter) == 64);
+
 struct PercounterMixSignal {
     volatile uint32_t arrive[PLATFORM_CORES_PER_BLOCKDIM];
     volatile uint32_t release[PLATFORM_CORES_PER_BLOCKDIM];
@@ -221,6 +240,8 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error_claim;
     uint64_t lane_error_task;
     uint64_t lane_error_detail;
+    // This word occupies padding before async_registered. The callable ABI is unchanged.
+    uint64_t completion_counter_mode;
 
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.

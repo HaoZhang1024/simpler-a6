@@ -134,11 +134,19 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
     struct alignas(128) Sector {
         std::array<uint8_t, 128> bytes{};
     };
-    const auto total = layout.total_size + image.bytes.size();
+    const auto header = image.load<CalendarRangeHeader>(0);
+    uint64_t total = layout.total_size + image.bytes.size();
+    uint64_t gm_offset = 0;
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        ASSERT_TRUE(scheduler_layout_reserve(
+            &total, header.notify_slots_count * sizeof(CalendarGmCounter), alignof(CalendarGmCounter), &gm_offset
+        ));
+    }
     std::vector<Sector> region((total + sizeof(Sector) - 1) / sizeof(Sector));
     void *base = region.data();
     ASSERT_TRUE(build_tables(tasks, layout, base, {0, tasks.size()}, {}));
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
+    EXPECT_EQ(control->completion_counter_mode, CALENDAR_COUNTER_MODE);
     control->calendar_offset = layout.total_size - layout.control_offset;
     control->image_bytes = total;
     control->cluster_count = 1;
@@ -154,16 +162,25 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
     counters[2].function_addresses[1] = reinterpret_cast<uint64_t>(&kernel<3>);
     for (size_t i = 0; i < tasks.size(); ++i)
         counters[i].arguments_address = reinterpret_cast<uint64_t>(&args);
-    const auto header = image.load<CalendarRangeHeader>(0);
-    std::vector<Sector> notifications(header.notify_slots_count);
+    std::vector<Sector> notifications(CALENDAR_COMPLETION_IN_GM ? 0 : header.notify_slots_count);
     std::vector<uint64_t> addresses;
-    for (auto &word : notifications)
-        addresses.push_back(reinterpret_cast<uint64_t>(word.bytes.data()));
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        auto *slots = region_at<CalendarGmCounter>(base, gm_offset);
+        for (uint32_t i = 0; i < header.notify_slots_count; ++i)
+            addresses.push_back(reinterpret_cast<uint64_t>(slots + i));
+        auto bad_addresses = addresses;
+        ASSERT_FALSE(bad_addresses.empty());
+        ++bad_addresses.front();
+        EXPECT_FALSE(bind_range_calendar(image, reinterpret_cast<uint64_t>(base), layout, base, bad_addresses));
+    } else {
+        for (auto &word : notifications)
+            addresses.push_back(reinterpret_cast<uint64_t>(word.bytes.data()));
+    }
     ASSERT_TRUE(bind_range_calendar(image, reinterpret_cast<uint64_t>(base), layout, base, addresses));
     for (const auto &patch : image.dispatches) {
         const auto dispatch = image.load<CalendarDispatch>(patch.offset);
         const auto set = counters[patch.global_task].completion_notify_address;
-        if (set != 0) EXPECT_EQ(dispatch.done_add_cmd, set + 0x20U);
+        if (set != 0) EXPECT_EQ(dispatch.done_add_cmd, CALENDAR_COMPLETION_IN_GM ? set : set + 0x20U);
     }
     std::memcpy(region_at<uint8_t>(base, layout.total_size), image.bytes.data(), image.bytes.size());
     simpler_sim_install_invocation_context_hooks(
@@ -190,7 +207,7 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
     ASSERT_NE(sink.completion_notify_address, 0U);
     EXPECT_EQ(sink.completion_notify_target, 4U);
     EXPECT_EQ(
-        percounter_soc_sram_read(*reinterpret_cast<volatile uint32_t *>(sink.completion_notify_address)),
+        percounter_calendar_read(*reinterpret_cast<volatile uint32_t *>(sink.completion_notify_address)),
         sink.completion_notify_target
     );
 }
