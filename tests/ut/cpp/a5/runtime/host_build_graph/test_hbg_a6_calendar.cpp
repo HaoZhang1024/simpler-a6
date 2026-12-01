@@ -28,6 +28,19 @@ using namespace simpler::percounter;
 alignas(64) std::array<uint8_t, PLATFORM_SSBUF_SIZE> ssbuf;
 thread_local void *invocation_context = nullptr;
 
+TEST(A6CalendarTopology, PlansHostStateForEveryClusterInTheFullWaveChain) {
+    constexpr uint32_t clusters = 54;
+    constexpr uint32_t workers = 108;
+    // Five full waves and one single-block stage, four of them MIX.
+    constexpr uint64_t blocks = 5 * clusters + 1;
+    PercounterLayout layout{};
+    ASSERT_TRUE(plan_layout(6, blocks, &layout, clusters, 4));
+    EXPECT_EQ(layout.upload_size - layout.mix_signal_ready_offset, clusters * sizeof(uint64_t));
+    EXPECT_TRUE(plan_layout(6, blocks, &layout, clusters, 4, {}, 0, 2, false, workers));
+    EXPECT_FALSE(plan_layout(6, blocks, &layout, clusters + 1, 4));
+    EXPECT_FALSE(plan_layout(6, blocks, &layout, clusters, 4, {}, 0, 2, false, workers + 1));
+}
+
 TEST(A6CalendarTopology, UsesOneVectorPerCubeAndRejectsUnavailableRoles) {
     constexpr uint32_t clusters = 54;
     static_assert(PLATFORM_CORES_PER_BLOCKDIM == 2);

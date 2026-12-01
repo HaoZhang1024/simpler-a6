@@ -34,9 +34,8 @@ inline constexpr uint64_t SCHEDULER_STATE_ALIGNMENT = 64;
 // AIC/AIV scalar atomicAdd/ld_dev probes support this separation for layout;
 // it is not a scalar ordering guarantee. See the data-layout contract.
 inline constexpr uint64_t SCHEDULER_GM_ATOMIC_SECTOR_BYTES = 128;
-inline constexpr uint64_t SCHEDULER_WORKER_CAPACITY = 108;
-
-inline constexpr uint32_t SCHEDULER_CLUSTER_CAPACITY = SCHEDULER_WORKER_CAPACITY / 3;
+inline constexpr uint64_t SCHEDULER_WORKER_CAPACITY = PLATFORM_MAX_CORES;
+inline constexpr uint32_t SCHEDULER_CLUSTER_CAPACITY = PLATFORM_MAX_BLOCKDIM;
 
 inline constexpr uint32_t SCHEDULER_SCALAR_RECORD_CAPACITY = 262144;
 

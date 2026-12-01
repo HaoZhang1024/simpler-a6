@@ -11,6 +11,8 @@ A5 没有 HSCB 总线，日历可用 STARS CntNotify 传递完成计数。A6 有
 
 ## 当前主线移植版 · 同卡记录
 
+12 月 1 日，Ascend960DT_966B7 设备 0 的 007 GM 快版六段链 L0 为 **24.598 µs AICore、184.399 µs Device**。本批 t3→t4 十轮中位数 **2.749 µs**，范围 **1.629–9.962 µs**。约 10 µs 出现在一个样本里；后续对比同时看典型值与慢轮。CntNotify 单核诊断两轮均读回 `0→1→2`，两项业务测量在分配 Host 状态时退出。该批没有 CntNotify 整图 L0，暂不能计算其相对 GM 的收益。[当批回填](https://github.com/HaoZhang1024/simpler-a6/blob/835645b2a35b3e51417aa74f7f931a9d1cdf060c/docs/zh-cn/a6-calendar/README.md#批次与环境)
+
 007 run9 的板端摘录把 t3 末个 DONE 打点到 t4 C 等待结束定位为 9.421 µs。这个区间包含计数可见、后继轮询等因素。隔离报告还记录了保留 CP1 RECORD 映射后，核写 `SET + 0x20` 成功；早期出现 507015 的那轮在启动前释放了映射，SET 读也失败。A6 的 HSCB 54 Cube 组屏障已有成功记录，定向写另一物理核的 DMB 仍缺端点与接收核读回证据。[007 核间通知记录](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/a6_dsv41_scheduler/results/007-calendar-scheduler/README.zh-CN.md) · [持有映射的 INC 复测](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/a6_dsv41_scheduler/results/007-calendar-scheduler/ld_dev和cnt_notify累加验证说明.md)
 
 | 用例和指标 | CntNotify | HSCB |
