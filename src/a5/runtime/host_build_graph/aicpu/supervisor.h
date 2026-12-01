@@ -11,7 +11,7 @@
 /**
  * The AICPU's part in a percounter run.
  *
- * AICPU publishes the topology, resets the SoC SRAM counters, releases the AICores and
+ * AICPU publishes the topology, resets the completion counters, releases the AICores and
  * watches logical sinks. The assisting threads bind the Graph bodies.
  *
  * Header-only because aicpu_executor.cpp is included by name into a unit test.
@@ -64,14 +64,44 @@ inline const uint64_t *percounter_calendar_slots(const CalendarRangeHeader &cale
 }
 
 inline uint32_t percounter_read_slot(uint64_t address) {
-    return __atomic_load_n(reinterpret_cast<const uint32_t *>(address), __ATOMIC_RELAXED);
+    const auto *word = reinterpret_cast<const uint32_t *>(address);
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        cache_invalidate_range(word, sizeof(*word));
+        return __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    }
+    return __atomic_load_n(word, __ATOMIC_RELAXED);
 }
 
-inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &calendar) {
+inline bool percounter_reset_calendar_notifications(const PercounterControl &control, const CalendarRangeHeader &calendar) {
+    const uint64_t count = calendar.notify_slots_count;
+    if (count == 0) return true;
     const auto *slots = percounter_calendar_slots(calendar);
-    cache_invalidate_range(slots, static_cast<size_t>(calendar.notify_slots_count) * sizeof(*slots));
-    for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
-        *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
+    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        const uint64_t bytes = control.image_bytes - control.calendar_offset;
+        const uint64_t slot_bytes = count * sizeof(CalendarGmCounter);
+        if (slot_bytes > bytes || calendar.notify_slots_offset < sizeof(calendar) ||
+            calendar.notify_slots_offset % alignof(uint64_t) != 0 || calendar.notify_slots_offset > bytes - slot_bytes ||
+            count > (bytes - slot_bytes - calendar.notify_slots_offset) / sizeof(*slots))
+            return false;
+        const uint64_t gm_base = reinterpret_cast<uint64_t>(&calendar) + bytes - slot_bytes;
+        if (gm_base % alignof(CalendarGmCounter) != 0) return false;
+        cache_invalidate_range(slots, static_cast<size_t>(count) * sizeof(*slots));
+        for (uint64_t i = 0; i < count; ++i) {
+            if (slots[i] != gm_base + i * sizeof(CalendarGmCounter)) return false;
+        }
+        // Only the supervisor touches these words before publishing START. Invalidate
+        // any old AICPU read cache before resetting a slot recycled by replay.
+        auto *gm = reinterpret_cast<CalendarGmCounter *>(gm_base);
+        cache_invalidate_range(gm, slot_bytes);
+        for (uint64_t i = 0; i < count; ++i)
+            __atomic_store_n(&gm[i].value, 0U, __ATOMIC_RELAXED);
+        cache_flush_range(gm, slot_bytes);
+    } else {
+        cache_invalidate_range(slots, static_cast<size_t>(count) * sizeof(*slots));
+        for (uint64_t i = 0; i < count; ++i)
+            *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
+    }
+    return true;
 }
 
 // Before START, these logical entries are private to the binder. Discovery
@@ -152,6 +182,12 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     }
 
     cache_invalidate_range(control, sizeof(*control));
+#if defined(SIMPLER_PLATFORM_A6)
+    if (control->completion_counter_mode != CALENDAR_COUNTER_MODE) {
+        LOG_ERROR("A6 calendar: Host and AICPU completion counter modes differ");
+        return -1;
+    }
+#endif
     if (!percounter_sync_widths_fit(control->max_sync_blocks, aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM)) {
         LOG_ERROR("A5 HBG calendar: sync_start width exceeds the reported topology");
         return -1;
@@ -172,7 +208,10 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         LOG_ERROR("A5 percounter: invalid peer DMB endpoint table");
         return -1;
     }
-    percounter_reset_calendar_notifications(*calendar);
+    if (!percounter_reset_calendar_notifications(*control, *calendar)) {
+        LOG_ERROR("A6 calendar: invalid GM completion counter span");
+        return -1;
+    }
     wmb();
     LOG_INFO("A5 HBG calendar: topology %d clusters x %d AIV", aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM);
     return 0;

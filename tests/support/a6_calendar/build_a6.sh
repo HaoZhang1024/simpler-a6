@@ -12,10 +12,18 @@ set -eo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 : "${ASCEND_HOME_PATH:?Load the A6 CANN environment before running this script}"
-: "${VIRTUAL_ENV:?Activate the project Python virtual environment first}"
-export PYTHONPATH="$root/python:$root${PYTHONPATH:+:$PYTHONPATH}"
+if [[ ! -x "$root/.venv/bin/python" ]]; then
+    echo "Create the project's .venv before building A6." >&2
+    exit 2
+fi
+export VIRTUAL_ENV="$root/.venv"
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+entry="$root/tests/support/a6_calendar/source_python.py"
+python_source=("$VIRTUAL_ENV/bin/python" -s "$entry")
+"${python_source[@]}" --provision-pto
 cmake -S . -B build/a6-native -G Ninja -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python" -DCMAKE_BUILD_TYPE=Release
 cmake --build build/a6-native --target _task_interface --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-8}"
-python -m simpler_setup.build_runtimes --platforms a6 --runtime host_build_graph --profiling-dfx 1
-python -c 'import sys; sys.path.insert(0, "tests/support/a6_calendar"); from run_full_wave import _build_callable; _build_callable()'
+"${python_source[@]}" --require-binding --module simpler_setup.build_runtimes -- \
+    --platforms a6 --runtime host_build_graph --profiling-dfx 1
+"${python_source[@]}" --require-binding --script tests/support/a6_calendar/run_full_wave.py build
 echo "A6 calendar runtime and six-stage callable built."

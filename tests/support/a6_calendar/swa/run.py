@@ -14,7 +14,6 @@ import os
 import re
 import statistics
 import subprocess
-import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -25,6 +24,7 @@ from prepare import (
     git_head,
     read_json,
     save_json,
+    select_simpler_source,
     sha256,
 )
 
@@ -41,7 +41,6 @@ def read_log(directory):
 
 
 def summarize_l0(log, warmup, rounds):
-    sys.path[:0] = [str(REPO), str(REPO / "python")]
     from simpler_setup.tools.strace_timing import group_invocations, parse_spans  # noqa: PLC0415
 
     samples = []
@@ -142,6 +141,7 @@ def main():
         parser.error("Use the allocated A6 device")
     if not os.environ.get("ASCEND_HOME_PATH"):
         parser.error("Load the CANN SDK before running SWA")
+    select_simpler_source()
     metadata = read_json(build / "build.json")
     if (
         metadata["platform"] != "a6"

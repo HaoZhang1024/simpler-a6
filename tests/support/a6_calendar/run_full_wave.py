@@ -10,16 +10,20 @@
 """Run and validate the A6 six-stage MIX chain on the HBG calendar."""
 
 import argparse
+import hashlib
 import json
 import logging
 import re
 import shutil
+import subprocess
 from array import array
 from collections import Counter
 from pathlib import Path
 from statistics import mean, median
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+BACKENDS = ("cntnotify", "gm-lddev", "gm-atomic")
 PLATFORM = "a6"
 RUNTIME = "host_build_graph"
 SCHEDULER_MODE_CALENDAR = 5
@@ -37,6 +41,7 @@ STAGES = (
 )
 EXECUTIONS = sum(blocks * len(roles) for blocks, roles in STAGES)
 CNTNOTIFY_BIND = re.compile(r"A6 calendar: CntNotify bind add_offset=0x20 slots=(\d+) expected=(\d+)\b")
+GM_BIND = re.compile(r"A6 calendar: GM completion bind mode=(gm-lddev|gm-atomic) slots=(\d+) expected=(\d+)\b")
 AICORE_WALL = "chip.run.runner_run.aicore_wall"
 DEVICE_WALL = "chip.run.runner_run.device_wall"
 
@@ -133,6 +138,15 @@ def measure_swimlane(source):
                 "last_tick": max(end for _, _, _, end in rows),
             }
         )
+    worker_order = [[] for _ in core_types]
+    for stage, rows in enumerate(by_stage):
+        for block, core, begin, _ in rows:
+            worker_order[core].append((begin, stage, block))
+    layout = [
+        (kind, [(stage, block) for _, stage, block in sorted(rows)])
+        for kind, rows in zip(core_types, worker_order)
+    ]
+    placement = hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).hexdigest()
     us_per_tick = 1_000_000 / frequency
     gaps = [
         (after["first_tick"] - before["last_tick"]) * us_per_tick
@@ -144,6 +158,7 @@ def measure_swimlane(source):
         "capture": str(source),
         "clock_freq_hz": frequency,
         "executions": EXECUTIONS,
+        "placement_sha256": placement,
         "stages": stages,
         "worker_wall_us": (stages[-1]["last_tick"] - stages[0]["first_tick"]) * us_per_tick,
         "handoff_us": {f"t{i}->t{i + 1}": value for i, value in enumerate(gaps)},
@@ -176,6 +191,72 @@ def _build_callable():
     return compile_chip_callable_spec(spec, PLATFORM, RUNTIME, (__file__, PLATFORM))
 
 
+def _runtime_identity(backend):
+    from simpler_setup.runtime_builder import _runtime_source_stamp, a6_completion_build_root  # noqa: PLC0415
+
+    libraries = a6_completion_build_root(backend) / "lib"
+    paths = (
+        "a6/onboard/host_build_graph/libhost_runtime.so",
+        "a6/onboard/host_build_graph/libaicpu_kernel.so",
+        "a6/onboard/host_build_graph/aicore_kernel.o",
+        "a6/dispatcher/libsimpler_aicpu_dispatcher.so",
+    )
+    hashes = {}
+    for relative in paths:
+        path = libraries / relative
+        if path.resolve() != path or not path.is_file():
+            raise ValueError(f"missing or nonlocal A6 runtime artifact: {path}")
+        hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {
+        "backend": backend,
+        "revision": subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip(),
+        "pto_isa_pin": (REPO / "pto_isa.pin").read_text().strip(),
+        "runtime_source_sha256": _runtime_source_stamp(REPO),
+        "runtime_sha256": hashes,
+    }
+
+
+def _prepared_path(backend):
+    from simpler_setup.runtime_builder import a6_completion_build_root  # noqa: PLC0415
+
+    return a6_completion_build_root(backend) / "a6-runtime.json"
+
+
+def _seal_runtime(backend):
+    path = _prepared_path(backend)
+    manifest = _runtime_identity(backend)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def prepare_comparison(backend):
+    from simpler_setup.runtime_builder import RuntimeBuilder, a6_completion_build_root  # noqa: PLC0415
+
+    root = a6_completion_build_root(backend)
+    builder = RuntimeBuilder(PLATFORM)
+    builder._LIB_DIR = root / "lib"
+    builder._CACHE_DIR = root / "cache"
+    builder.get_binaries(
+        RUNTIME, build=True, profiling_config={"SIMPLER_DFX": "1"}, a6_completion_counters=backend
+    )
+    _build_callable()
+    _seal_runtime(backend)
+
+
+def _select_runtime(backend):
+    from simpler_setup.runtime_builder import RuntimeBuilder, a6_completion_build_root  # noqa: PLC0415
+
+    path = _prepared_path(backend)
+    if not path.is_file():
+        raise ValueError(f"prepare the {backend} runtime from this checkout before collecting")
+    provenance = _runtime_identity(backend)
+    if json.loads(path.read_text()) != provenance:
+        raise ValueError(f"the {backend} runtime differs from its current-checkout build manifest: {path}")
+    RuntimeBuilder._LIB_DIR = a6_completion_build_root(backend) / "lib"
+    return provenance
+
+
 def _capture_file(directory):
     paths = sorted(directory.glob("chip_swimlane_records*.json"))
     if len(paths) != 1:
@@ -198,6 +279,7 @@ def run_level(options):
     directory = options.output.resolve()
     native_log_directory = Path(_bind_host_log_session_directory())
     initial, expected = initial_and_expected()
+    provenance = _select_runtime(options.backend)
     worker = Worker(level=2, platform=PLATFORM, runtime=RUNTIME, device_id=options.device)
     try:
         handle = worker.register(_build_callable())
@@ -243,6 +325,9 @@ def run_level(options):
         "warmup": options.warmup,
         "rounds": options.rounds,
         "verified_outputs": len(STAGES) * options.rounds,
+        "device": options.device,
+        "provenance": provenance,
+        "callable_sha256": handle.digest.hex(),
     }
 
 
@@ -254,15 +339,32 @@ def _host_lines(directory):
     return [line for path in paths for line in path.read_text(errors="replace").splitlines()]
 
 
-def _analyze_level(directory):
+def _verify_counter_bind(lines, backend):
+    text = "\n".join(lines)
+    notify = CNTNOTIFY_BIND.findall(text)
+    gm = GM_BIND.findall(text)
+    if backend == "cntnotify":
+        selected = notify if not gm else []
+    else:
+        selected = [(mapped, expected) for mode, mapped, expected in gm if mode == backend]
+        if notify or len(selected) != len(gm):
+            selected = []
+    slots = [tuple(map(int, pair)) for pair in selected]
+    if not slots or any(mapped == 0 or mapped != expected for mapped, expected in slots):
+        raise ValueError(f"missing complete {backend} counter binding evidence")
+    return sorted({mapped for mapped, _ in slots})
+
+
+def _analyze_level(directory, backend):
     from simpler_setup.tools.strace_timing import group_invocations, parse_spans  # noqa: PLC0415
 
     result = json.loads((directory / "validation.json").read_text())
+    if result["provenance"]["backend"] != backend:
+        raise ValueError(f"{directory} was captured with different completion counters")
     lines = _host_lines(directory / "host-logs")
-    slots = [tuple(map(int, match)) for match in CNTNOTIFY_BIND.findall("\n".join(lines))]
-    if not slots or any(mapped == 0 or mapped != expected for mapped, expected in slots):
-        raise ValueError(f"{directory} lacks complete A6 CntNotify lease evidence: {slots}")
-    result["cntnotify_bind_slots"] = sorted({mapped for mapped, _ in slots})
+    result["counter_bind_slots"] = _verify_counter_bind(lines, backend)
+    if backend == "cntnotify":
+        result["cntnotify_bind_slots"] = result["counter_bind_slots"]
 
     if result["level"] == 2:
         result["captures"] = [
@@ -306,25 +408,39 @@ def _analyze_level(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("build", help="compile the callable and record the current CntNotify runtime")
+    prepare = commands.add_parser("prepare-comparison", help="build an isolated A6 GM runtime from this checkout")
+    prepare.add_argument("backend", choices=BACKENDS[1:])
     run = commands.add_parser("run", help="validate and capture one profiling level")
     run.add_argument("device", type=int)
     run.add_argument("output", type=Path)
     run.add_argument("--level", type=int, choices=(0, 2), required=True)
+    run.add_argument("--backend", choices=BACKENDS, default="cntnotify")
     run.add_argument("--warmup", type=int, required=True)
     run.add_argument("--rounds", type=int, required=True)
     inspect = commands.add_parser("inspect", help="check saved captures and produce a JSON summary")
     inspect.add_argument("output", type=Path)
+    inspect.add_argument("--backend", choices=BACKENDS, default="cntnotify")
     replay = commands.add_parser("swimlane", help="analyze a standalone raw L2 capture")
     replay.add_argument("capture", type=Path)
     options = parser.parse_args()
 
-    if options.action == "run":
+    if options.action == "build":
+        _build_callable()
+        _seal_runtime("cntnotify")
+    elif options.action == "prepare-comparison":
+        prepare_comparison(options.backend)
+    elif options.action == "run":
         if options.device < 0 or options.warmup < 0 or options.rounds <= 0:
             parser.error("device and warmup must be nonnegative and rounds must be positive")
         result = run_level(options)
         (options.output / "validation.json").write_text(json.dumps(result, indent=2) + "\n")
     elif options.action == "inspect":
-        print(json.dumps({name: _analyze_level(options.output / name) for name in ("L0", "L2")}, indent=2))
+        result = {name: _analyze_level(options.output / name, options.backend) for name in ("L0", "L2")}
+        for field in ("provenance", "device", "callable_sha256"):
+            if result["L0"][field] != result["L2"][field]:
+                raise ValueError(f"L0/L2 disagree on {field}")
+        print(json.dumps(result, indent=2))
     else:
         print(json.dumps(measure_swimlane(options.capture), indent=2))
 

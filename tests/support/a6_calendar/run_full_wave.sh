@@ -10,14 +10,16 @@
 
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    printf 'Usage: %s DEVICE NEW_OUTPUT_DIRECTORY\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    printf 'Usage: %s DEVICE NEW_OUTPUT_DIRECTORY [cntnotify|gm-lddev|gm-atomic]\n' "$0" >&2
     exit 2
 fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
-export PYTHONPATH="$repo_root/python:$repo_root${PYTHONPATH:+:$PYTHONPATH}"
+python_source=("$repo_root/.venv/bin/python" -s "$script_dir/source_python.py")
+backend=${3:-cntnotify}
+case "$backend" in cntnotify|gm-lddev|gm-atomic) ;; *) echo "Unknown counter backend: $backend" >&2; exit 2 ;; esac
 mkdir -- "$2"
 output="$(cd -- "$2" && pwd)"
 git -C "$repo_root" rev-parse HEAD > "$output/simpler-commit.txt"
@@ -27,10 +29,11 @@ run_level() {
     local rounds="$2"
     local dest="$output/L$level"
     mkdir -p -- "$dest/ascend"
-    ASCEND_PROCESS_LOG_PATH="$dest/ascend" SIMPLER_DEVICE_STRACE_ENABLE=1 python "$script_dir/run_full_wave.py" \
-        run "$3" "$dest" --level "$level" --warmup 2 --rounds "$rounds" 2>&1 | tee "$dest/console.log"
+    ASCEND_PROCESS_LOG_PATH="$dest/ascend" SIMPLER_DEVICE_STRACE_ENABLE=1 "${python_source[@]}" \
+        --require-binding --script "$script_dir/run_full_wave.py" \
+        run "$3" "$dest" --level "$level" --warmup 2 --rounds "$rounds" --backend "$backend" 2>&1 | tee "$dest/console.log"
 }
 
 run_level 0 10 "$1"
 run_level 2 1 "$1"
-python "$script_dir/run_full_wave.py" inspect "$output" | tee "$output/summary.json"
+"${python_source[@]}" --script "$script_dir/run_full_wave.py" inspect "$output" --backend "$backend" | tee "$output/summary.json"

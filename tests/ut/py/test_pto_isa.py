@@ -10,6 +10,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -57,16 +58,22 @@ def test_clone_lands_on_pinned_commit(tmp_path, monkeypatch):
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
         calls.append(args)
+        if args[0] == "clone":
+            (Path(args[-1]) / "include").mkdir(parents=True)
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
     monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
 
     assert pto_isa._clone(target, PIN_A, verbose=False)
+    source = calls[0][-1]
+    assert Path(source).parent.parent == target.parent
     assert calls == [
-        ["clone", "--no-checkout", "https://github.com/hw-native-sys/pto-isa.git", str(target)],
+        ["clone", "https://github.com/hw-native-sys/pto-isa.git", source],
         ["checkout", "--detach", "--force", PIN_A],
+        ["--no-optional-locks", "status", "--porcelain"],
     ]
+    assert list(target.parent.iterdir()) == [target]
 
 
 def test_clone_falls_back_to_gitcode_after_three_github_pin_failures(tmp_path, monkeypatch):
@@ -79,12 +86,14 @@ def test_clone_falls_back_to_gitcode_after_three_github_pin_failures(tmp_path, m
     monkeypatch.setattr(pto_isa.time, "sleep", sleeps.append)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args[:2] == ["clone", "--no-checkout"]
-        clone_remotes.append(args[2])
+        assert args[0] == "clone"
+        clone_remotes.append(args[-2])
+        (Path(args[-1]) / "include").mkdir(parents=True)
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
     monkeypatch.setattr(pto_isa, "_land_on_commit", lambda *args, **kwargs: next(land_results))
+    monkeypatch.setattr(pto_isa, "_is_pristine_at_commit", lambda *args, **kwargs: True)
 
     assert pto_isa._clone(target, PIN_A, verbose=False)
     assert clone_remotes == [
@@ -104,14 +113,17 @@ def test_clone_falls_back_to_gitcode_after_three_github_clone_failures(tmp_path,
     monkeypatch.setattr(pto_isa.time, "sleep", lambda _seconds: None)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args[:2] == ["clone", "--no-checkout"]
-        remote = args[2]
+        assert args[0] == "clone"
+        remote = args[-2]
         clone_remotes.append(remote)
         returncode = 1 if remote == "https://github.com/hw-native-sys/pto-isa.git" else 0
+        if returncode == 0:
+            (Path(args[-1]) / "include").mkdir(parents=True)
         return subprocess.CompletedProcess(["git", *args], returncode=returncode, stdout="", stderr="unavailable")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
     monkeypatch.setattr(pto_isa, "_land_on_commit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(pto_isa, "_is_pristine_at_commit", lambda *args, **kwargs: True)
 
     assert pto_isa._clone(target, PIN_A, verbose=False)
     assert clone_remotes == [
@@ -120,6 +132,48 @@ def test_clone_falls_back_to_gitcode_after_three_github_clone_failures(tmp_path,
         "https://github.com/hw-native-sys/pto-isa.git",
         "https://gitcode.com/luohuan40/pto-isa.git",
     ]
+
+
+def test_staged_clone_failure_preserves_existing_checkout(tmp_path, monkeypatch):
+    target = tmp_path / "pto-isa"
+    (target / ".git").mkdir(parents=True)
+    local = target / "local.txt"
+    local.write_text("existing local change")
+    monkeypatch.setattr(pto_isa, "_is_git_available", lambda: True)
+    monkeypatch.setattr(pto_isa.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        pto_isa,
+        "_run_git",
+        lambda *args, **kwargs: subprocess.CompletedProcess(["git"], 1, stdout="", stderr="unavailable"),
+    )
+
+    assert not pto_isa._clone(target, PIN_A, verbose=False)
+    assert local.read_text() == "existing local change"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_publish_preserves_previous_checkout(tmp_path):
+    target, candidate = tmp_path / "pto-isa", tmp_path / "fresh"
+    (target / ".git").mkdir(parents=True)
+    (target / "local.txt").write_text("existing local change")
+    (candidate / "include").mkdir(parents=True)
+
+    pto_isa._publish_clone(candidate, target)
+
+    assert (target / "include").is_dir()
+    [saved] = tmp_path.glob("pto-isa.saved-*/local.txt")
+    assert saved.read_text() == "existing local change"
+
+
+def test_clone_refuses_linked_worktree(tmp_path, monkeypatch):
+    target = tmp_path / "pto-isa"
+    target.mkdir()
+    (target / ".git").write_text("gitdir: /a/different/repository")
+    monkeypatch.setattr(pto_isa, "_is_git_available", lambda: True)
+    monkeypatch.setattr(pto_isa, "_run_git", lambda *args, **kwargs: pytest.fail("unexpected clone"))
+
+    assert not pto_isa._clone(target, PIN_A, verbose=False)
+    assert (target / ".git").read_text() == "gitdir: /a/different/repository"
 
 
 def test_ensure_pto_isa_root_reuses_pristine_checkout(tmp_path, monkeypatch):
@@ -206,7 +260,7 @@ def test_is_pristine_at_commit_true_when_clean_and_at_pin(tmp_path, monkeypatch)
     monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args == ["status", "--porcelain"]
+        assert args == ["--no-optional-locks", "status", "--porcelain"]
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)

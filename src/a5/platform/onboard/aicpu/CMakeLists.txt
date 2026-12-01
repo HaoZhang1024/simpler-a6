@@ -14,6 +14,11 @@ cmake_minimum_required(VERSION 3.16.3)
 
 project(aicpu_kernel LANGUAGES C CXX)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../calendar_counters.cmake")
+if(A6_GM_COUNTER_DEFINITION)
+    add_compile_definitions(${A6_GM_COUNTER_DEFINITION})
+endif()
+
 if(SIMPLER_PLATFORM_A6)
     add_compile_definitions(SIMPLER_PLATFORM_A6=1)
 endif()

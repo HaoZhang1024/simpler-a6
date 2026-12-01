@@ -29,6 +29,13 @@ EXPECTED_REFERENCES = 25
 PARTITIONS = {8: 5, 12: 54, 22: 48, 30: 54, 33: 54, 34: 54}
 
 
+def select_simpler_source():
+    sys.path.insert(0, str(HERE.parent))
+    from source_python import select_checkout  # noqa: PLC0415
+
+    select_checkout()
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -134,7 +141,6 @@ def adapt_plan(tools, bundle, source_tasks):
 
 
 def compile_kernels(manifest, pto, location, jobs):
-    sys.path[:0] = [str(REPO), str(REPO / "python")]
     from simpler_setup.elf_parser import extract_text_section  # noqa: PLC0415
     from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
@@ -203,6 +209,7 @@ def assemble_callable(tools, bundle, manifest, files):
 
 
 def build(args):
+    select_simpler_source()
     pto = args.pto_isa.resolve()
     pto_commit = git_head(pto)
     if pto_commit != (REPO / "pto_isa.pin").read_text(encoding="utf-8").strip():

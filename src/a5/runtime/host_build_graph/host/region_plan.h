@@ -395,6 +395,7 @@ inline bool build_tables(
         }
     }
     control->task_count = layout.task_count;
+    control->completion_counter_mode = CALENDAR_COUNTER_MODE;
     control->table_task_count = layout.table_task_count;
     control->sinks_offset = layout.sinks_offset;
     control->counters_offset = layout.counters_offset;
