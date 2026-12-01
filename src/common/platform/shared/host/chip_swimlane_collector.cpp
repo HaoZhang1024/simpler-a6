@@ -2445,7 +2445,8 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     const std::string *aicpu_lifecycle_extension = extension(ChipSwimlaneExtensionSection::AicpuLifecycleRecords);
     constexpr bool calendar =
         std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
-        (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
+        (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim" ||
+         std::string_view{SIMPLER_PLATFORM_NAME} == "a6");
 
     // Every stream is independently useful for DFX. In particular, a legal
     // HBG can contain only host-side dummy/hidden-allocation records and no
@@ -2532,7 +2533,10 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     // runtime uses and nothing in the value says which, so a reader that decodes one
     // has to be told; the name is a compile-time property of this host_runtime.so.
     outfile << "    \"runtime\": \"" << SIMPLER_RUNTIME_NAME << "\",\n";
-    if constexpr (calendar) outfile << "    \"scheduler_model\": \"calendar\",\n";
+    if constexpr (calendar) {
+        outfile << "    \"scheduler_model\": \"calendar\",\n";
+        outfile << "    \"platform\": \"" << SIMPLER_PLATFORM_NAME << "\",\n";
+    }
     if (data.collection.present) {
         // Additive: a reader that does not know this key is unaffected, and the
         // default path never emits it.

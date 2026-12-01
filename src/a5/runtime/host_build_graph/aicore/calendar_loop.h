@@ -87,6 +87,7 @@ inline __aicore__ void percounter_calendar_add(uint64_t address) {
     if (address != 0) percounter_soc_sram_increment(address);
 }
 
+#if !defined(SIMPLER_PLATFORM_A6)
 inline __aicore__ bool percounter_calendar_seal(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra *extra, bool sink, __gm__ CalendarTiming *sample,
     uint64_t entry, bool *deferred
@@ -192,6 +193,8 @@ inline __aicore__ bool percounter_calendar_seal(
     percounter_record_task_event(cfg, PercounterTaskEventKind::DeferRegistered, entry, issued, ref);
     return true;
 }
+
+#endif
 
 inline __aicore__ void percounter_calendar_record_defer_completion(uint64_t address) {
     if (address == 0) return;
@@ -472,7 +475,10 @@ inline __aicore__ bool percounter_calendar_wait_range(
 
 // The observation clock supplies the counted wait's retry deadline, including at L0.
 inline __aicore__ uint32_t percounter_read_dmb_sample(uint64_t &cycles) {
-#if defined(__CCE_AICORE__)
+#if defined(SIMPLER_PLATFORM_A6)
+    cycles = get_sys_cnt_aicore();
+    return 0;
+#elif defined(__CCE_AICORE__)
     uint64_t token;
     asm volatile("MOV %0, DATA_MAIN_BASE\nMOV %1, SYS_CNT" : "=&l"(token), "=&l"(cycles) : : "memory");
     return static_cast<uint32_t>(token);
@@ -773,7 +779,7 @@ inline __aicore__ bool percounter_wait_peer_inputs(
                          percounter_wait_paced_inputs<2, true>(cfg, waits, base, entry);
 }
 
-#if !defined(__DAV_CUBE__)
+#if !defined(__DAV_CUBE__) && !defined(SIMPLER_PLATFORM_A6)
 inline __aicore__ void percounter_write_peer_dmb(
     const LaneConfig &cfg, __gm__ uint32_t *dmb, uint32_t worker, uint32_t token, uint64_t entry
 ) {
@@ -815,9 +821,9 @@ inline __aicore__ void percounter_order_credit_before_dmb() {
 #endif
 }
 
-#endif  // !__DAV_CUBE__
+#endif  // A5 vector or simulator peer-DMB writes
 
-#if !defined(__DAV_CUBE__)
+#if !defined(__DAV_CUBE__) && !defined(SIMPLER_PLATFORM_A6)
 inline __aicore__ bool percounter_send_peer_notifications(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarPeerExtra &peer,
     uint64_t entry
@@ -1001,7 +1007,7 @@ inline __aicore__ bool percounter_send_spmd_return_hint(
     return true;
 }
 
-#endif  // !__DAV_CUBE__
+#endif  // A5 vector or simulator peer-DMB writes
 
 enum class CalendarDispatchDecision { Run, Skip, Stop };
 
@@ -1087,6 +1093,13 @@ inline __aicore__ bool percounter_calendar_execute_range(
         const uint64_t row_begin = percounter_task_event_clock(cfg);
         const auto *row = rows + i;
         const uint16_t flags = row->flags;
+#if defined(SIMPLER_PLATFORM_A6)
+        constexpr uint16_t peer_flags = CALENDAR_EXEC_PEER | CALENDAR_EXEC_SPMD_WAIT | CALENDAR_EXEC_SPMD_SEND;
+        if ((flags & peer_flags) != 0) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
+#endif
         const uint32_t mix_delta = row->mix_delta;
         constexpr uint16_t non_join_flags =
             CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
@@ -1151,7 +1164,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 cfg, PercounterTaskEventKind::InputsReady, entry, percounter_task_event_clock(cfg)
             );
         } else if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
-            if (wait_count != 0) {
+            if (PLATFORM_AIV_CORES_PER_BLOCKDIM != 2 || wait_count != 0) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
                 return false;
             }
@@ -1222,7 +1235,13 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 ))
                 return false;
             if (async_touched) {
+#if defined(SIMPLER_PLATFORM_A6)
+                // A6 has verified SET and INC aliases. Deferred completion also needs OR.
+                percounter_fail(cfg, SchedulerGraphResult::ASYNC_REGISTRATION_FAILED, extra->task_id);
+                return false;
+#else
                 if (!percounter_calendar_seal(cfg, extra, sink, sample, entry, &deferred)) return false;
+#endif
                 percounter_ssbuf_store_field(touched, uint32_t{0});
             }
         }
@@ -1235,7 +1254,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
             return false;
         }
         if (!credited && !deferred) publish_completion();
-#if !defined(__DAV_CUBE__)
+#if !defined(__DAV_CUBE__) && !defined(SIMPLER_PLATFORM_A6)
         if (!skip_kernel) {
             bool notified = true;
             if ((flags & CALENDAR_EXEC_SPMD_SEND) != 0) {
@@ -1269,8 +1288,9 @@ inline __aicore__ bool percounter_calendar_execute_range(
 }
 
 inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t offset, uint64_t image_bytes) {
-    if (cfg.aiv_per_cluster != 2 || offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
-        offset > image_bytes || image_bytes - offset < sizeof(CalendarRangeHeader)) {
+    if (cfg.aiv_per_cluster != PLATFORM_AIV_CORES_PER_BLOCKDIM || offset < sizeof(PercounterControl) ||
+        offset % alignof(CalendarRangeHeader) != 0 || offset > image_bytes ||
+        image_bytes - offset < sizeof(CalendarRangeHeader)) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }

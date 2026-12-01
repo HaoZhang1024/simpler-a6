@@ -131,7 +131,7 @@ struct RangeCalendarImage {
 namespace range_calendar_detail {
 
 struct Template {
-    std::vector<std::array<uint32_t, 3>> binding_indexes;
+    std::vector<std::array<uint32_t, PLATFORM_CORES_PER_BLOCKDIM>> binding_indexes;
     std::vector<bool> polls_task_fanins;
     uint32_t binding_count{0};
     uint32_t rows_offset{0};
@@ -165,7 +165,7 @@ inline bool emit_template(
             result.binding_count += result.binding_count % 2;
         result.binding_indexes[task].fill(UINT32_MAX);
         const auto mask = phase.tasks[task].active_mask;
-        for (uint32_t role = 0; role < 3; ++role) {
+        for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
             if ((mask & (1U << role)) || (mask == 0 && role == 1))
                 result.binding_indexes[task][role] = result.binding_count++;
         }
@@ -180,6 +180,7 @@ inline bool emit_template(
             if (task >= phase.tasks.size()) return false;
             const auto &input = phase.tasks[task];
             const uint32_t role = calendar_logical_role(input.active_mask, lane);
+            if (role >= PLATFORM_CORES_PER_BLOCKDIM) return false;
             const uint32_t binding = result.binding_indexes[task][role];
             if (binding == UINT32_MAX || waits.task_fanins[task].size() > UINT16_MAX) return false;
             const uint32_t offset = result.rows_offset + i * sizeof(CalendarExecutionRow);
@@ -204,7 +205,8 @@ inline bool emit_template(
             const uint32_t owner = waits.row_input_owners[i];
             if (owner != CALENDAR_NO_INPUT_OWNER) {
                 const bool summary = (flags & CALENDAR_EXEC_FANIN) != 0;
-                if (lane == 0 || input.is_mix || input.sync_start || input.has_predicate || input.active_mask == 0 ||
+                if (PLATFORM_AIV_CORES_PER_BLOCKDIM != 2 || lane == 0 || input.is_mix || input.sync_start ||
+                    input.has_predicate || input.active_mask == 0 ||
                     row.local_join != CALENDAR_NO_JOIN || (!summary && wait_count != 1) ||
                     (summary && owner != i && wait_count != 0) || owner >= rows.size() ||
                     waits.row_input_owners[owner] != owner || percounter_order_task_id(rows[owner].entry) != task)
@@ -622,7 +624,7 @@ inline uint32_t emit_execution_extra(
 inline bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr,
-    bool enable_peer_hints = true
+    bool enable_peer_hints = PLATFORM_AIV_CORES_PER_BLOCKDIM == 2
 ) {
     using namespace range_calendar_detail;
     if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
@@ -642,7 +644,7 @@ inline bool build_range_calendar(
     const uint32_t patch_offset = graphs.invocation_count == 0 ? 0 : image.allocate<CalendarDispatchPatch>(total_tasks);
     if (graphs.invocation_count != 0 && patch_offset == 0) return false;
 
-    const uint32_t workers = clusters * 3;
+    const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     std::vector<std::vector<RangeRecord>> ranges(workers);
     std::map<const CalendarPlan *, Template> templates;
     uint32_t sequence_base = 0;
@@ -759,7 +761,7 @@ inline bool build_range_calendar(
             image.extras.push_back({extra_offset, global, shell});
             CalendarDispatchPatch patch{};
             if (task_input.has_predicate) patch.predicate_extra_offset = extra_offset;
-            for (uint32_t role = 0; role < 3; ++role) {
+            for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
                 const uint32_t index = tmpl.binding_indexes[task][role];
                 if (index == UINT32_MAX) continue;
                 const auto offset = static_cast<uint32_t>(bindings + index * sizeof(CalendarDispatch));

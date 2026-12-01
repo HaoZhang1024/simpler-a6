@@ -93,4 +93,8 @@ a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_gc_link_option})
 
+a5_hbg_case(test_hbg_a6_calendar.cpp NO_OBJS TIMEOUT 20
+    INCLUDES ${A5_HBG_DIR}/aicore ${A5_HBG_DIR}/host ${SIMPLER_SRC}/a5/platform/sim/aicore
+    DEFINES __CPU_SIM SIMPLER_PLATFORM_A6=1)
+
 simpler_ut_glob_cases(a5_hbg_case)
