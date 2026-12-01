@@ -141,6 +141,16 @@ def test_l1_worker_order_counts_idle_cores(tmp_path, runtime, scheduler_model, r
     assert tuple(drawn[tid] for _, tid in order) == workers
 
 
+def test_a6_calendar_pairs_one_vector_with_each_cube():
+    capture = Capture(
+        runtime=HBG_RUNTIME, scheduler_model=CALENDAR_MODEL, level=2, core_types=["aic"] * 54 + ["aiv"] * 54
+    )
+    capture.metadata(platform="a6")
+    capture.task(task_id=2, core_id=107, start=10, end=20)
+    (task,) = sc._decode_perf_data(capture.build())["tasks"]
+    assert (task["cluster_index"], task["cluster_lane"]) == (53, 1)
+
+
 @pytest.mark.parametrize("scheduler_model", [None, CALENDAR_MODEL])
 def test_l2_worker_flows_through_unmeasured_dependency_only_tasks(tmp_path, scheduler_model):
     # The second run has no timing for producer 16. Task 28 is a creator with no kernel row.

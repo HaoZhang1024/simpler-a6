@@ -82,6 +82,12 @@ inline bool percounter_bind_peer_endpoints(
 ) {
     const uint32_t offset = calendar.peer_endpoints_offset;
     if (offset == 0) return calendar.peer_fanouts_offset == 0;
+#if defined(SIMPLER_PLATFORM_A6)
+    (void)bytes;
+    (void)aic_count;
+    (void)lifecycle;
+    return false;
+#else
     const uint32_t workers = calendar.worker_count;
     if (workers != static_cast<uint32_t>(lifecycle.core_count()) || offset < sizeof(calendar) ||
         offset % alignof(CalendarPeerEndpoint) != 0 || offset > bytes ||
@@ -108,6 +114,7 @@ inline bool percounter_bind_peer_endpoints(
     if (!percounter_bind_peer_fanouts(calendar, bytes, endpoints)) return false;
     lifecycle.retain_peer_dmb_group();
     return true;
+#endif
 }
 
 /**

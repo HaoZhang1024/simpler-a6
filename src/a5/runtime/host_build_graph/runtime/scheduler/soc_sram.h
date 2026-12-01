@@ -12,12 +12,8 @@
 
 #include <cstdint>
 
+#include "common/soc_sram_addresses.h"
 #include "scheduler/profiling_memory.h"
-
-// The 32-bit SET/read, ADD and OR aliases address one SoC SRAM word.
-// ADD and OR update that word atomically without returning its old value.
-inline constexpr uint64_t SOC_SRAM_ADD_OFFSET = 8;
-inline constexpr uint64_t SOC_SRAM_OR_OFFSET = 16;
 
 inline __aicore__ uint64_t percounter_soc_sram_add_address(uint64_t read_address) {
     return read_address == 0 ? 0 : read_address + SOC_SRAM_ADD_OFFSET;
@@ -48,6 +44,7 @@ inline __aicore__ void percounter_soc_sram_increment(uint64_t add_address) {
     });
 }
 
+#if !defined(SIMPLER_PLATFORM_A6)
 inline __aicore__ void percounter_soc_sram_or(uint64_t read_address, uint32_t bits) {
     using namespace simpler::percounter;
     const uint64_t or_address = read_address + SOC_SRAM_OR_OFFSET;
@@ -60,3 +57,4 @@ inline __aicore__ void percounter_soc_sram_or(uint64_t read_address, uint32_t bi
 #endif
     });
 }
+#endif

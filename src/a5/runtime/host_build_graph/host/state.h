@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -468,6 +469,32 @@ inline bool publish_calendar_state(
         );
         return false;
     }
+#if defined(SIMPLER_PLATFORM_A6)
+    if (notifications.add_addresses.size() != requested) {
+        LOG_ERROR(
+            "A6 calendar: incomplete CntNotify INC binding (requested=%zu, received=%zu)", requested,
+            notifications.add_addresses.size()
+        );
+        return false;
+    }
+    std::vector<uint64_t> mapped_registers;
+    mapped_registers.reserve(2 * requested);
+    for (size_t slot = 0; slot < requested; ++slot) {
+        const auto set = notifications.addresses[slot];
+        const auto add = a5_soc_sram_add_address(set);
+        if (add == 0 || add != notifications.add_addresses[slot]) {
+            LOG_ERROR("A6 calendar: invalid CntNotify INC binding for slot %zu", slot);
+            return false;
+        }
+        mapped_registers.push_back(set);
+        mapped_registers.push_back(add);
+    }
+    std::sort(mapped_registers.begin(), mapped_registers.end());
+    if (std::adjacent_find(mapped_registers.begin(), mapped_registers.end()) != mapped_registers.end()) {
+        LOG_ERROR("A6 calendar: overlapping CntNotify SET/INC bindings");
+        return false;
+    }
+#endif
     const uint64_t lifecycle_notify = notifications.addresses.back();
     notifications.addresses.pop_back();
 
@@ -558,6 +585,12 @@ inline bool publish_calendar_state(
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return false;
         }
+#if defined(SIMPLER_PLATFORM_A6)
+        LOG_INFO(
+            "A6 calendar: CntNotify bind add_offset=0x%" PRIx64 " slots=%zu expected=%zu",
+            SOC_SRAM_ADD_OFFSET, notifications.addresses.size() + 1, requested
+        );
+#endif
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
         std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());

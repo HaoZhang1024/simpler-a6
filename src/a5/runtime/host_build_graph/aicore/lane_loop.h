@@ -89,7 +89,7 @@ struct LaneConfig {
 // The next callable owns the entire UB. A previous DMA must finish reading our
 // word before the callable can overwrite it, or before the lane retires.
 inline __aicore__ void percounter_release_dmb_source(const LaneConfig &cfg) {
-#if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
+#if defined(__CCE_AICORE__) && defined(__DAV_VEC__) && !defined(SIMPLER_PLATFORM_A6)
     if (cfg.peer_dmb_source_in_use) {
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
         cfg.peer_dmb_source_in_use = false;
@@ -441,7 +441,11 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     cfg.ssbuf = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
     auto *context = &cfg.ssbuf->contexts[cfg.cluster_lane].value;
     context->global.sub_block_id = cfg.cluster_lane == 2 ? 1 : 0;
+#if defined(SIMPLER_PLATFORM_A6)
+    context->global.async_present = 0;
+#else
     context->global.async_present = 1;
+#endif
     context->global.async_image_address = reinterpret_cast<uint64_t>(control);
     context->global.async_image_bytes = percounter_gm_read(control->image_bytes);
     context->global.async_run_epoch = async_run_epoch;
