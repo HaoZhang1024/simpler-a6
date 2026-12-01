@@ -73,7 +73,91 @@ python tests/support/a6_calendar/yellow.py run "$BATCH" --device "${TASK_DEVICE:
 bash tests/support/a6_calendar/gm/run.sh prepare atomic "$BATCH/gm-atomic-build" /实际路径/007
 bash tests/support/a6_calendar/gm/run.sh collect "$TASK_DEVICE" "$BATCH/gm-atomic-build" "$BATCH/gm-atomic-result"
 ```
+## 批次与环境
 
+- 仓库：simpler-a6 @ calendar-cntnotify，commit `52dad1f2ae2a8d1947af2e063ebd4f415139acd0`（pto_isa.pin `d5008d76`）
+- 批次：`build/yellow-20261201/`（feedback.json 完整，revision 校验通过）
+- 设备：0 号卡 Ascend960DT_966B7，**54 AIC + 54 AIV**（board identify: `{"passed": true, "soc": "Ascend960DT_966B7", "aic": 54, "aiv": 54}`）
+- CANN 9.3.0（1022）。当日设备健康：board / gm_live / inc 全过，无 507018。
+
+## 任务 1 · GM 完成计数 —— 完成
+
+gm（007 报告复用，step gm-8rqq3wi2）：
+
+| 指标         | lddev   | atomic（对照） |
+| ------------ | ------- | -------------- |
+| L0_AICore µs | 26.044  | 366.129        |
+| L0_Device µs | 187.595 | 486.618        |
+| L2_AICore µs | 29.383  | 372.006        |
+| L2_Device µs | 245.809 | 604.538        |
+
+run9_worker 27.732 µs；run9 gaps：t0→t1 1.618 / t1→t2 2.241 / t2→t3 2.470 / **t3→t4 9.753** / t4→t5 1.538 µs。
+
+gm_live（本次新上卡采样，gm_build-9orpsu17 bundle，runtime `2f3053ca0`，callable `510b2ce4…`）：
+
+- L0_aicore 24.598 µs、L0_device 184.399 µs（与 007 报告 26.044/187.595 一致，偏差 <6%）
+- L2 t3→t4 十轮：2.724 / 9.962 / 2.774 / 2.005 / 2.964 / 2.874 / 1.629 / 2.619 / 4.242 / 1.802 µs（中位 ≈2.7，run2 出现 9.96 峰）
+
+## 任务 2 · HSCB 证据回传 —— 完成
+
+`yellow.py hscb` 已登记 4 个文件（sha256 入 feedback.json，status `received_pending_review`）：
+
+1. `/npu/machine/z00880344/a6-swa-port/hscb-evidence-20261201.md`（4526 B，`da017a04…`）——现场证据报告（GroupSync 机制、AIC/AIV 邮箱地址、payload 编码、Hscb 原语清单、A6 CntNotify issue 0.616µs vs A5 0.133µs）
+2. `hscb-refs/kernel_operator_group_sync_impl_arch_9201.h`（7003 B，`ba3e79ac…`）——asc-devkit 参考头快照
+3. 4. 本机 CANN 9.3.0 的 `inner_kernel_operator_hscb_intf.h` + `dav_9201/kernel_operator_hscb_impl.h`
+
+## 任务 3 · CntNotify 日历 —— 部分完成（chain/swa 被蓝区代码挡住）
+
+### 已完成
+
+- **probe_build / board**：cntnotify_probe 构建过、设备识别过（如上）。
+- **inc（单核探针）**：`{"passed": true, "mapping_bytes": 4, "inc_offset": 32, "readings": [[0,1,2],[0,1,2]]}` —— **A6 的 INC 别名偏移实测 = 32（0x20）**，即前驱写在 `SET+0x20`（A5 为 +0x08）；两轮读数 0→1→2 正常递增，SET/INC 行为符合预期。
+
+### chain 与 swa：确定性失败（需蓝区修复）
+
+现象：`run_full_wave.sh 0 <capture>`（chain）两次重试、swa bundle 手动跑（`swa/run.sh 0 swa_build-izhzp00j/bundle <out>`）一次，**三次同一错误**：
+
+```
+_task_interface.RunPreparationRefused: prepare_native_run failed with code -1000
+  (run_id=0 slot=0 generation=1 dispatch_id=0 run_epoch=1)
+```
+
+定位链（-1000 = `PTO_RUNTIME_ERR_BASE` = `PTO_RUNTIME_ERR_INTERNAL`，其定义注释明言"diagnosis is the log line that preceded it"）：
+
+1. host 侧诊断行（`capture/L0/host-logs/host.<pid>.log`）：
+   `[ERROR] publish_calendar_state: [state.h:431] A5 HBG calendar: state layout overflow`
+2. 前置 INFO 正常：`RT2 bind: 7 tensors + 1 scalars, host orchestration mode` → `host-orch: submitted 6 tasks on host` → 绑定阶段即挂，**首个 run（run_id=0）准备就被拒**。
+3. 代码位置：`src/a5/runtime/host_build_graph/host/state.h:431` → `plan_layout(...)` 返回 false（`host/region_plan.h:121`）。
+
+`plan_layout` 返回 false 的全部分支（六段链的任务量不可能触发算术溢出，剩参数校验）：
+
+- `cluster_count > SCHEDULER_CLUSTER_CAPACITY`（= `SCHEDULER_WORKER_CAPACITY/3` = **108/3 = 36**，`runtime/scheduler/scheduler_types.h:37-39`）
+- `task_timing_workers > SCHEDULER_WORKER_CAPACITY`（108）
+- `graph.invocation_count > table_task_count` / `mix_task_count > task_count`
+- 各 `reserve` 的 uint64 算术溢出（本量级不可能）
+
+**主要嫌疑：cluster 容量与 A6 960 拓扑不匹配。** 设备为 54C+54V（108 lanes，54 blocks）；`cluster_count = worker_count / PLATFORM_CORES_PER_BLOCKDIM`（state.h:282），而 MIX 逻辑按每 cluster 3 slots（1C+2V，`PLATFORM_CORES_PER_BLOCKDIM=3`，A5 式 block）假设。若 worker_count 取 108 且按 3 核/block 折算为 36 恰好压线；任何按 2 lanes/block（A6 的 1C+1V）或 54 clusters 的折算都会直接超 36 上限。建议：在 `plan_layout` 入口打印全部入参一次即可精确定位；同时核对 `PLATFORM_CORES_PER_BLOCKDIM` 与 A6 960 block 结构的匹配。
+
+复现与现场（均在服务器）：
+
+- 批次 `build/yellow-20261201/`：`chain-xs5adr0v/`、`chain-6dc3l2h2/`（各含 capture/L0/host-logs）
+- swa 手动现场：`/npu/machine/z00880344/a6-swa-port/swa-manual-20261201/`
+- prepare 侧全绿（gm/gm_build/runtime/swa_build/probe_build 全 ok），**蓝区修复后直接重跑 `yellow.py run <batch> --device 0` 即可**（ok 步骤全部 reuse，chain/swa 会重试）。
+
+## 环境披露（对蓝区重要）
+
+1. **gm_source 私仓不可达**：默认拉 mihudaner/simpler-a6（404），改用 `--gm-checkout /npu/w00949861/pypto/simpler`（该 checkout 恰在 pin `2f3053ca0`）。
+2. **pto-isa pin 获取坑**：pin `d5008d76` 在 github hw-native-sys/pto-isa **全量 clone 中存在**，但 `simpler_setup/pto_isa.py` 的 `clone --no-checkout` + checkout 流程拿不到它（github 3 次 + gitcode 回退 1 次全部 "could not be checked out"；gitcode 镜像落后、无此 commit）。期间该脚本会反复删除 `build/pto-isa`。手动放置 pristine checkout（全量 clone 后 `checkout --detach d5008d76`）即可走 warm-cache 路径通过。**干净环境跑 prepare 大概率踩同一坑。**
+3. **007 checkout 的 build/ 被早期污染构建写入**（源码与受管文件未动，`git status` 的 M/?? 均为同事自身文档/结果改动）：
+   - `build/cache/a6/onboard/percounter/{aicore,aicpu,host}`：clean rebuild 覆盖（12-01 21:1x）
+   - `build/lib/a6/dispatcher`（21:20）、`build/lib/a6/onboard/percounter`（21:21）、`build/lib/a6/onboard/host_build_graph`（20:39）
+   - 成因：本地 Python 环境曾继承 miniconda 基座指向 007 树的 editable finder，`PROJECT_ROOT` 被解析到 007 树。已修复（封闭 venv），修复后 gm_build 产物已正确落在批次 scratch 目录。是否清理 007 树 `build/` 由蓝区定（均为可再生的编译产物）。
+
+## 待蓝区
+
+1. 修复 `plan_layout` 拒绝（chain + swa 全被挡，本批次数据只差这两步）。
+2. 修复后通知黄区重跑 run（batch `yellow-20261201` 可复用，预计一次跑完）。
+3. 决定 007 树 `build/` 写入残留的处置
 ## 首轮结果填在这里
 
 把 `$BATCH/feedback.json` 的短结果填进本表；可选旧 GM 原子版另取 `$BATCH/gm-atomic-result/summary.json`。黄区执行脚本即可，蓝区负责比较和后续代码改动。
