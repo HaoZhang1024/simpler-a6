@@ -1,5 +1,21 @@
 # A6 日历调度 · CntNotify 首跑交接
 
+## 黄区本次只补六段链和 SWA
+
+设备 0 的上一批已完成 GM 板测、单核 INC 和 HSCB 资料登记。两个业务用例都在 Host 的 `plan_layout` 被拒绝，尚未进入业务核。A6 正确算出 54 个 1C1V 组，旧版布局上限却写成 `108 / 3 = 36`。修复后按平台容量建立布局，A6 可用 54 组，A5 可用 36 组。原版对 54 组返回 false；修复后 L0 和 L2 均通过同一 CPU 回归用例，55 组仍会被拒绝。
+
+在**原 Simpler checkout、原来已跑通的封闭 venv 和同一台主机**更新分支，保留 `build/yellow-20261201` 与固定 pin 的 `build/pto-isa`。下面第一条 Python 命令用于占卡前准备，第二条在分配回原逻辑 0 号 A6 后执行。
+
+```bash
+git pull --ff-only
+export OLD_BATCH="$PWD/build/yellow-20261201"
+export NEW_BATCH="$PWD/build/yellow-layout54"
+python tests/support/a6_calendar/yellow.py prepare "$NEW_BATCH" --resume-from "$OLD_BATCH"
+python tests/support/a6_calendar/yellow.py run "$NEW_BATCH" --device "${TASK_DEVICE:?填写原批次的逻辑卡号}"
+```
+
+新批次检查旧结果的版本、设备与产物，再复用通过的 GM、设备识别和 INC；重新构建当前 runtime 和 SWA 包。六段链通过后自动跑 SWA。回填新 `feedback.json` 的 `chain`、`swa` 两项或第一条新错误。HSCB 四份材料继续按已登记处理，蓝区目前只能看到文件名和摘要；如需分析新机制，请随回传附原报告里收发核、接口和实际观察的短摘录。007 源码目录里已有的 `build/` 保留给该 checkout 的使用者。
+
 本轮在一张 Ascend960 上建立日历调度的 CntNotify 基线。六段 MIX 链验证多个前驱完成后，后继核何时开跑。SWA 验证同一套日历能否正确执行业务图。目标机器为 54 个 AIC 加 54 个 AIV，按 54 组 1C1V 排表。[已有数据和比较口径](comparison.md)
 
 ## 蓝区交付
@@ -142,7 +158,7 @@ _task_interface.RunPreparationRefused: prepare_native_run failed with code -1000
 
 - 批次 `build/yellow-20261201/`：`chain-xs5adr0v/`、`chain-6dc3l2h2/`（各含 capture/L0/host-logs）
 - swa 手动现场：`/npu/machine/z00880344/a6-swa-port/swa-manual-20261201/`
-- prepare 侧全绿（gm/gm_build/runtime/swa_build/probe_build 全 ok），**蓝区修复后直接重跑 `yellow.py run <batch> --device 0` 即可**（ok 步骤全部 reuse，chain/swa 会重试）。
+- prepare 侧全绿（gm/gm_build/runtime/swa_build/probe_build 全 ok）。跨提交复测使用页首的 `--resume-from` 命令，原批次保留。
 
 ## 环境披露（对蓝区重要）
 
@@ -151,7 +167,7 @@ _task_interface.RunPreparationRefused: prepare_native_run failed with code -1000
 3. **007 checkout 的 build/ 被早期污染构建写入**（源码与受管文件未动，`git status` 的 M/?? 均为同事自身文档/结果改动）：
    - `build/cache/a6/onboard/percounter/{aicore,aicpu,host}`：clean rebuild 覆盖（12-01 21:1x）
    - `build/lib/a6/dispatcher`（21:20）、`build/lib/a6/onboard/percounter`（21:21）、`build/lib/a6/onboard/host_build_graph`（20:39）
-   - 成因：本地 Python 环境曾继承 miniconda 基座指向 007 树的 editable finder，`PROJECT_ROOT` 被解析到 007 树。已修复（封闭 venv），修复后 gm_build 产物已正确落在批次 scratch 目录。是否清理 007 树 `build/` 由蓝区定（均为可再生的编译产物）。
+   - 成因：本地 Python 环境曾继承 miniconda 基座指向 007 树的 editable finder，`PROJECT_ROOT` 被解析到 007 树。现场改用封闭 venv 后，gm_build 产物已正确落在批次 scratch 目录。
 
 ## 待蓝区
 

@@ -445,7 +445,13 @@ inline int publish_calendar_state(
             runtime->dev.chip_swimlane_level, calendar.uses_cluster_input_share,
             calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0
         )) {
-        LOG_ERROR("A5 HBG calendar: state layout overflow");
+        LOG_ERROR(
+            "%s HBG calendar: state layout rejected (clusters=%u/%u, workers=%d, timing_workers=%u/%" PRIu64
+            ", tasks=%zu, blocks=%" PRIu64 ", mix_tasks=%" PRIu64 ", profiling_level=%u)",
+            get_platform(), cluster_count, SCHEDULER_CLUSTER_CAPACITY, worker_count,
+            calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0U, SCHEDULER_WORKER_CAPACITY, task_count,
+            block_total, mix_task_count, static_cast<unsigned>(runtime->dev.chip_swimlane_level)
+        );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     constexpr uint64_t alignment = 128;
