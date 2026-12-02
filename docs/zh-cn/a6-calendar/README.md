@@ -27,19 +27,16 @@
 - 在本次补跑版本上，黄区两度需要手工放好 PTO-ISA。一次 NFS 高负载使 `git status --porcelain` 超过 30 秒，旧逻辑重新获取依赖；低负载时同一 checkout 在 4.3 秒完成检查。蓝区已补上“状态检查超时”的处理，先退避重试，仍超时就保留现有 checkout 并报告失败。
 - 从 `52dad1f2a` 更新到 `26cd74733` 时，原生 Python 扩展因编译版本不一致被拦截。现场在本项目 venv 重建扩展后通过。
 
-## 下一步
+## 优先级与下一步
 
-1. **先复用已有 L0 日志，拆设备运行中首核前、末核后的时间。** 取六段链、SWA 两个批次的每轮 `device_wall`、`aicore_wall` 及已有的设备子阶段，排除两轮预热，检查启动、调度和退出分别覆盖哪些区间。下面的命令只读原日志，使用本仓 Python 模块：
+| 顺序 | 目标 | 状态与交付 |
+| --- | --- | --- |
+| 1 · A6 CntNotify 日历基线 | 保留 A5 的 Host 逐核排表与按完成阈值放行，在 A6 上绑定实际的 SET/INC，适配 1C1V | 已在 A6 真机通过六段链（434 次成员执行）和 SWA（645 次、25 份参考）。当前以这套同步完成路径作为 A 组。旧 GM 日历的实现差异见[三版对照](comparison.md#calendar-backends) |
+| 2 · HSCB 替代关键依赖的 CntNotify | B 组让前驱通过 HSCB 报到，后继由硬件的到齐回执放行；把这条依赖从常规的 SRAM 计数与轮询路径移出 | [GitCode 接口与接入语义](comparison.md#hscb-evidence)已核对。先在六段链一条边上实现和验证，再把已验证的边型用于 SWA。黄区只需执行蓝区准备好的整组对照 |
 
-   ```bash
-   batch=build/yellow-layout54
-   .venv/bin/python -s tests/support/a6_calendar/source_python.py --module simpler_setup.tools.strace_timing -- "$batch/chain-dfj4hsys/capture/L0/host-logs" --tree
-   .venv/bin/python -s tests/support/a6_calendar/source_python.py --module simpler_setup.tools.strace_timing -- "$batch/swa-vwmgsf6k/capture/L0/rank0/host" --tree
-   ```
+首条边可选 t3→t4：有 108 次上报且只有一个后继 MIX block，已有分段打点；t1→t2 的 7.824 µs 也保留为观察点。A/B 共用同一张卡、业务二进制、输入、分块和排表，固定输出屏障、簇内 MIX 和启停协议。核对等待者恰在本轮所有必要前驱完成且结果可见之后放行，再比较 CntNotify 与 HSCB 的收发次数、末前驱返回到后继起核、整链 AICore L0 和波动。若某个 DONE 仍被其他后继或 range-tail 使用，保留对应计数并标明覆盖范围。
 
-   `--tree` 用于找已有的阶段和打点；正式轮均值沿用批次脚本排除预热后的样本。回填可用阶段的输出即可。
-2. **同源码 GM/CntNotify 对照。** 上述补跑与已存 GM 数字来自不同版本。如需归因于通知后端，用本仓同一提交、设备、输入和业务 callable，先核对核上排表，再比较六段链的五处交接和 AICore L0。已有结果足以把 t1→t2 一并列入观察。
-3. **HSCB 沿已有发现做一次有明确目标的验证。** 若既有证据足以支持，把首个端到端对照放在开销集中的实际依赖边，记录最后前驱完成、接收核看到到齐、后继起核和整链时延。用黄区已有材料先核准发送/接收角色、阈值和跨轮复用语义。
+Device 首核前后耗时和零间隔模型可以用已有记录另行分析。它们不占用 HSCB 首个对照的准备工期。
 
 ## 需要新对照时的入口
 
