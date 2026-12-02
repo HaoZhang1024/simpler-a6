@@ -91,16 +91,16 @@ def _focused_handoff(raw, source, epoch, stages, us_per_tick):
     }
 
 
-def measure_swimlane(source):
+def measure_swimlane(source, *, runtime=RUNTIME, require_completion_events=True):
     """Check per-stage block and role coverage, and derive the five inter-stage gaps."""
     raw = json.loads(source.read_text())
     metadata = raw["metadata"]
     if (
         raw.get("chip_swimlane_level") != 2
-        or metadata.get("runtime") != RUNTIME
+        or metadata.get("runtime") != runtime
         or metadata.get("scheduler_model") != "calendar"
     ):
-        raise ValueError(f"{source} must be a level-2 HBG calendar capture")
+        raise ValueError(f"{source} must be a level-2 {runtime} calendar capture")
     frequency = int(metadata["clock_freq_hz"])
     core_types = metadata["core_types"]
     if frequency <= 0 or Counter(core_types) != Counter({"aic": CLUSTERS, "aiv": CLUSTERS}):
@@ -162,7 +162,8 @@ def measure_swimlane(source):
         "stages": stages,
         "worker_wall_us": (stages[-1]["last_tick"] - stages[0]["first_tick"]) * us_per_tick,
         "handoff_us": {f"t{i}->t{i + 1}": value for i, value in enumerate(gaps)},
-        "t3_to_t4": _focused_handoff(raw, source, next(iter(epochs)), stages, us_per_tick),
+        "t3_to_t4": _focused_handoff(raw, source, next(iter(epochs)), stages, us_per_tick)
+        if require_completion_events else None,
     }
 
 

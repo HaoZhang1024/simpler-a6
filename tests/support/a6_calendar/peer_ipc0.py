@@ -105,18 +105,51 @@ def fingerprint(path):
     return h.hexdigest()
 
 
-def run(args, feedback):
+def identify_board(identify):
     device = os.environ.get("TASK_DEVICE", "")
     if not device.isascii() or not device.isdecimal():
         raise ValueError("Run inside a single-device allocation with TASK_DEVICE")
-    board = subprocess.run([args.identify.resolve(strict=True), device, "--identify"], capture_output=True,
+    board = subprocess.run([identify.resolve(strict=True), device, "--identify"], capture_output=True,
                            text=True, timeout=30)
     if board.returncode:
         raise ValueError(f"A6 identification failed: {board.stderr.strip()}")
     identity = json.loads(board.stdout)
     if identity.get("passed") is not True or identity.get("device") != int(device) or not identity["soc"].startswith("Ascend960"):
         raise ValueError("Expected the allocated Ascend960")
-    feedback["board"] = identity
+    return identity
+
+
+def image_hashes(runner, bundle, libs, runtime):
+    names = ("libhost_runtime.so", "libaicpu_kernel.so", "aicore_kernel.o")
+    images = [runner, bundle / "callable.bin", *(libs / runtime / n for n in names),
+              libs.parent / "dispatcher/libsimpler_aicpu_dispatcher.so"]
+    return {f.name: fingerprint(f) for f in images}
+
+
+def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, rounds):
+    rank = folder / "rank0"
+    logs = rank / "ascend"
+    logs.mkdir(parents=True)
+    command = [runner, bundle, libs, str(device), "0", folder / "rootinfo", rank, str(level), str(warmup),
+               str(rounds), f"--runtime={runtime}"]
+    env = {**os.environ, "ASCEND_PROCESS_LOG_PATH": str(logs), "SIMPLER_DEVICE_STRACE_ENABLE": "1",
+           "DSV41_RECORD_PATH": str(rank / "submissions.bin"), "DSV41_ORIGINAL_ORCH": str(bundle / "orchestration.so")}
+    with (folder / "console.log").open("w", encoding="utf-8") as log:
+        subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+    verdict = read_json(rank / "result.json")
+    console = (folder / "console.log").read_text(errors="replace").splitlines()
+    expected = [f"run={i} scheduler_mode=5 profiling={level} warmup={int(i < warmup)}"
+                for i in range(warmup + rounds)]
+    if (verdict.get("passed") is not True or verdict.get("numerical_validation") is not True
+            or verdict.get("device") != int(device) or verdict.get("runtime") != runtime
+            or [line.strip() for line in console if line.strip().startswith("run=")] != expected):
+        raise ValueError("Missing passing numerical check or calendar mode 5")
+    return verdict
+
+
+def run(args, feedback):
+    board = identify_board(args.identify)
+    feedback["board"] = board
     bundle = args.bundle.resolve(strict=True)
     case = read_json(bundle / "case.json")
     if "diamond" not in str(case.get("case", "")).lower() or case.get("device_count", 1) != 1:
@@ -125,28 +158,12 @@ def run(args, feedback):
         raise ValueError("Expected an analytical snapshot and its reference outputs")
     libs = args.libraries.resolve(strict=True)
     runner = args.runner.resolve(strict=True)
-    names = ("libhost_runtime.so", "libaicpu_kernel.so", "aicore_kernel.o")
-    images = [runner, bundle / "callable.bin", *(libs / args.runtime / n for n in names),
-              libs.parent / "dispatcher/libsimpler_aicpu_dispatcher.so"]
     feedback.update(case=case["case"], variant=case.get("variant"), runtime=args.runtime,
-                    images={f.name: fingerprint(f) for f in images})
+                    images=image_hashes(runner, bundle, libs, args.runtime))
     folder = args.output.resolve()
-    rank = folder / "rank0"
-    logs = rank / "ascend"
-    logs.mkdir(parents=True)
-    command = [runner, bundle, libs, device, "0", folder / "rootinfo", rank, "2", "0", "1",
-               f"--runtime={args.runtime}"]
-    env = {**os.environ, "ASCEND_PROCESS_LOG_PATH": str(logs), "SIMPLER_DEVICE_STRACE_ENABLE": "1",
-           "DSV41_RECORD_PATH": str(rank / "submissions.bin"), "DSV41_ORIGINAL_ORCH": str(bundle / "orchestration.so")}
-    with (folder / "console.log").open("w", encoding="utf-8") as log:
-        subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
-    verdict = read_json(rank / "result.json")
-    feedback["runner_result"] = verdict
-    if (verdict.get("passed") is not True or verdict.get("numerical_validation") is not True
-            or verdict.get("device") != int(device) or verdict.get("runtime") != args.runtime
-            or "scheduler_mode=5 profiling=2" not in (folder / "console.log").read_text(errors="replace")):
-        raise ValueError("Missing passing numerical check or calendar mode 5")
-    return collect(rank)
+    feedback["runner_result"] = run_native(runner, bundle, libs, args.runtime, board["device"], folder,
+                                           level=2, warmup=0, rounds=1)
+    return collect(folder / "rank0")
 
 
 def main():
