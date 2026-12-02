@@ -2,24 +2,8 @@
 
 ## 最新回填区
 
-黄区可以直接把新结果贴在这里，原始输出、现象或简短摘录都行。蓝区核对后把批次记录归到本页，把可比较的数据和结论更新到[性能对比](comparison.md)。上一条回填已整理到下方的 12 月 2 日记录。
+黄区可以直接把新结果贴在这里，原始输出、现象或简短摘录都行。蓝区核对后把批次记录归到本页，把可比较的数据和结论更新到[性能对比](comparison.md)。本次补充已归入[HSCB 回传进度](#hscb-回传进度)。
 
-来源：007 checkout（`a6-migrate-case` @ `2f3053ca0`）**未提交**文档 `tests/fdwic/a6_dsv41_scheduler/doc/a6-hscb.md`（623 行）扫描摘要，转交蓝区避免重复探针。本批任务 2 证据为接口级（参考头/本机 CANN 原语/资源窗）；以下是指令级 probe 实测，两者互补。
-
-**已跑通（手工复刻新版头文件常量的 probe）**：
-
-- A6 GroupSync 协议实测可用：AIC/AIV wait=`0x21C000000 / 0x21C010000 + get_only_coreid()×0x20000`、record=+8、notifyIdx=`groupID+77824+160×acsqId`；旧 `MakeBarrier`（base 0x400000、+0x04/+0x10）在 A6 全挂（507015/507046），勿再用
-- 四方向 1→1（C→C、V→V、C→V、V→C）全过；54C barrier、54V barrier、**混合 54C+54V 同组 expect=108** 全过
-- 关键语义（对日历 t3→t4 直接相关）：**WaitClr（clearFlag=1）要求至少一笔 Record 在其后到达**（record 先、WaitClr 后 → 507046 超时）；**Wait（clearFlag=0）可当 late waiter**（同 launch 54 record 先、Wait 后 → 通过）；pre-arm + WaitClr 通过
-- 身份陷阱：地址步进必须用 `get_only_coreid()`（`get_coreid()` 含 die/槽位编码），C/V 身份用编译宏 `__DAV_CUBE__/__DAV_VEC__`，`get_coreid()>=64` 判型会 producer/consumer 错位
-
-**未完成（B 组接入前置）**：
-
-1. 跨 launch/stream 的 late waiter 此前全部误用 WaitClr（507046），需用 Wait（clearFlag=0）重测后才能下"跨 launch 是否保留 group 状态"的结论
-2. 多轮 reset/epoch 未证明（仅同 launch 连续 2 轮通过）
-3. 官方 `GroupSync<scb_id>` 公共接口本机 CANN 9.3.0 缺失（probe 为手工复刻；正式接入需 asc-devkit 新版，勿长期依赖 impl 头）
-4. t3→t4 接入方案未定：混合组 expect=108（一次叫醒，最接近 A5 DMB 语义）vs 同类型组+跨类型完成计数；聚合 owner 模式可选
-5. 建议优先 **Wait 不清零 + 轮次边界显式 reset**，并保留 CntNotify/GM 计数作正确性阈值与 fallback
 ## 12 月 2 日 · 54 组布局修复已通过实卡验证
 
 | 项目 | 黄区结果 |
@@ -35,7 +19,15 @@
 
 ### HSCB 回传进度
 
-已收到报告摘录。黄区登记了现场报告（4526 B，摘要 `da017a04…`）、GroupSync 参考头（7003 B，`ba3e79ac…`）和本机 CANN 两个 HSCB 接口/实现头。摘录给出了邮箱地址、通知编号、订阅阈值及本核 short register 放行流程。设备资源映射有实测，本批未附 HSCB 跨核收发的指令级实测。蓝区按这一区分记录，[接口细节和证据范围](comparison.md#hscb-evidence)单列。需要继续核对时转交已有原文或可分享的代码段即可。
+黄区在 12 月 2 日转交了现场未提交的 `a6-hscb.md`（623 行）的实测摘要。此前登记的现场报告、GroupSync 参考头及两个 SDK 头文件用于核对接口和映射；这次补充的是按新版 GroupSync 邮箱协议编写的指令级探针结果。原始日志和探针源码留在黄区，Git 中可复查的是这份摘要。[本次回填原文](https://github.com/HaoZhang1024/simpler-a6/blob/8f20d26289d0298999ab4ac6513b7ee93a5de375/docs/zh-cn/a6-calendar/README.md#L7-L21)
+
+| 探针场景 | 黄区已观察到 |
+| --- | --- |
+| 核间收发与到齐 | C→C、V→V、C→V、V→C 四方向 1→1 均通过；54C、54V 各自的组屏障，以及 54C+54V 同组、阈值 108 的屏障均通过 |
+| 前驱先完成、后继晚到 | 同 launch 先发 54 次 `Record` 再用 `Wait(clearFlag=0)` 通过。先报到再 `WaitClr(clearFlag=1)` 出现 507046 超时；先登记 `WaitClr` 再上报通过 |
+| 复用与版本 | 同 launch 连续两轮通过。跨 launch/stream 的晚等测试此前用了 `WaitClr`，无法据此判定不清零 `Wait` 的跨次语义。现场 CANN 9.3.0 缺少新版公共 `GroupSync<scb_id>` 封装，探针复刻了参考实现 |
+
+本仓默认日历仍用 CntNotify。四方向和组屏障结果可直接复用。下一次验证集中在同一 launch 的真实依赖、业务输出可见性和多轮隔离。核号用法、旧接口冲突及 B 组的计时边界见[HSCB 证据与接入判定](comparison.md#hscb-evidence)。
 
 ### 工具环境记录
 
@@ -48,9 +40,9 @@
 | 顺序 | 目标 | 状态与交付 |
 | --- | --- | --- |
 | 1 · A6 CntNotify 日历基线 | 保留 A5 的 Host 逐核排表与按完成阈值放行，在 A6 上绑定实际的 SET/INC，适配 1C1V | 已在 A6 真机通过六段链（434 次成员执行）和 SWA（645 次、25 份参考）。当前以这套同步完成路径作为 A 组。旧 GM 日历的实现差异见[三版对照](comparison.md#calendar-backends) |
-| 2 · HSCB 替代关键依赖的 CntNotify | B 组让前驱通过 HSCB 报到，后继由硬件的到齐回执放行；把这条依赖从常规的 SRAM 计数与轮询路径移出 | [GitCode 接口与接入语义](comparison.md#hscb-evidence)已核对。先在六段链一条边上实现和验证，再把已验证的边型用于 SWA。黄区只需执行蓝区准备好的整组对照 |
+| 2 · HSCB 替代关键依赖的 CntNotify | B 组让前驱通过 HSCB 报到，后继由硬件的到齐回执放行；把这条依赖从常规的 SRAM 计数与轮询路径移出 | 新版混合组到齐及同 launch 晚等分别有实卡记录。蓝区优先实现混合组 `expect=108` 的 t3→t4，黄区用一组配对测试验证整条依赖，再判断是否扩到 SWA。[证据与接入判定](comparison.md#hscb-evidence) |
 
-首条边可选 t3→t4：有 108 次上报且只有一个后继 MIX block，已有分段打点；t1→t2 的 7.824 µs 也保留为观察点。A/B 共用同一张卡、业务二进制、输入、分块和排表，固定输出屏障、簇内 MIX 和启停协议。核对等待者恰在本轮所有必要前驱完成且结果可见之后放行，再比较 CntNotify 与 HSCB 的收发次数、末前驱返回到后继起核、整链 AICore L0 和波动。若某个 DONE 仍被其他后继或 range-tail 使用，保留对应计数并标明覆盖范围。
+首条候选边 t3→t4 让 54C+54V 各报一次，t4 所在 MIX 组的 C 用不清零的 Wait 等本轮 108 次到齐，再通过 SSBUF 放行 V。先隔离通知组的轮次，验证最后到达者的输出已可见、前一轮不会误放行；t1→t2 的 7.824 µs 也保留为观察点。A/B 共用同一张卡、业务二进制、输入、分块和排表，固定输出屏障、簇内 MIX 和启停协议。核对等待者恰在本轮所有必要前驱完成且结果可见之后放行，再比较 CntNotify 与 HSCB 的收发次数、末前驱返回到后继起核、整链 AICore L0 和波动。若某个 DONE 仍被其他后继或 range-tail 使用，保留对应计数并标明覆盖范围。
 
 Device 首核前后耗时和零间隔模型可以用已有记录另行分析。它们不占用 HSCB 首个对照的准备工期。
 

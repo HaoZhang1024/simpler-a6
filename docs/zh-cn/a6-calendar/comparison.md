@@ -47,20 +47,24 @@ CntNotify 的两项 L0 各预热 2 轮、正式测量 10 轮，L2 独立采 1 �
 
 <a id="hscb-evidence"></a>
 
-## HSCB 新发现能说明什么
+## HSCB：新版 GroupSync 的实测与日历接入边界
 
-**GitCode 9.3.0 能直接定位的入口是 `AscendC::BlockSync::MakeBarrier(groupID, arriveNum)`。** 对 `__NPU_ARCH__ == 9201`，实现先清本核回执寄存器、做流水屏障，再依次执行 `SendWait`、`Record`、`WaitSPR`。前两步通过 `Hscb::Store<uint64_t, true>` 发送等待订阅与到达命令；最后一步用 `__wait_ast_scb` 等本核回执。完整入口让每个参与核都登记等待、上报并等待。公开文档里另一个以 GM workspace 构建的 `GroupBarrier<MTE3_MODE>` 用于 AIV 组同步，不能用那个同名接口论证这里的 HSCB 路径。[公开声明](https://gitcode.com/cann/asc-devkit/blob/09fae5b994c471bf492dd8a98314a4f3b6f8d33f/include/basic_api/kernel_operator_block_sync_intf.h#L103-L110) · [9201 实现](https://gitcode.com/cann/asc-devkit/blob/09fae5b994c471bf492dd8a98314a4f3b6f8d33f/impl/basic_api/dav_9201/kernel_operator_sync_impl.h#L1090-L1139) · [HSCB 原语](https://gitcode.com/cann/asc-devkit/blob/09fae5b994c471bf492dd8a98314a4f3b6f8d33f/impl/basic_api/dav_9201/kernel_operator_hscb_impl.h#L29-L76) · [GM GroupBarrier 文档](https://asc.gitcode.com/api/SIMD-API/basic_api/sync_control/inter_core_sync/GroupBarrier.html)
+12 月 2 日的补充来自黄区未提交的 623 行探针记录摘要，测试按新版参考头复刻 GroupSync 协议。本仓尚无 HSCB 版六段链或 SWA 时延。先前的 CP1 资源窗映射和编译器原语证明了接口可用；本次四方向 1→1 通知和混合组屏障补上了设备行为证据。[指令级探针摘要](https://github.com/HaoZhang1024/simpler-a6/blob/8f20d26289d0298999ab4ac6513b7ee93a5de375/docs/zh-cn/a6-calendar/README.md#L7-L21) · [此前的资源映射与参考头](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#L64-L68)
 
-**用于日历的接法**是按前驱和后继分工：Host 为选定依赖绑定通知编号、接收者和阈值；生产者在原完成发布点保证业务输出可见后只上报一次并继续；消费者在原输入等待点订阅/等待同一编号，硬件计满后通过本核回执放行。所选依赖的就绪条件由 HSCB 承担，后继无需反复读 CntNotify SET。预订阅还是允许“先报到、后订阅”，取决于该接口能否保留早到事件；还要明确通知编号与本核回执槽的占用、清零、跨轮复用和取消退场。实现可从[Host 日历绑定](../../../src/a5/runtime/host_build_graph/host/calendar_image.h)与[核侧完成/等待](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)切入。
-
-| 证据 | 黄区回填的内容 | 能支持的结论 |
+| 验证点 | 已回填的结果 | 对日历的含义 |
 | --- | --- | --- |
-| 资源映射实测 | 设备 0 上 CP1 可映射 HSCB_AICORE；RES_AICORE 每个资源窗 2 MiB，分别覆盖一个 AIC 和一个 AIV，70 个物理资源槽；CP2 映射返回 65534 | 确认对应进程看到的窗口及权限。CP1 是 AICPU 一侧，发送 AICore 的对端写权限还需单独证据 |
-| GroupSync 参考实现 | 每核 wait 邮箱的参考基址为 AIC `0x21C000000`、AIV `0x21C010000`，核间步长 `0x20000`，record 口相对 wait 口加 8。生产者向本核 record 上报，等待者向本核 wait 订阅同一 `notifyIdx`（参考编码 `groupID + 77824 + 160 × acsqId`）及 `EXPECT_NUM`。到齐时置本核 short register，默认槽 13，读后清零复用 | 参考协议给出了硬件按编号和阈值汇合的路径，能据此设计 C/V 通知实验。数据流是双方各写本地邮箱、硬件路由；能否向另一物理核的 DMB 直接写序号是另一项能力 |
-| 工具链接口 | 本机 CANN 9.3.0（1022）有 HSCB Store、Load、Sync、WaitSpr、Atomic 和 RedAtomic 原语；回填称该版未提供所引的 GroupSync 封装 | 有实现上述协议的候选原语。本批未回传一次 AIC→AIV 或 AIV→AIC 的指令级收发、跨轮阈值正确性或配对时延，HSCB 性能收益待实测 |
+| 核型与到齐阈值 | C→C、V→V、C→V、V→C 的 1→1 均通过；54C、54V 分别通过；54C+54V 的同组屏障以 `expect=108` 通过 | 可以优先让 t3 的 108 个成员直接贡献，无需预先引入 C 核代报。但“混合屏障”和“108 个生产者继续执行、单个晚到后继放行”仍是两种场景 |
+| 晚到等待者 | 同 launch 的 54 次 Record 已全部发出，再登记 `Wait(clearFlag=0)` 能通过；先 Record 再 `WaitClr(clearFlag=1)` 超时（507046）。先登记 `WaitClr`，再 Record 通过。摘要报告的 WaitClr 用法要求至少一次 Record 在登记之后发生 | 日历首版优先采用不清零的 Wait；接收核到达等待行时部分甚至全部生产者可能已经返回 |
+| 通知组复用 | 同 launch 连续两轮通过。跨 launch/stream 的旧晚等试验使用 WaitClr | 跨 launch/stream 对 `clearFlag=0` 的行为仍未知。t3→t4 是一次运行内的依赖，先把每轮的组号/代际隔离或组状态复位做实。清本核回执槽与复位整组到达数分别验证 |
 
-上表的逐核邮箱、`notifyIdx` 编码和槽 13 来自黄区的 GroupSync 参考头。已查 GitCode `cann/asc-devkit` 的 `9.3.0@09fae5b99` 与 `master@8e5b0312e` 文件树，均未找到同名的 `kernel_operator_group_sync_impl_arch_9201.h`。公开 9.3.0 的 MakeBarrier 使用另一套命令窗口和回执槽 0；实施时按一个版本完整采用，避免拼接两套地址或编码。历史板测中 54 个 Cube 跑过同轮 MakeBarrier，直接 Store/Load 传业务序号没有得到预期值；这两项观测与跨阶段 C/V 定向放行分别看。[A6 既有观察](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/a6_dsv41_scheduler/results/007-calendar-scheduler/README.zh-CN.md#跨核提醒与-hscb)
+**地址与身份。** 成功探针按编译核型选邮箱基址，AIC 为 `0x21C000000`，AIV 为 `0x21C010000`。在各自基址上加 `get_only_coreid() × 0x20000` 得本核 wait 口，record 口再加 8 字节。C/V 判型使用 `__DAV_CUBE__` / `__DAV_VEC__`；`get_coreid()` 含 die 和槽位编码，按它的值与 64 比较会把收发角色分错。通知编号按参考头的 `groupID + 77824 + 160 × acsqId` 编码，参考头默认本核回执槽为 13。
 
-以 t3→t4 为例，本仓 CntNotify 的这一轮有 108 次完成上报。若改由 54 个 C 代表各自的 C/V 对上报，必须先证明对应 V 已完成且结果可见。HSCB 可能省下等待核的 SRAM 轮询、复查间隔和多核争用；每个必要前驱仍要上报，后继也有订阅、唤醒、核内起跑等开销。是否缩短交接由同一 A6 日历的成对实测判定；公开接口描述不能证明芯片内部物理上绕开所有 STARS 组件。
+**消息的实际走向。** 生产者在业务输出可见后向本核 record 口报到并继续，后继向本核 wait 口订阅同一 `notifyIdx` 和到齐数，硬件按编号汇合并给后继本核回执。四方向通过说明这条邮箱通知路径可跨 C/V；A5 式“写另一核 DATA_MAIN_BASE”是另一种访问，本次没有对应的对端 DMB 读回记录。
 
-阶段报告摘录还列出 A6 / A5 CntNotify issue 0.616 / 0.133 µs，未附这一对数的操作、并发度、名次和计时终点；先保留为待核的报告读数。下一次归因优先使用同卡、同实现、同排表的关键边和整图数据。黄区无需为整理本次结果重跑。[HSCB 摘录原文](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#L64-L68) · [交接与页首回填区](README.md#最新回填区)
+**版本差异。** 本机 CANN 9.3.0 提供 HSCB Store、Load、Sync、WaitSpr 等原语，未提供此次复刻的公共 `GroupSync<scb_id>`。所查 GitCode 9.3.0 的 `BlockSync::MakeBarrier` 使用另一套窗口（基址 `0x400000` / `0x410000`）和回执槽 0。早期记录有一次 54 Cube 成功，本次转述则记录旧窗口探针报 507015/507046。两份记录没有给出可配对的探针镜像和条件，原因尚未核清。本次日历接入以新版已测协议为依据；长期接入需锁定匹配的 SDK 公共接口或在本仓维护明确版本的适配。[GitCode 9.3.0 实现](https://gitcode.com/cann/asc-devkit/blob/09fae5b994c471bf492dd8a98314a4f3b6f8d33f/impl/basic_api/dav_9201/kernel_operator_sync_impl.h#L1051-L1139) · [早期记录](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/a6_dsv41_scheduler/results/007-calendar-scheduler/README.zh-CN.md#跨核提醒与-hscb)
+
+### t3→t4 的 B 组判定
+
+1. Host 给本轮目标边绑定通知组和等待者；t3 的 54 个 C 和 54 个 V 各在原输出屏障后 Record 一次。t4 的 C 用 `Wait(clearFlag=0)` 等 108 次贡献，收到回执后沿原有 SSBUF 放行同组 V。[日历绑定](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [完成发布与输入等待](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
+2. 一组集成对照中检查提前上报、最晚前驱的输出可见、连续回放及异常退出时的资源回收。黄区建议的“轮次边界显式 reset”是候选方案，多轮正确性仍需实测。仅在语义验证阶段用 CntNotify 对账；性能 B 组的目标边由 HSCB 自己放行，其他消费者或生命周期仍需的 CntNotify 计数按原用途保留。
+3. 在同卡、同提交、同输入和同排表上核对 434 次执行及数值，比较交接和 AICore L0，再决定是否用于 SWA。当前 CntNotify 的单轮 t3→t4 为 1.984 µs；尚无配对 HSCB 样本。前份摘要转述的 CntNotify issue 0.616 / 0.133 µs 仍缺操作、并发度和计时终点，不能用作 HSCB 加速量。[交接与回填](README.md#最新回填区)
