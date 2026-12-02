@@ -1,7 +1,88 @@
 # A6 日历调度 · 黄区执行和回填
 
 本仓提供 A6 的 `host_build_graph` 日历、两种用例、冻结输入和参考输出。设备为 Ascend960、54 个 AIC 加 54 个 AIV。默认完成计数使用 STARS CntNotify：前驱向 `SET + 0x20` 写 1，后继读 SET，达到阈值后放行。A6 是否能用 HSCB 进一步缩短核间交接，等现场已有材料回传后再设计同卡对照。[性能数据与口径](comparison.md)
+## 批次与环境
 
+- 仓库：simpler-a6 @ calendar-cntnotify。首轮 commit `52dad1f2ae2a8d1947af2e063ebd4f415139acd0`；**修复补跑 commit `26cd74733804e46ce057523f892042d93d86522d`**（蓝区 12-01 推送 "Fix: size the A6 calendar layout for 54 clusters"，pto_isa.pin 不变 `d5008d76`）
+- 批次：首轮 `build/yellow-20261201/`；修复补跑 `build/yellow-layout54/`（`--resume-from` 导入首轮 gm/gm_build/gm_live/probe_build/board/inc，重建 runtime+swa_build；feedback.json revision 校验通过）
+- 设备：0 号卡 Ascend960DT_966B7，**54 AIC + 54 AIV**（board identify: `{"passed": true, "soc": "Ascend960DT_966B7", "aic": 54, "aiv": 54}`）
+- CANN 9.3.0（1022）。当日设备健康：board / gm_live / inc 全过，无 507018。
+
+## 任务 1 · GM 完成计数 —— 完成
+
+gm（007 报告复用，step gm-8rqq3wi2）：
+
+| 指标         | lddev   | atomic（对照） |
+| ------------ | ------- | -------------- |
+| L0_AICore µs | 26.044  | 366.129        |
+| L0_Device µs | 187.595 | 486.618        |
+| L2_AICore µs | 29.383  | 372.006        |
+| L2_Device µs | 245.809 | 604.538        |
+
+run9_worker 27.732 µs；run9 gaps：t0→t1 1.618 / t1→t2 2.241 / t2→t3 2.470 / **t3→t4 9.753** / t4→t5 1.538 µs。
+
+gm_live（本次新上卡采样，gm_build-9orpsu17 bundle，runtime `2f3053ca0`，callable `510b2ce4…`）：
+
+- L0_aicore 24.598 µs、L0_device 184.399 µs（与 007 报告 26.044/187.595 一致，偏差 <6%）
+- L2 t3→t4 十轮：2.724 / 9.962 / 2.774 / 2.005 / 2.964 / 2.874 / 1.629 / 2.619 / 4.242 / 1.802 µs（中位 ≈2.7，run2 出现 9.96 峰）
+
+## 任务 2 · HSCB 证据回传 —— 完成
+
+`yellow.py hscb` 已登记 4 个文件（sha256 入 feedback.json，status `received_pending_review`）：
+
+1. `/npu/machine/z00880344/a6-swa-port/hscb-evidence-20261201.md`（4526 B，`da017a04…`）——现场证据报告（GroupSync 机制、AIC/AIV 邮箱地址、payload 编码、Hscb 原语清单、A6 CntNotify issue 0.616µs vs A5 0.133µs）
+2. `hscb-refs/kernel_operator_group_sync_impl_arch_9201.h`（7003 B，`ba3e79ac…`）——asc-devkit 参考头快照
+3. 4. 本机 CANN 9.3.0 的 `inner_kernel_operator_hscb_intf.h` + `dav_9201/kernel_operator_hscb_impl.h`
+
+## 任务 3 · CntNotify 日历 —— 完成（修复补跑通过）
+
+### 单核探针（首轮，补跑批次复用）
+
+- **probe_build / board**：cntnotify_probe 构建过、设备识别过（如上）。
+- **inc**：`{"passed": true, "mapping_bytes": 4, "inc_offset": 32, "readings": [[0,1,2],[0,1,2]]}` —— **A6 的 INC 别名偏移实测 = 32（0x20）**，即前驱写在 `SET+0x20`（A5 为 +0x08）；两轮读数 0→1→2 正常递增，SET/INC 行为符合预期。
+
+### 首轮 chain/swa 失败与定位（已由蓝区 26cd74733 修复）
+
+首轮（52dad1f2）chain 两次 + swa 手动一次，确定性同错：`RunPreparationRefused: prepare_native_run failed with code -1000`（= PTO_RUNTIME_ERR_INTERNAL）；host 诊断行 `[ERROR] publish_calendar_state: [state.h:431] A5 HBG calendar: state layout overflow`，`plan_layout`（region_plan.h:121）拒绝。定位结论：`SCHEDULER_CLUSTER_CAPACITY = SCHEDULER_WORKER_CAPACITY/3 = 108/3 = 36` < A6 960 的 54 clusters（54C+54V，108 lanes/54 blocks）。蓝区修复：`SCHEDULER_WORKER_CAPACITY = PLATFORM_MAX_CORES`、`SCHEDULER_CLUSTER_CAPACITY = PLATFORM_MAX_BLOCKDIM`（scheduler_types.h），并在 state.h 拒绝时打印全部入参。旧失败现场保留在首轮批次 `chain-xs5adr0v/`、`chain-6dc3l2h2/`。
+
+### 修复补跑结果（batch `yellow-layout54`，2026-12-02，feedback.json chain/swa 均 status ok）
+
+**chain（chain-dfj4hsys）**：L0 10 轮（+2 warmup）每轮"六段输出与 padding"全部验证通过（verified_outputs 60）；L2 1 轮（+2 warmup）同样全过（verified_outputs 6）。六段 t0~t5 成员 54/108/54/108/2/108，共 434 次执行，bind_slots [2]：
+
+| 指标              | 值                                                           |
+| ----------------- | ------------------------------------------------------------ |
+| L0 aicore µs      | mean 25.4426 / median 25.162 / min 24.097 / max 26.709       |
+| L0 device µs      | mean 529.1911 / median 546.6305 / min 454.782 / max 596.921  |
+| L2 worker_wall µs | 28.832                                                       |
+| handoff µs        | t0→t1 3.824 / t1→t2 7.824 / t2→t3 1.44 / **t3→t4 1.984** / t4→t5 1.401 |
+| t3→t4 分解 µs     | last_return→last_issue 0.086（108 completion issues）/ last_issue→cube_inputs_ready 1.26 / cube_inputs_ready→first_start 0.638 |
+
+（对照：首轮 gm run9 t3→t4 9.753 µs、gm_live L2 十轮中位 ≈2.7 µs，本批 chain L2 t3→t4 1.984 µs 一致。）
+
+**swa（swa-vwmgsf6k）**：L0/L2 各 **25 个参考缓冲每轮全部验证通过**；L0_aicore 255.1194 µs、L0_device 778.5914 µs；L2 645 次执行 worker 255.85 µs（schedule 末任务 34 号 217.109→255.85 µs 收尾），bind_slots [5]。构建指纹：simpler `26cd74733804`、fixture `2f3053ca0`、pto_isa `d5008d76`。
+
+### HSCB 报告短摘录（README 要求随回执附"收发核、接口、实际观察"）
+
+- **收发核**：每核一个邮箱对（HSCB 物理地址，按核 stride 0x20000）；AIC wait=`0x21C000000+0x20000×core`、AIV wait=`0x21C010000+0x20000×core`，record=+8。AIC/AIV 独立基址 → **Cube↔Vector 双向定向通知与组屏障均支持**；到达者写自己 record 口（payload 含 17 位 notifyIdx = groupID+77824+160×acsqId），等待者向自己 wait 口写订阅（notifyIdx、期望数、目标 short reg），硬件按 notifyIdx 路由计数；GroupSync 默认 scb_id=13，置 1 后 `SetIpcShortRegImpl(scb_id,0)` 清零复用。
+- **接口**（本机 CANN 9.3.0 bisheng 内建，`AscendC::Hscb::`）：`__st_hscb`（Store，异步写 8/16/32/64 位）、`__ld_hscb_u8/u16/u32/s64`（Load）、`__sync_hscb`（Sync，先等指定 pipe 完成再写，数据落定语义，可挂 MTE3）、`__wait_ast_scb`（WaitSpr，事件等待本核 short reg，非轮询）、`__atom_add/min/max/cas/exch_hscb`（32/64 位原子）、`__red_add/max/min_hscb`（规约）。
+- **实际观察**：resmap 实测（设备 0，2026-11 上旬）HSCB_AICORE 资源窗存在且 CP1(aicpu_scheduler) 会话可映射（窗口 0x4096B）；RES_AICORE/CP1 每 res_id 独立 2 MiB 窗（1MiB AIC + 1MiB AIV@+0x100000，70 物理槽=2×35，MAX_AICORE_NUM=140）；CP2 映射被拒（rc=65534）。**到齐计数由硬件承载**：wait 订阅 payload 含 EXPECT_NUM（memNum<<32），收满 memNum 个 arrive 才置 short reg=1，软件无需 FAA/CAS 计数循环。如实标注：本批为接口/资源/参考实现级证据，HSCB 指令级读写未实测。
+
+## 环境披露（对蓝区重要）
+
+1. **gm_source 私仓不可达**：默认拉 mihudaner/simpler-a6（404），改用 `--gm-checkout /npu/w00949861/pypto/simpler`（该 checkout 恰在 pin `2f3053ca0`）。
+2. **pto-isa pin 获取坑 + pristine 检查脆弱性（12-01、12-02 两次踩中）**：pin `d5008d76` 在 github hw-native-sys/pto-isa **全量 clone 中存在**，但 `simpler_setup/pto_isa.py` 的 `clone --no-checkout` + checkout 流程拿不到它（github 3 次 + gitcode 回退 1 次全部 "could not be checked out"；gitcode 镜像落后、无此 commit）。12-02 补跑又复发一例：NFS 高负载（load 14）下 `_is_pristine_at_commit` 的 `git status --porcelain` 超过 30s 超时 → 误判"不干净" → **删除了手动放好的 pristine checkout** 再走必败重 clone。低负载时（load 2，git status 4.3s）同一 checkout 直接通过。建议：超时与"脏"分开处理（超时不删、退避重查），并让 pin 可被脚本自身 clone 流程获取；否则干净环境/高负载环境 prepare 必挂。
+3. **007 checkout 的 build/ 被早期污染构建写入**（源码与受管文件未动，`git status` 的 M/?? 均为同事自身文档/结果改动）：
+   - `build/lib/a6/onboard/host_build_graph`（外来物，calendar 分支源码的产物）：**已删除恢复**
+   - `build/cache/a6/onboard/percounter/*`、`build/lib/a6/{dispatcher, onboard/percounter}`：由 007 自身源码（同 pin `2f3053ca0`）同源重建，与同事自编产物等价（原 cache 命中记录 hash 前后一致）；保留未删（删除会使 007 的 build 目录比事发前更空）
+   - 成因：本地 Python 环境曾继承 miniconda 基座指向 007 树的 editable finder，`PROJECT_ROOT` 被解析到 007 树。已修复（封闭 venv），修复后 gm_build 产物已正确落在批次 scratch 目录，后续构建不再触碰 007 树。
+4. **拉取 26cd74733 后 `.venv` 旧编译扩展被 `_assert_bindings_match_source_tree` 正确拦截**（built from 52dad1f2 vs tree 26cd74733，防 struct 布局错读），按提示 `pip install --no-build-isolation -e .` 重建即过——校验按设计工作，无需蓝区动作，记录备查。
+
+## 待蓝区
+
+1. ~~修复 `plan_layout` 拒绝~~ **已修复（26cd74733）并在 `yellow-layout54` 批次真机验证通过**（chain 六段 434 执行全过、swa 25×L0/L2 参考缓冲每轮全过）。
+2. `simpler_setup/pto_isa.py` 健壮性：见环境披露第 2 条（30s 超时误删干净 checkout + 自动 clone 拿不到 pin `d5008d76`）。
+3. 决定 007 树 `build/` 写入残留的处置（唯一外来物已删，同源等价产物已保留）。
+4. HSCB 后续：如安排"HSCB/CntNotify 同一条依赖边"对照实验，参考本回执短摘录与 `hscb-evidence-20261201.md` §7（GroupSync 类不在本机 CANN 9.3.0，需 asc-devkit 新工具链或按参考实现 ~80 行模式用 Hscb:: 原语移植；CntNotify 侧 A6 实测 issue 0.616µs、读 ~1.2µs
 ## 已在设备 0 开跑的批次
 
 如果已经用 `26cd74733` 启动了 `yellow-layout54`，让它跑完，直接回填现有结果。当前版本后续更新不影响正在运行的进程。
