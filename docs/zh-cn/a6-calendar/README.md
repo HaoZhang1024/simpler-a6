@@ -1,92 +1,24 @@
 # A6 日历调度 · 黄区交接
 
 ## 最新回填区
-对应蓝区 12-02 README 更新（`b4a80f8bb`）"黄区当前任务 · t3→t4 的 HSCB 对照"。以下全部来自黄区可访问的本地材料扫描（探针源码在 `/tmp/opencode/`，同事树在各自工号目录），未访问任何 GitHub 私仓。
 
-## 1. 回填 · 连续两轮之间怎样处理通知组
-
-**两轮都没有更换 groupID——都是 group 0（同一 acsqId → 同一 notifyIdx）。**
-
-### 同 launch 连续两轮（`gs2/kernel2.cpp`，2C+2V，expect m=1 → m=2）
-
-每轮固定序列（`sync_once`，两轮完全相同）：
-
-```cpp
-Store(wait口,  waitPayload(g=0, expect=m, clearFlag=1));  // WaitClr：武装时先清组计数
-Store(record口, arrivePayload(g=0));                      // 本核上报
-WaitSpr<PIPE_S>(0, 1);                                    // 阻塞到本核 short reg=1
-set_ipc_scb_0(0);                                         // 清本核回执槽
-```
-
-- **首轮放行 → 次轮第一次 Record 之间**：没有单独的组 reset；次轮的 `clearFlag=1` wait 订阅在武装时由硬件清组计数，之后到达的本轮 Record 才计数
-- **本核回执槽**：每轮 `WaitSpr` 返回后立即 `set_ipc_scb_0(0)`；kernel 入口处还有一次 `set_ipc_scb_0(0) + PipeBarrier<PIPE_ALL>` 兜底
-- 读数：两轮 sync=0
-
-### 同 stream 连续两次 launch（`mix54/host2.cpp` + `mix54/kernel.cpp`，mixed 54C+54V，两轮 expect=108）
-
-- 每次 launch 的 entry：`set_ipc_scb_0(0) + PipeBarrier<PIPE_ALL>`；108 核各 Record 一次（C 写 AIC record 口、V 写 AIV record 口，同一 group 0）
-- 放行核（block0 的 C 和 V）每轮重新 `Store(wait, WaitClr expect=108)`——清零发生在重新武装时，108 个 Record 都在其后到达
-- 读数：`round0 sync=0`、`round1 sync=0`，`c_pass=v_pass=1`
-- 未证明项不变：这两种模式都是 WaitClr 语义，**没有验证"不清零跨轮累积"**；跨独立 stream/launch 的 Wait（clearFlag=0）语义仍待重测
-
-## 2. 重大发现 · B 组原型已在同事树动工（蓝区 README 说"蓝区负责实现 HSCB 日历边"，实际已有未提交实现）
-
-`/npu/l00906051/pypto/simpler`（oahisil，分支 `a6-calendar-swa-diamond`，12-01 提交 + 未提交改动）：
-
-### HSCB 日历实现（未提交，约 +262 行）
-
-- **新文件 `runtime/scheduler/hscb_sync.h`**：日历完成计数映射为 HSCB notify 计数器。关键设计（头注释原文转述）：
-  - 每核 0x20000 步进窗口（AIC 半页 +0x0、AIV 半页 +0x10000）；record 写 +0x8、wait 写 +0x0
-  - **slot 编码进日历 add/wait 命令的 bit 48..63**（SoC SRAM 物理地址低于 bit 46，不冲突），notifyIdx = `77824 + slot + 160×acsqId`——多个日历计数器各自占一个 slot
-  - **多轮方案 = wait 的 clr 位保持 0（永不清零），计数跨轮单调累积，武装等待的期望值按 `target × (round + 1)` 递增**——与 SRAM 字的 `>= target` 语义逐轮对齐，无需每轮 reset/epoch
-  - SCB short reg 每次武装前、每次 WaitSpr 后清零；`set_ipc_scb_0` 是核内寄存器，并发核互不干扰
-  - 直接用 `__st_hscb` 内建（不走本机 CANN 缺失的 GroupSync 公共类）
-- `calendar_loop.h` +170 行、`soc_sram.h`（ADD 地址包装 `hscb_command_with_slot`）、`supervisor.h`/`calendar_image.h`/`wire_types.h`、`src/a6` 平台层；构建产物 `build/lib/a6/onboard-hscb` 与 `onboard`/`onboard-base` 并存
-
-### mpmd_diamond 三后端同卡 A/B 实测（已有数据，54c/8c × balanced/b_last/c_last × L0/L2）
-
-54c balanced L0 均值（10 样本；单位 µs）：
-
-| 后端                       | core  | device | runner_observe | api   |
-| -------------------------- | ----- | ------ | -------------- | ----- |
-| base（默认 onboard）       | 31.53 | 97.20  | 172.7          | 629.2 |
-| sramr（默认 onboard 补全） | 31.48 | 97.04  | 172.9          | 631.6 |
-| **hscb（onboard-hscb）**   | 31.98 | 97.36  | **167.5**      | 643.1 |
-
-- L0 core/device 三者基本持平（±1.5%）；hscb 的 `runner_observe` 略优（-5.2 µs / -3%）
-- 结果同时归档在其树 `results/004-mpmd-diamond-branches54-a6-sram-counters/`（SRAM 版，含 Perfetto）与 `results/005-mpmd-diamond-branches54-a6-hscb-counters/`（HSCB 版）
-- 注意：这是 diamond 用例，不是六段链；b_last/c_last 变体与 L2 数据在 `/tmp/opencode/hscb-ab/` 与上述结果目录
-
-### 六段链 HSCB 冒烟（`fwmc-hscb-smoke1`）
-
-`scheduler_mode=5` 跑了 3 轮（1 warmup + 2 正式）；console 仅 3 行 run 记录，**通过与否未从日志确认**（结果在 `rank0/ascend/run/device-0/`，黄区未逐项核对）。另有 `fwmc-sram-smoke-54b/8c8v*` 系列 SRAM 冒烟。
-
-## 3. 对蓝区排期的建议
-
-1. **B 组实现不必从零开始**：oahisil 的 hscb_sync.h 已含完整协议 + `target×(round+1)` 多轮方案 + 三后端 A/B 数据，建议蓝区直接评审/合入该实现，再按 README 计划做六段链 t3→t4（54C+54V 各 Record、t4 的 C 用 Wait(clearFlag=0) 等 108、SSBUF 放行 V）
-2. 多轮语义两条路线已有实证：probe 层 WaitClr（武装时清零）与日历层不清零+递增目标——**蓝区定版时建议选后者**（与现有 SRAM `>=target` 语义一致、无需每轮 reset），并把跨 stream/launch 的 Wait 语义补测列入 B 组验证项
-3. 黄区可承接：用同一张卡对 base/hscb 做六段链 A/B 交替（README 表 2），或先复跑 diamond 用例核对 oahisil 数据；等蓝区发布 B 组命令
-
-## 4. 环境备注
-
-- 12-02 fetch 期间仓库短暂公开 2 秒完成同步（`26cd74733..b4a80f8bb`），之后恢复私仓状态；后续同步仍需窗口或凭据
-- 确认蓝区已修复 pto-isa 超时删缓存问题（`d9c29c6d3`）、已收录 54 组修复验证数据（`c46a4feea`）与 12-02 HSCB 摘要补充
-黄区可以直接把新结果贴在这里，原始输出、现象或简短摘录都行。蓝区核对后把批次记录归到本页，把可比较的数据和结论更新到[性能对比](comparison.md)。本次补充已归入[HSCB 回传进度](#hscb-回传进度)。
+把本次反馈贴在这里，注明设备、版本或产物名。12 月 2 日回填的两轮探针、diamond 和六段链冒烟已归入[性能对比](comparison.md#hscb-evidence)。[12 月 2 日原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/9840992b2cda4c0645a33f27c6f25781a417b4a5/docs/zh-cn/a6-calendar/README.md#最新回填区)
 
 <a id="yellow-next"></a>
 
-## 黄区当前任务 · t3→t4 的 HSCB 对照
+## 黄区当前任务 · 补齐 A6 的对端提醒证据
 
-**现在可以做（不占卡）：** 如果已有探针记录写了连续两轮之间怎样处理通知组，请在页首贴出“首轮放行 → 处理组状态和本核回执槽 → 次轮第一次 Record”的几行操作与对应读数。如果当时是每轮更换 `groupID`，写明两个组号即可。只需能转述的原文或片段；此前已经回填的四方向、108 核屏障和 54 次先报后等结果直接沿用。
+正式对比在同一张 A6 上做。A 组沿用 A5 的日历语义：前驱给 SRAM DONE 加一，选中的 AIV 再提醒后继，后继复查 DONE 后放行。B 组用 HSCB 同时承担完成计数和到齐通知。已跑通的 CntNotify 版本记为 A0，它提供关闭对端提醒时的对照。[三组的代码与判定](comparison.md#hscb-ab)
 
-**上卡状态：等待蓝区发布 B 组。** 目前仓库可运行 CntNotify 和两种 GM 后端。`yellow.py hscb` 只登记已有文件或链接。蓝区负责实现 HSCB 日历边、交叉编译，并把固定提交及可直接复制的 A/B 命令补在本节。下表是该版本到位后的单批任务。
-
-| 顺序 | 黄区按蓝区脚本执行 | 回填到页首 |
+| 顺序 | 黄区现在可以做 | 页首回填格式 |
 | --- | --- | --- |
-| 1 · 验证 B 组放行 | 在一张 A6 上跑六段链。t3 的 54C+54V 各 Record 一次，t4 的 C 用 `Wait(clearFlag=0)` 等本轮 108 次贡献，再通过 SSBUF 放行 V。覆盖后继晚到和连续回放 | 提交、设备号、实际通知路径；每轮计数组/代际、是否提前放行、六路输出及 padding 校验、434 次成员执行。失败时贴首条错误和对应轮次 |
-| 2 · 同卡对照 A/B | A 组用 CntNotify，B 组只替换 t3→t4 的放行条件。复用同一业务 callable 和排表，交替运行；L0 采整链时延，L2 单独采交接。功能阶段可用 CntNotify 对账，计时阶段核对目标边由 HSCB 回执放行 | 两组每轮 AICore L0、各自的 t3→t4 间隔，以及“最后一个前驱返回 → 最后上报 → 后继观察到就绪 → 后继入核”的可用打点；附核上排表是否一致 |
+| 1 · A6 对端提醒（优先） | 从已有 A6 SDK 说明、双核探针或 L2 中找一条 **AIV 写另一个 AIC/AIV，接收核自己读到 token 变化** 的记录。先查 t3→t4 需要的 V→C；有 V→V 结果一并附上。只掌握 CP1 写 IPC0 时注明发送者即可 | 设备、核型与物理核号、目标寄存器或等价接口、端点地址如何取得、写入方式和位宽、接收指令、写入值与实读值、来源。若有“接收后读到 SRAM DONE”的顺序记录一并贴出。查无现成记录就填“未找到” |
+| 2 · 核对已跑的六段链 | 读已有 `fwmc-hscb-smoke1` 的运行摘要和 L2（如已采）。逐轮核对校验及提交通知的后端。已有可下载的 HSCB 原型提交可附版本；否则给构建标记和关键函数即可 | 1 轮预热、2 轮正式分别填退出状态、六路输出与 padding 校验、成员执行数（完整一轮 434）。有轨迹就标出 t3 最后上报、t4 收到回执；缺字段填“未记录”。注明有无目标边 SRAM 双写或 DMB 发送 |
+| 3 · 核对多轮累加 | 从原型已有日志找同一通知槽在相邻两轮的到达数、等待阈值及 launch/stream 关系。注明计数的起始值从哪里取得 | 每轮填 `slot / round / 起始计数 / 本轮贡献 / expect / 放行结果`。若只见代码公式或整图均值，分别注明即可 |
 
-SWA 的 CntNotify 基线已通过。蓝区先用这批结果判断该通知方式是否适合扩到 SWA。
+现有双核 DMB 探针记录的设备是 A5 Ascend950DT。A6 现有 IPC0/IPC4 记录的另一端是 AICPU。黄区优先查 A6 是否另有对端核写入的记录；若平台资料明确仅允许 CP1 写目标窗口，贴出接口说明及适用设备即可。蓝区据此判断正式 A 组能否落地。已确认允许核侧写入、缺少实测的方向，由蓝区准备带超时的双核测试和执行命令。现有 INC、四方向 HSCB 和 108 成员屏障结果直接复用。[双核探针的设备及结果](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/peer_dmb_ordering/README.zh-CN.md)
+
+上卡对照由蓝区交付固定版本和命令。先从排表与 L2 核对选边，再用同卡、同输入、同 callable、同排表交替跑 A/B；需要拆出提醒本身的作用时加 A0。分别采 L0 与 L2，回填每轮 AICore L0、末前驱返回至后继入核间隔、输出校验。功能批另记 A 的对端发送及接收、B 的 HSCB Record/Wait 和目标边遗留的 SRAM/DMB 操作。当前 `yellow.py hscb` 用于登记资料。
 
 ## 12 月 2 日 · 54 组布局修复已通过实卡验证
 
@@ -109,7 +41,7 @@ SWA 的 CntNotify 基线已通过。蓝区先用这批结果判断该通知方�
 | --- | --- |
 | 核间收发与到齐 | C→C、V→V、C→V、V→C 四方向 1→1 均通过；54C、54V 各自的组屏障，以及 54C+54V 同组、阈值 108 的屏障均通过 |
 | 前驱先完成、后继晚到 | 同 launch 先发 54 次 `Record` 再用 `Wait(clearFlag=0)` 通过。先报到再 `WaitClr(clearFlag=1)` 出现 507046 超时；先登记 `WaitClr` 再上报通过 |
-| 复用与版本 | 同 launch 连续两轮通过。跨 launch/stream 的晚等测试此前用了 `WaitClr`，无法据此判定不清零 `Wait` 的跨次语义。现场 CANN 9.3.0 缺少新版公共 `GroupSync<scb_id>` 封装，探针复刻了参考实现 |
+| 复用与版本 | group 0 的 `WaitClr` 在同 launch 两轮、同 stream 两次 launch 通过，每轮清本核回执。跨轮 `clearFlag=0` 的计数起点和晚等语义见本轮待补项。现场 CANN 9.3.0 缺少新版公共 `GroupSync<scb_id>` 封装，探针复刻了参考实现 |
 
 本仓默认日历仍用 CntNotify。四方向和组屏障结果可直接复用。下一次验证集中在同一 launch 的真实依赖、业务输出可见性和多轮隔离。核号用法、旧接口冲突及 B 组的计时边界见[HSCB 证据与接入判定](comparison.md#hscb-evidence)。
 
@@ -119,16 +51,11 @@ SWA 的 CntNotify 基线已通过。蓝区先用这批结果判断该通知方�
 - 在本次补跑版本上，黄区两度需要手工放好 PTO-ISA。一次 NFS 高负载使 `git status --porcelain` 超过 30 秒，旧逻辑重新获取依赖；低负载时同一 checkout 在 4.3 秒完成检查。蓝区已补上“状态检查超时”的处理，先退避重试，仍超时就保留现有 checkout 并报告失败。
 - 从 `52dad1f2a` 更新到 `26cd74733` 时，原生 Python 扩展因编译版本不一致被拦截。现场在本项目 venv 重建扩展后通过。
 
-## 优先级与下一步
+## 蓝区接入顺序
 
-| 顺序 | 目标 | 状态与交付 |
-| --- | --- | --- |
-| 1 · A6 CntNotify 日历基线 | 保留 A5 的 Host 逐核排表与按完成阈值放行，在 A6 上绑定实际的 SET/INC，适配 1C1V | 已在 A6 真机通过六段链（434 次成员执行）和 SWA（645 次、25 份参考）。当前以这套同步完成路径作为 A 组。旧 GM 日历的实现差异见[三版对照](comparison.md#calendar-backends) |
-| 2 · HSCB 替代关键依赖的 CntNotify | B 组让前驱通过 HSCB 报到，后继由硬件的到齐回执放行；把这条依赖从常规的 SRAM 计数与轮询路径移出 | 新版混合组到齐及同 launch 晚等分别有实卡记录。蓝区优先实现混合组 `expect=108` 的 t3→t4，黄区用一组配对测试验证整条依赖，再判断是否扩到 SWA。[证据与接入判定](comparison.md#hscb-evidence) |
-
-首条候选边 t3→t4 让 54C+54V 各报一次，t4 所在 MIX 组的 C 用不清零的 Wait 等本轮 108 次到齐，再通过 SSBUF 放行 V。先隔离通知组的轮次，验证最后到达者的输出已可见、前一轮不会误放行；t1→t2 的 7.824 µs 也保留为观察点。A/B 共用同一张卡、业务二进制、输入、分块和排表，固定输出屏障、簇内 MIX 和启停协议。核对等待者恰在本轮所有必要前驱完成且结果可见之后放行，再比较 CntNotify 与 HSCB 的收发次数、末前驱返回到后继起核、整链 AICore L0 和波动。若某个 DONE 仍被其他后继或 range-tail 使用，保留对应计数并标明覆盖范围。
-
-Device 首核前后耗时和零间隔模型可以用已有记录另行分析。它们不占用 HSCB 首个对照的准备工期。
+1. 补齐 A 组。按 A6 的 1C1V 生成 A5 同语义的 peer 行、绑定真实端点并适配 AIV 发送和后继读 token。用 L2 逐边对上 sender、receiver 和 DONE 复查。A6 目前的 A0 数据可复用。
+2. 接入 B 组。复用可核对的 HSCB 原型设计，让目标边从前驱发布到后继放行全程走 HSCB。先看六段链 t3→t4 的 108 个贡献、单个 C 等待者及 SSBUF 放行 V，再在实际有 DMB 提醒的边上作正式对比。共享 DONE 的其他读者要逐一核对，另列 range-tail、生命周期及异步 defer 的用途。
+3. 扩到冻结 SWA。先确认数值和每轮 645 次执行，再汇总已迁移的边、仍走原路径的边和同卡 A/B 的整图与关键交接时延。A0 的六段链和 SWA 数值见[整图时延](comparison.md#整图时延)。
 
 ## 需要新对照时的入口
 
