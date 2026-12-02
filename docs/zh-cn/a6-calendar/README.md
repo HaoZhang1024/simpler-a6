@@ -1,7 +1,76 @@
 # A6 日历调度 · 黄区交接
 
 ## 最新回填区
+对应蓝区 12-02 README 更新（`b4a80f8bb`）"黄区当前任务 · t3→t4 的 HSCB 对照"。以下全部来自黄区可访问的本地材料扫描（探针源码在 `/tmp/opencode/`，同事树在各自工号目录），未访问任何 GitHub 私仓。
 
+## 1. 回填 · 连续两轮之间怎样处理通知组
+
+**两轮都没有更换 groupID——都是 group 0（同一 acsqId → 同一 notifyIdx）。**
+
+### 同 launch 连续两轮（`gs2/kernel2.cpp`，2C+2V，expect m=1 → m=2）
+
+每轮固定序列（`sync_once`，两轮完全相同）：
+
+```cpp
+Store(wait口,  waitPayload(g=0, expect=m, clearFlag=1));  // WaitClr：武装时先清组计数
+Store(record口, arrivePayload(g=0));                      // 本核上报
+WaitSpr<PIPE_S>(0, 1);                                    // 阻塞到本核 short reg=1
+set_ipc_scb_0(0);                                         // 清本核回执槽
+```
+
+- **首轮放行 → 次轮第一次 Record 之间**：没有单独的组 reset；次轮的 `clearFlag=1` wait 订阅在武装时由硬件清组计数，之后到达的本轮 Record 才计数
+- **本核回执槽**：每轮 `WaitSpr` 返回后立即 `set_ipc_scb_0(0)`；kernel 入口处还有一次 `set_ipc_scb_0(0) + PipeBarrier<PIPE_ALL>` 兜底
+- 读数：两轮 sync=0
+
+### 同 stream 连续两次 launch（`mix54/host2.cpp` + `mix54/kernel.cpp`，mixed 54C+54V，两轮 expect=108）
+
+- 每次 launch 的 entry：`set_ipc_scb_0(0) + PipeBarrier<PIPE_ALL>`；108 核各 Record 一次（C 写 AIC record 口、V 写 AIV record 口，同一 group 0）
+- 放行核（block0 的 C 和 V）每轮重新 `Store(wait, WaitClr expect=108)`——清零发生在重新武装时，108 个 Record 都在其后到达
+- 读数：`round0 sync=0`、`round1 sync=0`，`c_pass=v_pass=1`
+- 未证明项不变：这两种模式都是 WaitClr 语义，**没有验证"不清零跨轮累积"**；跨独立 stream/launch 的 Wait（clearFlag=0）语义仍待重测
+
+## 2. 重大发现 · B 组原型已在同事树动工（蓝区 README 说"蓝区负责实现 HSCB 日历边"，实际已有未提交实现）
+
+`/npu/l00906051/pypto/simpler`（oahisil，分支 `a6-calendar-swa-diamond`，12-01 提交 + 未提交改动）：
+
+### HSCB 日历实现（未提交，约 +262 行）
+
+- **新文件 `runtime/scheduler/hscb_sync.h`**：日历完成计数映射为 HSCB notify 计数器。关键设计（头注释原文转述）：
+  - 每核 0x20000 步进窗口（AIC 半页 +0x0、AIV 半页 +0x10000）；record 写 +0x8、wait 写 +0x0
+  - **slot 编码进日历 add/wait 命令的 bit 48..63**（SoC SRAM 物理地址低于 bit 46，不冲突），notifyIdx = `77824 + slot + 160×acsqId`——多个日历计数器各自占一个 slot
+  - **多轮方案 = wait 的 clr 位保持 0（永不清零），计数跨轮单调累积，武装等待的期望值按 `target × (round + 1)` 递增**——与 SRAM 字的 `>= target` 语义逐轮对齐，无需每轮 reset/epoch
+  - SCB short reg 每次武装前、每次 WaitSpr 后清零；`set_ipc_scb_0` 是核内寄存器，并发核互不干扰
+  - 直接用 `__st_hscb` 内建（不走本机 CANN 缺失的 GroupSync 公共类）
+- `calendar_loop.h` +170 行、`soc_sram.h`（ADD 地址包装 `hscb_command_with_slot`）、`supervisor.h`/`calendar_image.h`/`wire_types.h`、`src/a6` 平台层；构建产物 `build/lib/a6/onboard-hscb` 与 `onboard`/`onboard-base` 并存
+
+### mpmd_diamond 三后端同卡 A/B 实测（已有数据，54c/8c × balanced/b_last/c_last × L0/L2）
+
+54c balanced L0 均值（10 样本；单位 µs）：
+
+| 后端                       | core  | device | runner_observe | api   |
+| -------------------------- | ----- | ------ | -------------- | ----- |
+| base（默认 onboard）       | 31.53 | 97.20  | 172.7          | 629.2 |
+| sramr（默认 onboard 补全） | 31.48 | 97.04  | 172.9          | 631.6 |
+| **hscb（onboard-hscb）**   | 31.98 | 97.36  | **167.5**      | 643.1 |
+
+- L0 core/device 三者基本持平（±1.5%）；hscb 的 `runner_observe` 略优（-5.2 µs / -3%）
+- 结果同时归档在其树 `results/004-mpmd-diamond-branches54-a6-sram-counters/`（SRAM 版，含 Perfetto）与 `results/005-mpmd-diamond-branches54-a6-hscb-counters/`（HSCB 版）
+- 注意：这是 diamond 用例，不是六段链；b_last/c_last 变体与 L2 数据在 `/tmp/opencode/hscb-ab/` 与上述结果目录
+
+### 六段链 HSCB 冒烟（`fwmc-hscb-smoke1`）
+
+`scheduler_mode=5` 跑了 3 轮（1 warmup + 2 正式）；console 仅 3 行 run 记录，**通过与否未从日志确认**（结果在 `rank0/ascend/run/device-0/`，黄区未逐项核对）。另有 `fwmc-sram-smoke-54b/8c8v*` 系列 SRAM 冒烟。
+
+## 3. 对蓝区排期的建议
+
+1. **B 组实现不必从零开始**：oahisil 的 hscb_sync.h 已含完整协议 + `target×(round+1)` 多轮方案 + 三后端 A/B 数据，建议蓝区直接评审/合入该实现，再按 README 计划做六段链 t3→t4（54C+54V 各 Record、t4 的 C 用 Wait(clearFlag=0) 等 108、SSBUF 放行 V）
+2. 多轮语义两条路线已有实证：probe 层 WaitClr（武装时清零）与日历层不清零+递增目标——**蓝区定版时建议选后者**（与现有 SRAM `>=target` 语义一致、无需每轮 reset），并把跨 stream/launch 的 Wait 语义补测列入 B 组验证项
+3. 黄区可承接：用同一张卡对 base/hscb 做六段链 A/B 交替（README 表 2），或先复跑 diamond 用例核对 oahisil 数据；等蓝区发布 B 组命令
+
+## 4. 环境备注
+
+- 12-02 fetch 期间仓库短暂公开 2 秒完成同步（`26cd74733..b4a80f8bb`），之后恢复私仓状态；后续同步仍需窗口或凭据
+- 确认蓝区已修复 pto-isa 超时删缓存问题（`d9c29c6d3`）、已收录 54 组修复验证数据（`c46a4feea`）与 12-02 HSCB 摘要补充
 黄区可以直接把新结果贴在这里，原始输出、现象或简短摘录都行。蓝区核对后把批次记录归到本页，把可比较的数据和结论更新到[性能对比](comparison.md)。本次补充已归入[HSCB 回传进度](#hscb-回传进度)。
 
 <a id="yellow-next"></a>
