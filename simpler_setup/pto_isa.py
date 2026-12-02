@@ -57,6 +57,7 @@ from .environment import PROJECT_ROOT
 # transient failures before falling back to the GitCode mirror.
 _CLONE_ATTEMPTS = 3
 _CLONE_RETRY_BACKOFF_S = 2
+_CHECK_RETRY_BACKOFF_S = 2
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +85,14 @@ def read_pto_isa_pin(pin_path: Optional[Path] = None) -> str:
     return value.lower()
 
 
-def get_pto_isa_head(pto_isa_root: str) -> str:
-    """Return the full git HEAD SHA for a PTO-ISA checkout, or empty if unknown."""
+def get_pto_isa_head(pto_isa_root: str, *, retry_timeout: bool = False) -> str:
+    """Return the checkout HEAD. A caller verifying the cache can require a timeout error."""
     try:
-        result = _run_git_resilient(["rev-parse", "HEAD"], cwd=Path(pto_isa_root), timeout=5)
+        run_git = _check_checkout_git if retry_timeout else _run_git_resilient
+        result = run_git(["rev-parse", "HEAD"], cwd=Path(pto_isa_root), timeout=5)
         return result.stdout.strip().lower() if result.returncode == 0 else ""
+    except _CheckoutVerificationTimeout:
+        raise
     except Exception:  # noqa: BLE001
         return ""
 
@@ -296,6 +300,27 @@ def _run_git_resilient(
     return result
 
 
+class _CheckoutVerificationTimeout(OSError):
+    """A local Git check exhausted its retry without establishing checkout state."""
+
+
+def _check_checkout_git(args: list, cwd: Path, timeout: int, verbose: bool = False) -> subprocess.CompletedProcess:
+    command = "git " + " ".join(args)
+    try:
+        return _run_git_resilient(args, cwd=cwd, timeout=timeout, verbose=verbose)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"PTO-ISA verification: {command} timed out in {cwd}; retrying after {_CHECK_RETRY_BACKOFF_S}s")
+        time.sleep(_CHECK_RETRY_BACKOFF_S)
+    retry_timeout = timeout * 2
+    try:
+        return _run_git_resilient(args, cwd=cwd, timeout=retry_timeout, verbose=verbose)
+    except subprocess.TimeoutExpired as error:
+        raise _CheckoutVerificationTimeout(
+            f"PTO-ISA verification unavailable: {command} timed out in {cwd} after {timeout}s and "
+            f"{retry_timeout}s attempts. Existing checkouts stay in place. Retry when storage responds."
+        ) from error
+
+
 def _replaceable_checkout(target: Path) -> bool:
     if target.is_symlink():
         return False
@@ -360,11 +385,13 @@ def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
             _run_git_resilient(
                 ["checkout", "--detach", "--force", commit], cwd=clone_path, timeout=30, check=True, verbose=verbose
             )
-        actual = get_pto_isa_head(str(clone_path))
+        actual = get_pto_isa_head(str(clone_path), retry_timeout=True)
         if actual != commit:
             logger.warning(f"pto-isa checkout verification failed: expected {commit}, got {actual or '<unknown>'}")
             return False
         return True
+    except _CheckoutVerificationTimeout:
+        raise
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         logger.warning(f"Failed to check out pto-isa commit {commit}: {e.stderr if hasattr(e, 'stderr') else e}")
         return False
@@ -383,15 +410,14 @@ def _is_pristine_at_commit(clone_path: Path, commit: str, verbose: bool) -> bool
     fresh clone rather than checking out over the existing tree, so the build is
     never fed a checkout that was patched over local modifications.
     """
-    if get_pto_isa_head(str(clone_path)) != commit:
+    if get_pto_isa_head(str(clone_path), retry_timeout=True) != commit:
         return False
     try:
-        result = _run_git_resilient(
+        result = _check_checkout_git(
             ["--no-optional-locks", "status", "--porcelain"], cwd=clone_path, timeout=30, verbose=verbose
         )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        logger.warning(f"Failed to check pto-isa checkout cleanliness: {e.stderr if hasattr(e, 'stderr') else e}")
-        return False
+    except _CheckoutVerificationTimeout:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Unexpected error checking pto-isa checkout cleanliness: {e}")
         return False
@@ -421,6 +447,8 @@ def _clone_from_remote(target: Path, commit: str, remote: str, attempts: int, ve
                     return True
                 else:
                     failure = f"clone did not produce a clean checkout of {commit} with include/"
+        except _CheckoutVerificationTimeout:
+            raise
         except subprocess.TimeoutExpired:
             failure = "clone operation timed out"
         except Exception as e:  # noqa: BLE001
@@ -468,6 +496,8 @@ def _clone(target: Path, commit: str, verbose: bool) -> bool:
             f"falling back to {_PTO_ISA_GITCODE_HTTPS}"
         )
         return _clone_from_remote(target, commit, _PTO_ISA_GITCODE_HTTPS, attempts=1, verbose=verbose)
+    except _CheckoutVerificationTimeout:
+        raise
     except Exception as e:  # noqa: BLE001
         if verbose:
             logger.warning(f"Failed to clone pto-isa: {e}")
@@ -529,7 +559,7 @@ def _ensure_locked(clone_path: Path, required_commit: str, verbose: bool) -> Opt
             logger.warning(f"pto-isa path exists but missing include directory: {clone_path / 'include'}")
         return None
 
-    actual_commit = get_pto_isa_head(str(clone_path))
+    actual_commit = get_pto_isa_head(str(clone_path), retry_timeout=True)
     if actual_commit != required_commit:
         if verbose:
             logger.warning(f"pto-isa HEAD mismatch: expected {required_commit}, got {actual_commit or '<unknown>'}")
