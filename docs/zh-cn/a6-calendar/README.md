@@ -4,6 +4,22 @@
 
 黄区可以直接把新结果贴在这里，原始输出、现象或简短摘录都行。蓝区核对后把批次记录归到本页，把可比较的数据和结论更新到[性能对比](comparison.md)。上一条回填已整理到下方的 12 月 2 日记录。
 
+来源：007 checkout（`a6-migrate-case` @ `2f3053ca0`）**未提交**文档 `tests/fdwic/a6_dsv41_scheduler/doc/a6-hscb.md`（623 行）扫描摘要，转交蓝区避免重复探针。本批任务 2 证据为接口级（参考头/本机 CANN 原语/资源窗）；以下是指令级 probe 实测，两者互补。
+
+**已跑通（手工复刻新版头文件常量的 probe）**：
+
+- A6 GroupSync 协议实测可用：AIC/AIV wait=`0x21C000000 / 0x21C010000 + get_only_coreid()×0x20000`、record=+8、notifyIdx=`groupID+77824+160×acsqId`；旧 `MakeBarrier`（base 0x400000、+0x04/+0x10）在 A6 全挂（507015/507046），勿再用
+- 四方向 1→1（C→C、V→V、C→V、V→C）全过；54C barrier、54V barrier、**混合 54C+54V 同组 expect=108** 全过
+- 关键语义（对日历 t3→t4 直接相关）：**WaitClr（clearFlag=1）要求至少一笔 Record 在其后到达**（record 先、WaitClr 后 → 507046 超时）；**Wait（clearFlag=0）可当 late waiter**（同 launch 54 record 先、Wait 后 → 通过）；pre-arm + WaitClr 通过
+- 身份陷阱：地址步进必须用 `get_only_coreid()`（`get_coreid()` 含 die/槽位编码），C/V 身份用编译宏 `__DAV_CUBE__/__DAV_VEC__`，`get_coreid()>=64` 判型会 producer/consumer 错位
+
+**未完成（B 组接入前置）**：
+
+1. 跨 launch/stream 的 late waiter 此前全部误用 WaitClr（507046），需用 Wait（clearFlag=0）重测后才能下"跨 launch 是否保留 group 状态"的结论
+2. 多轮 reset/epoch 未证明（仅同 launch 连续 2 轮通过）
+3. 官方 `GroupSync<scb_id>` 公共接口本机 CANN 9.3.0 缺失（probe 为手工复刻；正式接入需 asc-devkit 新版，勿长期依赖 impl 头）
+4. t3→t4 接入方案未定：混合组 expect=108（一次叫醒，最接近 A5 DMB 语义）vs 同类型组+跨类型完成计数；聚合 owner 模式可选
+5. 建议优先 **Wait 不清零 + 轮次边界显式 reset**，并保留 CntNotify/GM 计数作正确性阈值与 fallback
 ## 12 月 2 日 · 54 组布局修复已通过实卡验证
 
 | 项目 | 黄区结果 |
