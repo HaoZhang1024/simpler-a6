@@ -6,17 +6,38 @@
 
 <a id="yellow-next"></a>
 
-## 黄区当前任务 · 补齐 A6 的对端提醒证据
+## 黄区当前任务 · 在 A6 测 AIV → AIC 的寄存器提醒
 
 正式对比在同一张 A6 上做。A 组沿用 A5 的日历语义：前驱给 SRAM DONE 加一，选中的 AIV 再提醒后继，后继复查 DONE 后放行。B 组用 HSCB 同时承担完成计数和到齐通知。已跑通的 CntNotify 版本记为 A0，它提供关闭对端提醒时的对照。[三组的代码与判定](comparison.md#hscb-ab)
 
 | 顺序 | 黄区现在可以做 | 页首回填格式 |
 | --- | --- | --- |
-| 1 · A6 对端提醒（优先） | 从已有 A6 SDK 说明、双核探针或 L2 中找一条 **AIV 写另一个 AIC/AIV，接收核自己读到 token 变化** 的记录。先查 t3→t4 需要的 V→C；有 V→V 结果一并附上。只掌握 CP1 写 IPC0 时注明发送者即可 | 设备、核型与物理核号、目标寄存器或等价接口、端点地址如何取得、写入方式和位宽、接收指令、写入值与实读值、来源。若有“接收后读到 SRAM DONE”的顺序记录一并贴出。查无现成记录就填“未找到” |
+| 1 · A6 对端提醒（优先） | 用下节脚本检查 SRAM 版 diamond 的 B/C（AIV）→ D（AIC）。优先复用原始 L2，缺采时用同一套产物跑一轮。再核对该产物接收端实际读的寄存器 | 页首贴产物名、状态、`samples` 和接收指令。若已有独立双核探针，一并填发送接口、接收核、token 初值/发送值/读回值、收通知后第一次读到的 DONE |
 | 2 · 核对已跑的六段链 | 读已有 `fwmc-hscb-smoke1` 的运行摘要和 L2（如已采）。逐轮核对校验及提交通知的后端。已有可下载的 HSCB 原型提交可附版本；否则给构建标记和关键函数即可 | 1 轮预热、2 轮正式分别填退出状态、六路输出与 padding 校验、成员执行数（完整一轮 434）。有轨迹就标出 t3 最后上报、t4 收到回执；缺字段填“未记录”。注明有无目标边 SRAM 双写或 DMB 发送 |
 | 3 · 核对多轮累加 | 从原型已有日志找同一通知槽在相邻两轮的到达数、等待阈值及 launch/stream 关系。注明计数的起始值从哪里取得 | 每轮填 `slot / round / 起始计数 / 本轮贡献 / expect / 放行结果`。若只见代码公式或整图均值，分别注明即可 |
 
-现有双核 DMB 探针记录的设备是 A5 Ascend950DT。A6 现有 IPC0/IPC4 记录的另一端是 AICPU。黄区优先查 A6 是否另有对端核写入的记录；若平台资料明确仅允许 CP1 写目标窗口，贴出接口说明及适用设备即可。蓝区据此判断正式 A 组能否落地。已确认允许核侧写入、缺少实测的方向，由蓝区准备带超时的双核测试和执行命令。现有 INC、四方向 HSCB 和 108 成员屏障结果直接复用。[双核探针的设备及结果](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/peer_dmb_ordering/README.zh-CN.md)
+### 执行任务 1
+
+选现场 `sramr` 的 54c `b_last` 或 `c_last`，长短分支让 D 有机会在最后一个 AIV 返回前开始等待。将 `DIAMOND_L2` 指向该版本该变体的原始 L2 目录，`OUT` 用新目录。可用同一条命令另查 `base`，每次单独保存反馈。
+
+```bash
+CHECK=tests/support/a6_calendar/peer_ipc0.py
+OUT="build/peer-ipc0-$(date +%Y%m%d-%H%M%S)"
+python3 "$CHECK" inspect "${DIAMOND_L2:?选择该版本的原始 L2 目录}" --output "$OUT/archive"
+```
+
+若只有 Perfetto 导出或缺少原始 L2，用同一套已构建产物在分配的 A6 卡上补一轮。沿用原批次的环境和四个路径：`IDENTIFY` 为已跑过的 `cntnotify_probe`（这里只查设备），`RUNNER` 为匹配的 `native-runner`，`BUNDLE` 为带 `case.json`、`callable.bin` 和 reference 的单个变体，`LIBRARIES` 为该版本包含 runtime 子目录的 onboard 库目录。`RUNTIME` 沿用原批次的 `host_build_graph` 或 `percounter`。
+
+```bash
+python3 "$CHECK" run --identify "${IDENTIFY:?}" --runner "${RUNNER:?}" \
+  --bundle "${BUNDLE:?}" --libraries "${LIBRARIES:?}" --runtime "${RUNTIME:?}" --output "$OUT/live"
+```
+
+将对应输出目录里的 `feedback.json` 摘要贴到页首。`matched_peer_change` 表示同轮、同 token 的 AIV 写和目标 AIC 观察到的变化配上了；`completion_issue` 给出发送前贡献 DONE 的打点，`ready_inputs` 给出后继复查时已满足的输入数。用匹配产物的接收函数或反汇编确认读的是 IPC0 或其他寄存器。`no_peer_events` 表示本次事件流没有记录提醒；`unpaired_events` 表示有相关事件但未配对（含批量发送）；`trace_incomplete` 表示采样内容不足。后两种若源于该版缺少打点，直接回填已有字段。
+
+若现场已有可运行的 **A6 V→C 对端寄存器** SDK 样例或双核探针，优先直接跑它。接收 C 先记录本核初值并就绪；同一次执行中的 V 发布 DONE，按样例的写入顺序向该 C 发一个区别于初值的 token；C 记录实际值及收到后第一次读到的 DONE。回填设备、发送及接收物理核号、端点来源、指令、token 初值/发送值/实读值、DONE 和超时或错误码。已有样例只测通知时，DONE 栏填“未采”。这个结果用于判断 AIV 能否直接发通知，diamond 用于判断已测日历有无实际使用。
+
+若现有实现关闭提醒且现场没有这样的样例，回填 A6 SDK 中 **AIV 写目标核通知端点** 的接口及地址来源，或明确的访问方向说明。已有 A6 `+0x5500` 是 CP1 的映射，A5 双核记录的设备是 Ascend950DT。蓝区根据 A6 端点接独立双核直写测试。已有 INC、HSCB 屏障及 IPC4 退出验证直接复用。[HAL 映射的地址空间](https://gitcode.com/cann/driver/blob/master/pkg_inc/ascend_hal_base.h) · [A5 双核试验](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/peer_dmb_ordering/README.zh-CN.md)
 
 上卡对照由蓝区交付固定版本和命令。先从排表与 L2 核对选边，再用同卡、同输入、同 callable、同排表交替跑 A/B；需要拆出提醒本身的作用时加 A0。分别采 L0 与 L2，回填每轮 AICore L0、末前驱返回至后继入核间隔、输出校验。功能批另记 A 的对端发送及接收、B 的 HSCB Record/Wait 和目标边遗留的 SRAM/DMB 操作。当前 `yellow.py hscb` 用于登记资料。
 
