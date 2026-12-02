@@ -1,6 +1,6 @@
 # A6 日历调度 · 性能对比
 
-12 月 2 日，A6 设备 0（Ascend960DT_966B7，54C+54V）在 `26cd74733` 上跑通 CntNotify 日历。六段 MIX 链的六路输出及 padding 全部通过，冻结 SWA 的 25 份参考每轮全部通过。两项用例已经有实卡基线。[黄区原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#批次与环境)
+12 月 2 日，A6 设备 0（Ascend960DT_966B7，54C+54V）在 `26cd74733` 上跑通 CntNotify 日历。六段 MIX 链的六路输出及 padding 全部通过，冻结 SWA 的 25 份参考每轮全部通过。这是只启用 SRAM DONE 的 A0 对照。正式 A 组还要在同一张 A6 上启用 A5 式的对端 DMB 提醒，再与 HSCB 比较。[黄区原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#批次与环境)
 
 <a id="calendar-backends"></a>
 
@@ -8,13 +8,13 @@
 
 三者均由 Host 预先为每个 worker 排表，AICore 执行自己的日历行，等前驱满足后调用业务 kernel。表中对比的是传递“前驱完成”这件事的实现。
 
-| 位置 | A5 主线日历 | A6 原 GM 日历（`cadf847c3`） | 本仓 A6 CntNotify 基线 |
+| 位置 | A5 主线日历 | A6 原 GM 日历（`cadf847c3`） | 本仓已测 A6 CntNotify（A0） |
 | --- | --- | --- | --- |
 | 完成与等待 | 在 STARS CntNotify 的 ADD 别名 `SET + 0x08` 写 1；后继读 SET，检查本轮累计 DONE 阈值。异步 defer 另用 OR 标志 | DONE、fan-in 汇合和 range-tail 均放在 GM，每槽独占 64 字节对齐空间；前驱用 32 位 `atomicAdd(1)`，后继用 `ld_dev` 读，defer 标志用 CAS 更新 | CntNotify 申请成功后，前驱向 A6 的 `SET + 0x20` 写 1，后继读 SET 判定阈值。实卡已覆盖同步任务、MIX 和 `sync_start`；异步 defer 的 OR 路径另行验证 |
 | 启停、核间提醒 | START/EXIT 有专用 CntNotify 槽；部分依赖用 AIV 写后继 DMB 提醒提前查 DONE | 启停代号在单独的 GM 字中，核用原子加零观察；退场经 IPC4 回执。关闭 A5 对端 DMB 提醒 | START/EXIT 也使用 CntNotify 生命周期槽，A6 退场经 IPC4。任务放行依据 DONE，对端 DMB 提醒关闭 |
 | MIX 本地配合 | 1C2V，簇内 SSBUF 到齐与放行 | 1C1V，SSBUF 按 A6 布局，54 组 C/V | 1C1V，54 组 C/V；在主线 `host_build_graph` 日历内接入 |
 
-A6 原 GM 分支已单独测到 CntNotify 的 INC 能加一；该分支的日历代码仍走 GM。我们在 `26cd74733` 上测到的 2 槽六段链、5 槽 SWA 才是本任务的硬件计数基线。移植源点为主线 `90e66a45e`。12 月 2 日核对到的最新主线 `18a7a06c6` 又合入了调用准备和 MIX 交接调整，仍保留 DONE 计数和可选 DMB 提醒。[A5 主线实现](https://github.com/hw-native-sys/simpler/blob/18a7a06c696cacb5835ec424b9c0855a54af12ce/src/a5/runtime/host_build_graph/README.md#soc-sram-capacity) · [A6 GM 分支说明](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/src/a5/runtime/percounter/README.md#notifications-on-a6) · [本仓绑定](../../../src/a5/runtime/host_build_graph/host/state.h) · [上游变动](https://github.com/hw-native-sys/simpler/pull/3393)
+A6 原 GM 分支已单独测到 CntNotify 的 INC 能加一；该分支的日历代码仍走 GM。我们在 `26cd74733` 上测到的 2 槽六段链、5 槽 SWA 验证了 A6 日历的硬件计数路径。移植源点为主线 `90e66a45e`。12 月 2 日核对到的最新主线 `18a7a06c6` 又合入了调用准备和 MIX 交接调整，仍保留 DONE 计数和可选 DMB 提醒。[A5 主线实现](https://github.com/hw-native-sys/simpler/blob/18a7a06c696cacb5835ec424b9c0855a54af12ce/src/a5/runtime/host_build_graph/README.md#soc-sram-capacity) · [A6 GM 分支说明](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/src/a5/runtime/percounter/README.md#notifications-on-a6) · [本仓绑定](../../../src/a5/runtime/host_build_graph/host/state.h) · [上游变动](https://github.com/hw-native-sys/simpler/pull/3393)
 
 ## 整图时延
 
@@ -55,7 +55,7 @@ CntNotify 的两项 L0 各预热 2 轮、正式测量 10 轮，L2 独立采 1 �
 | --- | --- | --- |
 | 核型与到齐阈值 | C→C、V→V、C→V、V→C 的 1→1 均通过；54C、54V 分别通过；54C+54V 的同组屏障以 `expect=108` 通过 | 可以优先让 t3 的 108 个成员直接贡献，无需预先引入 C 核代报。但“混合屏障”和“108 个生产者继续执行、单个晚到后继放行”仍是两种场景 |
 | 晚到等待者 | 同 launch 的 54 次 Record 已全部发出，再登记 `Wait(clearFlag=0)` 能通过；先 Record 再 `WaitClr(clearFlag=1)` 超时（507046）。先登记 `WaitClr`，再 Record 通过。摘要报告的 WaitClr 用法要求至少一次 Record 在登记之后发生 | 日历首版优先采用不清零的 Wait；接收核到达等待行时部分甚至全部生产者可能已经返回 |
-| 通知组复用 | 同 launch 连续两轮通过。跨 launch/stream 的旧晚等试验使用 WaitClr | 跨 launch/stream 对 `clearFlag=0` 的行为仍未知。t3→t4 是一次运行内的依赖，先把每轮的组号/代际隔离或组状态复位做实。清本核回执槽与复位整组到达数分别验证 |
+| 通知组复用 | group 0：同 launch 的两轮 `WaitClr`（阈值 1、2）通过；同 stream 的两次 launch 各用 `WaitClr` 等 108，也均通过。每轮清本核回执槽 | 跨 launch/stream 对 `clearFlag=0` 的行为仍未知。t3→t4 是一次运行内的依赖，先把每轮的组号/代际隔离或组状态复位做实。清本核回执槽与复位整组到达数分别验证 |
 
 **地址与身份。** 成功探针按编译核型选邮箱基址，AIC 为 `0x21C000000`，AIV 为 `0x21C010000`。在各自基址上加 `get_only_coreid() × 0x20000` 得本核 wait 口，record 口再加 8 字节。C/V 判型使用 `__DAV_CUBE__` / `__DAV_VEC__`；`get_coreid()` 含 die 和槽位编码，按它的值与 64 比较会把收发角色分错。通知编号按参考头的 `groupID + 77824 + 160 × acsqId` 编码，参考头默认本核回执槽为 13。
 
@@ -63,8 +63,32 @@ CntNotify 的两项 L0 各预热 2 轮、正式测量 10 轮，L2 独立采 1 �
 
 **版本差异。** 本机 CANN 9.3.0 提供 HSCB Store、Load、Sync、WaitSpr 等原语，未提供此次复刻的公共 `GroupSync<scb_id>`。所查 GitCode 9.3.0 的 `BlockSync::MakeBarrier` 使用另一套窗口（基址 `0x400000` / `0x410000`）和回执槽 0。早期记录有一次 54 Cube 成功，本次转述则记录旧窗口探针报 507015/507046。两份记录没有给出可配对的探针镜像和条件，原因尚未核清。本次日历接入以新版已测协议为依据；长期接入需锁定匹配的 SDK 公共接口或在本仓维护明确版本的适配。[GitCode 9.3.0 实现](https://gitcode.com/cann/asc-devkit/blob/09fae5b994c471bf492dd8a98314a4f3b6f8d33f/impl/basic_api/dav_9201/kernel_operator_sync_impl.h#L1051-L1139) · [早期记录](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/a6_dsv41_scheduler/results/007-calendar-scheduler/README.zh-CN.md#跨核提醒与-hscb)
 
-### t3→t4 的 B 组判定
+### 12 月 2 日回填 · diamond 与六段链
 
-1. Host 给本轮目标边绑定通知组和等待者；t3 的 54 个 C 和 54 个 V 各在原输出屏障后 Record 一次。t4 的 C 用 `Wait(clearFlag=0)` 等 108 次贡献，收到回执后沿原有 SSBUF 放行同组 V。[日历绑定](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [完成发布与输入等待](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
-2. 一组集成对照中检查提前上报、最晚前驱的输出可见、连续回放及异常退出时的资源回收。黄区建议的“轮次边界显式 reset”是候选方案，多轮正确性仍需实测。仅在语义验证阶段用 CntNotify 对账；性能 B 组的目标边由 HSCB 自己放行，其他消费者或生命周期仍需的 CntNotify 计数按原用途保留。
-3. 在同卡、同提交、同输入和同排表上核对 434 次执行及数值，比较交接和 AICore L0，再决定是否用于 SWA。当前 CntNotify 的单轮 t3→t4 为 1.984 µs；尚无配对 HSCB 样本。前份摘要转述的 CntNotify issue 0.616 / 0.133 µs 仍缺操作、并发度和计时终点，不能用作 HSCB 加速量。[交接与回填](README.md#最新回填区)
+黄区报告已有日历原型用 `hscb_sync.h` 将日历计数槽映射为 HSCB 通知组。54c balanced 的 `mpmd_diamond` 同卡 L0 各 10 个样本，单位 µs。分支收到的是均值和实现摘要，未收到原型源码、逐轮分布或这三套产物启用 peer-DMB 的证据。[12 月 2 日原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/9840992b2cda4c0645a33f27c6f25781a417b4a5/docs/zh-cn/a6-calendar/README.md#最新回填区)
+
+| 黄区产物 | AICore | Device | runner_observe | API |
+| --- | ---: | ---: | ---: | ---: |
+| base | 31.53 | 97.20 | 172.7 | 629.2 |
+| sramr | 31.48 | 97.04 | 172.9 | 631.6 |
+| hscb | 31.98 | 97.36 | 167.5 | 643.1 |
+
+HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。runner_observe 少 5.4 µs；这个指标和核上交接的计时边界不同。现有均值没有显示设备侧提速。六段链 HSCB 另有三条运行记录，六路数值、padding、434 次成员执行和目标边走向还需从已有产物核对。
+
+原型摘要记录的等待阈值为 `target × (round + 1)`，使用 `clearFlag=0`。该公式要求槽从已知零点开始，且每个前轮给该槽的总贡献恰等于这个等待者的 target。通用关系是“本轮开始前的累计贡献 + 本轮等待阈值”。例如一个槽每轮收 108 次、某等待者只需 54 次，第二轮应等到 162；写成 108 会在第二轮第一次 Record 前就满足。六段链的单等待者可先验证每轮 108；扩到共享槽、换 stream 或失败后重跑时分别核对起点、计数容量和槽的复用。此前两轮 `WaitClr` 的记录证明的是清组后复用成功。
+
+<a id="hscb-ab"></a>
+
+### 同卡 A/B 怎样替换 SRAM 与 DMB
+
+| A6 组别 | 前驱返回后 | 后继何时放行 | 目前证据 |
+| --- | --- | --- | --- |
+| A0 · 已测对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE | 查 SRAM，达到本轮阈值 | 六段链 25.4426 µs、SWA 255.1194 µs（AICore L0）。此版关闭 peer-DMB |
+| A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 需验证核到核的写入与读回并接入日历，再在所测边上确认命中 |
+| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | A6 已有汇合、晚等和 diamond 原型记录。完整六段链、SWA 的配对数据待采 |
+
+**A5 的选边规则。** DMB 指后继核的 `DATA_MAIN_BASE` 寄存器。AIV 在 `percounter_order_credit_before_dmb()` 排序后对选中的后继写 token。后继在 `percounter_wait_paced_inputs()` 观察变化，再用 `percounter_calendar_poll_completion()` 查 DONE。A5 合入 #3261 后的一组六段链 L2 中，五条边的实际 DMB 目标数依次为 32、64、32、1、32，t3→t4 命中一个目标。A6 用 54 组 1C1V，目标数以本次排表和发送/接收事件为准。[A5 设计与实测](../design/percounter-peer-dmb.md) · [核侧执行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
+
+**A6 的缺口。** `host/state.h` 只为 A5 启用 peer hints；`percounter_bind_peer_endpoints()` 在 A6 拒绝非空端点表；核侧拒绝 peer 行，`percounter_read_dmb_sample()` 在 A6 返回 0，AIV 的对端发送代码也没有进入 A6 构建。已有实卡记录覆盖 CP1 写目标窗口 `+0x5500` → 核读 IPC0，以及核写 IPC4 → CP1 读 `+0x5520`。现在要补的是 **AIV 作为写方**时，另一核可读的端点、允许的写法和实际读回值。HSCB 四方向测试覆盖另一条消息通路。[Host 选边](../../../src/a5/runtime/host_build_graph/host/state.h) · [端点绑定](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h) · [IPC0/IPC4 实卡证据](https://github.com/mihudaner/simpler/blob/392fae8b8efa15dc65cff15e6ce1f764ecd60d9a/tests/fdwic/a6_dsv41_scheduler/doc/a6-migration.zh-CN.md#L182-L194)
+
+**判定收益。** 先用 t3→t4 检验“108 次 Record → 一个 t4 C 等到本轮 108 → SSBUF 放行 V”。保留业务输出屏障并验证晚到等待者、最末前驱输出和多轮隔离。要把收益归给两步替换，A 组须在同一边看到真实对端发送、接收与 DONE 复查，B 组须确认该边的旧写、旧读和 DMB 提醒均已消除；若某个 SRAM 槽仍服务其他消费者，单列剩余访问及用途。若 t3→t4 的 A6 排表未选中提示，再选一条 L2 已证实命中的边作正式对照。A/B 比同卡同排表的逐轮 AICore L0 和末前驱返回至后继入核的时间；A0 可单列衡量提醒带来的变化。[黄区任务与回填位置](README.md#yellow-next)
