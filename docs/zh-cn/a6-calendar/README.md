@@ -2,73 +2,45 @@
 
 ## 最新回填区
 
-| 本批回填 | 填写位置 |
-| --- | --- |
-| 六段链 HSCB / SRAM | 设备及两套镜像标识；三轮数值、成员数、t3→t4 与 t1→t2 间隔；排表是否一致；两组 L0 均值和差值；`feedback.json` 的黄区归档位置 |
-| 通知路径 | HSCB Record / Wait、旧 SRAM 和对端提示各自的证据或“未采”；旧 diamond 或双核试验的实际发送、接收值及指令 |
-
-把本次反馈贴在这里，注明设备、版本或产物名。12 月 2 日回填的两轮探针、diamond 和六段链冒烟已归入[性能对比](comparison.md#hscb-evidence)。[12 月 2 日原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/9840992b2cda4c0645a33f27c6f25781a417b4a5/docs/zh-cn/a6-calendar/README.md#最新回填区)
+黄区本轮只需补 A6 **AIV → 后继 AIC** 的通知端点资料。优先复用已有双核记录或实际使用该路径的日历 L2。请在此填写：设备和版本、发送核、目标核、写端接口或厂商说明、接收指令、初值/发送值/实读值。如任务先发布 DONE，一并贴接收后观察到的计数。现有资料仅覆盖 CP1 写 IPC0 时，注明“写方为 CP1”即可。
 
 <a id="yellow-next"></a>
 
-## 黄区当前任务 · HSCB 和 SRAM 日历同卡对照
+## 12 月 3 日 · 六段链已测，正式对照还缺 A 组
 
-HSCB 已有四方向核间通知、108 成员到齐和 diamond 的实卡结果。54c balanced 的 diamond 中，HSCB 与 SRAM 的 AICore L0 均值分别为 31.98 和 31.48 µs。六段链已有三条启动记录，这一批直接用对应的现场产物验证完整六路输出、连续回放与性能。IPC0 调查和 HSCB 上卡可以独立进行。[既有数据与来源](comparison.md#hscb-evidence)
-
-| 任务 | 黄区执行 | 回填到本页开头 |
+| 对照 | 已有证据 | 当前安排 |
 | --- | --- | --- |
-| 1 · HSCB 六段链功能与多轮 | 同一张 A6 上，HSCB 和 SRAM 各用同一 worker 连续执行 3 轮 L2；每轮校验六路参考输出和 padding，按 block、核型核对 434 次执行 | 设备、两套产物、每轮状态、各阶段成员数。若现场打点有 slot、round、expect、实际贡献，附 t3→t4 连续两轮的值；缺项写“未采” |
-| 2 · 两个后端的核间交接 | 复用任务 1 的 6 份 L2，检查 t3 的最后一个成员返回到 t4 第一个成员开始的间隔，同时看 t1→t2 及其余三处 | 两组每轮五处间隔、排表是否一致。用现有事件或与产物匹配的执行路径标明 t3 的 Record、t4 的 Wait、是否仍写/读 SRAM DONE 或写对端 DMB；无法确认的标“未知” |
-| 3 · 同卡整链性能 | 仍用同一 bundle 和 runner，按 SRAM → HSCB → HSCB → SRAM 跑 L0；每批 1 轮预热、5 轮正式，每种后端共 10 个正式样本 | 两组 AICore、Device 的逐轮值、均值及 HSCB 减 SRAM 的差值（µs）。先标清 SRAM 是否带对端提示，再解释收益 |
-| 4 · A6 寄存器提醒与 diamond | 有 A6 V→C 的双核样例就直接测；同时从旧 SRAM 版 diamond 的 L2 查一次实际收发。归档有完整结果时直接复用 | 双核样例填写端、读端、通知值；diamond 填产物名、哪个 AIV 通知了哪个 AIC、核侧实读值和 DONE 复查证据 |
+| A0 · CntNotify SRAM | 本仓在 A6 上跑通 54C+54V 六段链和 SWA；A6 构建关闭对端提醒 | 沿用已有结果 |
+| A · SRAM 加对端寄存器提醒 | 1C1V 选边在蓝区 CPU 验证。硬件资料已验证 CP1 写 IPC0，尚缺 AIV 向后继核写提醒的 A6 端点及实读记录 | 黄区补现成资料；蓝区负责端点绑定、发送/接收实现及单边验证。正式 L0 待此路径打通后再测 |
+| B · HSCB Record / WaitSpr | 009 的 `df670bf05` 已在 A6 通过六段链，L0、L2 各 10 轮。每轮 434 个成员，整链 AICore L0 均值 14.375 µs | 直接引用 009；基础探针、六段链正确性、五处间隔和本版性能已归档 |
 
-### 一次执行任务 1–3
+008 的 GM 镜像加 HSCB 软件等待与 009 的 WaitSpr 对照已回答这两种实现在 A6 上各跑多久。008 的另一组是普通 GM；A5 的 CntNotify+DMB 数字来自另一款芯片。正式问题仍是同一张 A6 上的 A 对 B。[已测数字与版本](comparison.md#field-009) · [009 板端原表](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/tests/fdwic/a6_dsv41_scheduler/results/009-calendar-hscb-waitspr/readme.md)
 
-使用现场跑过 `fwmc-hscb-smoke1` 的 A6 工具链环境和分配的单卡。将 `CHAIN_BUNDLE` 指向原 54C+54V 的 `full_wave_mix_chain` 分析用例目录（`case.json`、`callable.bin`、六份 reference）；`SRAM_LIBRARIES` 和 `HSCB_LIBRARIES` 分别是现场 SRAM 版和 `onboard-hscb` 的库根目录。`RUNNER` 是与这两套库配套的同一个 `native-runner`，`IDENTIFY` 是已有的 `cntnotify_probe`，这里只调用它的设备识别功能。脚本按 bundle 中的 runtime 名加载二进制。
+### 复用已有记录
 
-```bash
-OUT="build/hscb-chain-$(date +%Y%m%d-%H%M%S)"
-python3 tests/support/a6_calendar/hscb_pair.py \
-  --identify "${IDENTIFY:?}" --runner "${RUNNER:?}" --bundle "${CHAIN_BUNDLE:?}" \
-  --sram "${SRAM_LIBRARIES:?}" --hscb "${HSCB_LIBRARIES:?}" --output "$OUT"
-```
-
-结果写到 `$OUT/feedback.json`。任务 1、2 看两批 `captures` 的 `members`、`gaps_us` 和原始 HSCB 事件；任务 3 看 `samples`、`same_observed_l2_layout`、`l0_mean_us` 和 `hscb_minus_sram_us`。正差表示 HSCB 在该指标上更慢。每批保留 `console.log`、`rank0/result.json` 和原始采样。若失败，回填目录、阶段和首条错误，已完成批次也会保留。三轮输出一致能验证该输入的重复执行；要确认跨轮计数从哪里开始，还需实际的 slot/expect 或带轮次标识的输出。镜像身份和整链通过也不能单独证明某条边已经移除了两种旧访问。
-
-### 任务 4 · diamond 在查什么
-
-`diamond` 是四个计算任务组成的小图。A 在 AIC 上运行，结束后 B、C 可以分别在 AIV 上运行，D 在 AIC 上等两个分支到齐。`b_last` 让 B 晚完成，`c_last` 让 C 晚完成。`54c` 是这批的配置，四个逻辑任务可以各含多个 block。
-
-```text
-          ┌→ B（AIV）─┐
-A（AIC）──┤           ├→ D（AIC）
-          └→ C（AIV）─┘
-```
-
-这里查的是现场 SRAM 版在 B/C → D 这条边上有没有做过第二步：AIV 先给 SRAM 完成计数加一，再往 D 的寄存器发提醒，D 收到后提前复查计数。若能配上写方、读方、通知值并核对接收指令，就能给这组时延标明实际通知方式。A6 独立双核样例回答的是硬件能否这样收发。[A5 式基线定义](comparison.md#hscb-ab)
-
-选现场 `sramr` 的 54c `b_last` 或 `c_last`，长短分支让 D 有机会在最后一个 AIV 返回前开始等待。将 `DIAMOND_L2` 指向该版本该变体的原始 L2 目录，`OUT` 用新目录。可用同一条命令另查 `base`，每次单独保存反馈。
+本仓新增的离线入口可直接读一份归档六段链 L2。使用原始 `chip_swimlane_records.json`，结果写进新的输出目录。已归档的 009 十轮数据直接用原表；只有需要对具体轮作核对时才执行。
 
 ```bash
-CHECK=tests/support/a6_calendar/peer_ipc0.py
-OUT="build/peer-ipc0-$(date +%Y%m%d-%H%M%S)"
-python3 "$CHECK" inspect "${DIAMOND_L2:?选择该版本的原始 L2 目录}" --output "$OUT/archive"
+python3 tests/support/a6_calendar/hscb_pair.py inspect "$CHAIN_L2_JSON" --output "$OUT"
 ```
 
-若只有 Perfetto 导出或缺少原始 L2，用同一套已构建产物在分配的 A6 卡上补一轮。沿用原批次的环境和四个路径：`IDENTIFY` 为已跑过的 `cntnotify_probe`（这里只查设备），`RUNNER` 为匹配的 `native-runner`，`BUNDLE` 为带 `case.json`、`callable.bin` 和 reference 的单个变体，`LIBRARIES` 为该版本包含 runtime 子目录的 onboard 库目录。`RUNTIME` 沿用原批次的 `host_build_graph` 或 `percounter`。
+结果里 `runtime` 是原始 L2 的 runtime 名；`t4_waits` 是实际收到的组号和累计阈值。009 的 t3 贡献 108 次，t4 等待同组累计 324 次。A 组看 `t3_t4_peer` 的来源核、目标核、token 和 DONE 复查。历史 percounter 记录使用 `percounter_task_events`，本仓 HBG 使用 `calendar_task_events`。旧格式缺少平台字段时用原批次设备记录确认来源。
+
+### 基线就绪后的同卡配对
+
+A 组接通后，蓝区提供经验证的 A6 镜像及匹配的 runner 和 callable。现场 009 使用 `percounter_hscb`；迁入 HBG 后的入口名为 `host_build_graph_hscb`，两者应各自配套使用经过验证的 ABI。本仓默认构建提供 CntNotify。以下命令用于已经备齐 A、B 产物的新对照。
 
 ```bash
-python3 "$CHECK" run --identify "${IDENTIFY:?}" --runner "${RUNNER:?}" \
-  --bundle "${BUNDLE:?}" --libraries "${LIBRARIES:?}" --runtime "${RUNTIME:?}" --output "$OUT/live"
+python3 tests/support/a6_calendar/hscb_pair.py run \
+  --identify "$IDENTIFY" --runner "$RUNNER" --bundle "$CHAIN_BUNDLE" \
+  --sram "$SRAM_LIBRARIES" --hscb "$HSCB_LIBRARIES" --hscb-runtime "$HSCB_RUNTIME" --output "$OUT"
 ```
 
-将对应输出目录里的 `feedback.json` 摘要贴到页首。`matched_peer_change` 表示同轮、同 token 的 AIV 写和目标 AIC 观察到的变化配上了；`completion_issue` 给出发送前贡献 DONE 的打点，`ready_inputs` 给出后继复查时已满足的输入数。用匹配产物的接收函数或反汇编确认读的是 IPC0 或其他寄存器。`no_peer_events` 表示本次事件流没有记录提醒；`unpaired_events` 表示有相关事件但未配对（含批量发送）；`trace_incomplete` 表示采样内容不足。后两种若源于该版缺少打点，直接回填已有字段。
+脚本先跑 A 的三轮 L2，核对 CntNotify 绑定、t3 的完成上报及后继对通知值的复查。A 组证据不足即写 `routes_unverified` 或 `missing_l2` 并结束。通过后才检查 B 的 HSCB 等待和排表；均通过才采正式 L0。报告保存在 `$OUT/feedback.json`。HSCB 等待事件可证明后继走了这条通路；区分 008 的镜像写和 009 的纯硬件等待，还要核对具体构建版本。
 
-若现场已有可运行的 **A6 V→C 对端寄存器** SDK 样例或双核探针，优先直接跑它。接收 C 先记录本核初值并就绪；同一次执行中的 V 发布 DONE，按样例的写入顺序向该 C 发一个区别于初值的 token；C 记录实际值及收到后第一次读到的 DONE。回填设备、发送及接收物理核号、端点来源、指令、token 初值/发送值/实读值、DONE 和超时或错误码。已有样例只测通知时，DONE 栏填“未采”。这个结果用于判断 AIV 能否直接发通知，diamond 用于判断已测日历有无实际使用。
+### diamond 的用途
 
-若现有实现关闭提醒且现场没有这样的样例，回填 A6 SDK 中 **AIV 写目标核通知端点** 的接口及地址来源，或明确的访问方向说明。已有 A6 `+0x5500` 是 CP1 的映射，A5 双核记录的设备是 Ascend950DT。蓝区根据 A6 端点接独立双核直写测试。已有 INC、HSCB 屏障及 IPC4 退出验证直接复用。[HAL 映射的地址空间](https://gitcode.com/cann/driver/blob/master/pkg_inc/ascend_hal_base.h) · [A5 双核试验](https://github.com/mihudaner/simpler-a6/blob/cadf847c38c5874d540935b8f4315f72ec8cdeec/tests/fdwic/peer_dmb_ordering/README.zh-CN.md)
-
-本批任务 1–3 使用现场已有 HSCB 版本。若版本中多条边同时切换，整链差值要按这个覆盖范围解释；单边的净收益留给只切 t3→t4 的配对版本。SWA 的 A0 基线可沿用。
+diamond 是 AIC → 两个并行 AIV → AIC 的四任务菱形图。已有 diamond 原始 L2 可以用 `peer_ipc0.py inspect` 查实际收发，不占卡；结果只代表该图及该版本。六段链正式对照使用六段链自己的事件。
 
 ## 12 月 2 日 · 54 组布局修复已通过实卡验证
 
@@ -91,9 +63,9 @@ python3 "$CHECK" run --identify "${IDENTIFY:?}" --runner "${RUNNER:?}" \
 | --- | --- |
 | 核间收发与到齐 | C→C、V→V、C→V、V→C 四方向 1→1 均通过；54C、54V 各自的组屏障，以及 54C+54V 同组、阈值 108 的屏障均通过 |
 | 前驱先完成、后继晚到 | 同 launch 先发 54 次 `Record` 再用 `Wait(clearFlag=0)` 通过。先报到再 `WaitClr(clearFlag=1)` 出现 507046 超时；先登记 `WaitClr` 再上报通过 |
-| 复用与版本 | group 0 的 `WaitClr` 在同 launch 两轮、同 stream 两次 launch 通过，每轮清本核回执。跨轮 `clearFlag=0` 的计数起点和晚等语义见本轮待补项。现场 CANN 9.3.0 缺少新版公共 `GroupSync<scb_id>` 封装，探针复刻了参考实现 |
+| 复用与版本 | group 0 的 `WaitClr` 在同 launch 两轮、同 stream 两次 launch 通过，每轮清本核回执。009 每轮启动时清组，随后使用普通 Wait。现场 CANN 9.3.0 缺少新版公共 `GroupSync<scb_id>` 封装，探针复刻了参考实现 |
 
-本仓默认日历仍用 CntNotify。四方向和组屏障结果可直接复用。下一次验证集中在同一 launch 的真实依赖、业务输出可见性和多轮隔离。核号用法、旧接口冲突及 B 组的计时边界见[HSCB 证据与接入判定](comparison.md#hscb-evidence)。
+本仓默认日历使用 CntNotify。12 月 3 日的 009 六段链复测与跨轮探针已归入[性能对比](comparison.md#field-009)。
 
 ### 工具环境记录
 
@@ -103,9 +75,9 @@ python3 "$CHECK" run --identify "${IDENTIFY:?}" --runner "${RUNNER:?}" \
 
 ## 蓝区接入顺序
 
-1. 补齐 A 组。按 A6 的 1C1V 生成 A5 同语义的 peer 行、绑定真实端点并适配 AIV 发送和后继读 token。用 L2 逐边对上 sender、receiver 和 DONE 复查。黄区可同时用现成 HSCB 产物跑本批对照。
-2. 接入 B 组。复用可核对的 HSCB 原型设计，让目标边从前驱发布到后继放行全程走 HSCB。先看六段链 t3→t4 的 108 个贡献、单个 C 等待者及 SSBUF 放行 V，再在实际有 DMB 提醒的边上作正式对比。共享 DONE 的其他读者要逐一核对，另列 range-tail、生命周期及异步 defer 的用途。
-3. 扩到冻结 SWA。先确认数值和每轮 645 次执行，再汇总已迁移的边、仍走原路径的边和同卡 A/B 的整图与关键交接时延。A0 的六段链和 SWA 数值见[整图时延](comparison.md#整图时延)。
+1. A 组在蓝区已验证 54 组的满波 V→MIX 通知选边。剩余工作是按平台合同接到目标核、在同一条边上核对完成上报和接收值。
+2. B 组采用实测 009 为参照。移入本分支时须同时对齐 callable 的同步返回声明、Host 的槽分组、核侧 Record/WaitSpr 和 AICPU 的收尾水位，再复用板端验证。已有黄区 009 镜像与本仓默认镜像分别记录版本。
+3. 六段链的正式 A/B 成立后再扩到 SWA，用 645 次成员执行和 25 份参考输出核对功能。
 
 ## 需要新对照时的入口
 

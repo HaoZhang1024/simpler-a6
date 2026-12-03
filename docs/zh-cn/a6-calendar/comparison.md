@@ -49,7 +49,7 @@ CntNotify 的两项 L0 各预热 2 轮、正式测量 10 轮，L2 独立采 1 �
 
 ## HSCB：新版 GroupSync 的实测与日历接入边界
 
-12 月 2 日的补充来自黄区未提交的 623 行探针记录摘要，测试按新版参考头复刻 GroupSync 协议。本仓尚无 HSCB 版六段链或 SWA 时延。先前的 CP1 资源窗映射和编译器原语证明了接口可用；本次四方向 1→1 通知和混合组屏障补上了设备行为证据。[指令级探针摘要](https://github.com/HaoZhang1024/simpler-a6/blob/8f20d26289d0298999ab4ac6513b7ee93a5de375/docs/zh-cn/a6-calendar/README.md#L7-L21) · [此前的资源映射与参考头](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#L64-L68)
+12 月 2 日的补充来自黄区未提交的 623 行探针记录摘要，测试按新版参考头复刻 GroupSync 协议。六段链的 12 月 3 日结果见[009 实测](#field-009)；SWA 的 HSCB 对照仍待采。先前的 CP1 资源窗映射和编译器原语证明了接口可用；本次四方向 1→1 通知和混合组屏障补上了设备行为证据。[指令级探针摘要](https://github.com/HaoZhang1024/simpler-a6/blob/8f20d26289d0298999ab4ac6513b7ee93a5de375/docs/zh-cn/a6-calendar/README.md#L7-L21) · [此前的资源映射与参考头](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#L64-L68)
 
 | 验证点 | 已回填的结果 | 对日历的含义 |
 | --- | --- | --- |
@@ -73,9 +73,23 @@ CntNotify 的两项 L0 各预热 2 轮、正式测量 10 轮，L2 独立采 1 �
 | sramr | 31.48 | 97.04 | 172.9 | 631.6 |
 | hscb | 31.98 | 97.36 | 167.5 | 643.1 |
 
-HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。runner_observe 少 5.4 µs；这个指标和核上交接的计时边界不同。现有均值没有显示设备侧提速。六段链 HSCB 另有三条运行记录，六路数值、padding、434 次成员执行和目标边走向还需从已有产物核对。
+HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。runner_observe 少 5.4 µs；这个指标和核上交接的计时边界不同。现有均值没有显示设备侧提速。这批早期六段链记录只有三条运行摘要；12 月 3 日的完整验证和时延见下表。
 
-原型摘要记录的等待阈值为 `target × (round + 1)`，使用 `clearFlag=0`。该公式要求槽从已知零点开始，且每个前轮给该槽的总贡献恰等于这个等待者的 target。通用关系是“本轮开始前的累计贡献 + 本轮等待阈值”。例如一个槽每轮收 108 次、某等待者只需 54 次，第二轮应等到 162；写成 108 会在第二轮第一次 Record 前就满足。六段链的单等待者可先验证每轮 108；扩到共享槽、换 stream 或失败后重跑时分别核对起点、计数容量和槽的复用。此前两轮 `WaitClr` 的记录证明的是清组后复用成功。
+12 月 2 日的 diamond 原型摘要使用按轮累计的阈值。12 月 3 日复核的 009 六段链采用另一套做法：每次启动由一个核清理通知组并发布初始化状态；同一次运行内，同组前驱贡献单调累加，后继按排表中的累计阈值等待。两套实现按各自的版本和用例记录。[009 组初始化与等待](https://github.com/mihudaner/simpler-a6/blob/df670bf05f3d4833e839f187d72a3a901c3fe6ea/src/a5/runtime/percounter/aicore/calendar_hscb.h)
+
+<a id="field-009"></a>
+
+### 12 月 3 日 · A6 六段链实卡结果
+
+同样的业务 callable、54C+54V 计划和输入。以下为黄区已发布数据，008 与 009 分时段采集；每个级别各预热 1 轮、正式 10 轮。L0 取均值，t3→t4 的 L2 间隔取中位数。009 每轮 434 次成员执行，数值与 padding 校验通过。[009 板测与十轮间隔](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/tests/fdwic/a6_dsv41_scheduler/results/009-calendar-hscb-waitspr/readme.md)
+
+| A6 实现 | AICore L0（µs） | Device L0（µs） | t3→t4 L2（µs） |
+| --- | ---: | ---: | ---: |
+| 008 HSCB · GM 镜像写、软件轮询 SCB0 | 23.605 | 188.250 | 2.244 |
+| 009 HSCB · 直接 Record、WaitSpr 硬件等待 | 14.375 | 170.596 | 1.502 |
+| 009 减 008 | −9.230 | −17.654 | −0.742 |
+
+009 减少了前驱的 GM 镜像写及后继的软件轮询/GM 复核。相对 008，整链核窗口均值缩短 39.10%，这组数据给出两项改动的合计差异。组 0 的五个后继阈值依次为 54、162、216、324、326；t3 贡献 108 次，t4 实际等累计 324。末段到 434 后由收尾核把完成水位发布到 GM 供 AICPU 观察。原记录另列一次共享设备上的失败；14.375 µs 取自通过校验的独立复测。与 A6 SRAM+DMB 的同卡收益仍待直接测量。[009 核侧代码](https://github.com/mihudaner/simpler-a6/blob/df670bf05f3d4833e839f187d72a3a901c3fe6ea/src/a5/runtime/percounter/aicore/calendar_hscb.h)
 
 <a id="hscb-ab"></a>
 
@@ -85,10 +99,10 @@ HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。run
 | --- | --- | --- | --- |
 | A0 · 已测对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE | 查 SRAM，达到本轮阈值 | 六段链 25.4426 µs、SWA 255.1194 µs（AICore L0）。此版关闭 peer-DMB |
 | A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 需验证核到核的写入与读回并接入日历，再在所测边上确认命中 |
-| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | A6 已有汇合、晚等和 diamond 原型记录。完整六段链、SWA 的配对数据待采 |
+| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 009 已通过 A6 六段链；与 A6 SRAM＋对端提醒的正式配对以及 SWA 对照待采 |
 
 **A5 的选边规则。** DMB 指后继核的 `DATA_MAIN_BASE` 寄存器。AIV 在 `percounter_order_credit_before_dmb()` 排序后对选中的后继写 token。后继在 `percounter_wait_paced_inputs()` 观察变化，再用 `percounter_calendar_poll_completion()` 查 DONE。A5 合入 #3261 后的一组六段链 L2 中，五条边的实际 DMB 目标数依次为 32、64、32、1、32，t3→t4 命中一个目标。A6 用 54 组 1C1V，目标数以本次排表和发送/接收事件为准。[A5 设计与实测](../design/percounter-peer-dmb.md) · [核侧执行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
 
 **A6 的缺口。** `host/state.h` 只为 A5 启用 peer hints；`percounter_bind_peer_endpoints()` 在 A6 拒绝非空端点表；核侧拒绝 peer 行，`percounter_read_dmb_sample()` 在 A6 返回 0，AIV 的对端发送代码也没有进入 A6 构建。已有实卡记录覆盖 CP1 写目标窗口 `+0x5500` → 核读 IPC0，以及核写 IPC4 → CP1 读 `+0x5520`。现在要补的是 **AIV 作为写方**时，另一核可读的端点、允许的写法和实际读回值。HSCB 四方向测试覆盖另一条消息通路。[Host 选边](../../../src/a5/runtime/host_build_graph/host/state.h) · [端点绑定](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h) · [IPC0/IPC4 实卡证据](https://github.com/mihudaner/simpler/blob/392fae8b8efa15dc65cff15e6ce1f764ecd60d9a/tests/fdwic/a6_dsv41_scheduler/doc/a6-migration.zh-CN.md#L182-L194)
 
-**判定收益。** 先用 t3→t4 检验“108 次 Record → 一个 t4 C 等到本轮 108 → SSBUF 放行 V”。保留业务输出屏障并验证晚到等待者、最末前驱输出和多轮隔离。要把收益归给两步替换，A 组须在同一边看到真实对端发送、接收与 DONE 复查，B 组须确认该边的旧写、旧读和 DMB 提醒均已消除；若某个 SRAM 槽仍服务其他消费者，单列剩余访问及用途。若 t3→t4 的 A6 排表未选中提示，再选一条 L2 已证实命中的边作正式对照。A/B 比同卡同排表的逐轮 AICore L0 和末前驱返回至后继入核的时间；A0 可单列衡量提醒带来的变化。[黄区任务与回填位置](README.md#yellow-next)
+**判定收益。** t3→t4 的 108 次贡献应与槽位的起点合起来看：009 中 t4 的实际阈值为 324。保留业务输出屏障并验证晚到等待者、最末前驱输出和多轮隔离。要把收益归给两步替换，A 组须在同一边看到真实对端发送、接收与 DONE 复查，B 组须确认该边的旧写、旧读和 DMB 提醒均已消除；若某个 SRAM 槽仍服务其他消费者，单列剩余访问及用途。若 t3→t4 的 A6 排表未选中提示，再选一条 L2 已证实命中的边作正式对照。A/B 比同卡同排表的逐轮 AICore L0 和末前驱返回至后继入核的时间；A0 可单列衡量提醒带来的变化。[黄区任务与回填位置](README.md#yellow-next)

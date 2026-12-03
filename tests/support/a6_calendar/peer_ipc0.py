@@ -23,10 +23,18 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def inspect_trace(path):
+def calendar_events(raw):
+    if "calendar_task_events" in raw:
+        return raw["calendar_task_events"]
+    if raw.get("metadata", {}).get("runtime") in ("percounter", "percounter_hscb"):
+        return raw.get("percounter_task_events", {})
+    return {}
+
+
+def inspect_trace(path, *, sources=(1, 2), target=3, diamond=True):
     raw = read_json(path)
     meta = raw.get("metadata", {})
-    section = raw.get("calendar_task_events", {})
+    section = calendar_events(raw)
     rows = section.get("records", [])
     cores = meta.get("core_types", [])
     platform = meta.get("platform")
@@ -35,7 +43,8 @@ def inspect_trace(path):
         return {**report, "status": "platform_mismatch"}
     if raw.get("chip_swimlane_level") != 2 or not isinstance(cores, list) or not rows or section.get("dropped") != 0:
         return report
-    if meta.get("scheduler_model") != "calendar" or section.get("unmatched_deferred_updates", 0) != 0:
+    archived = meta.get("runtime") in ("percounter", "percounter_hscb") and "percounter_task_events" in raw
+    if meta.get("scheduler_model", "calendar" if archived else None) != "calendar" or section.get("unmatched_deferred_updates", 0) != 0:
         return report
     if any(not isinstance(r.get("run_epoch"), int) or not isinstance(r.get("cycles"), int)
            or not isinstance(r.get("worker_id"), int) or not 0 <= r["worker_id"] < len(cores) for r in rows):
@@ -43,10 +52,10 @@ def inspect_trace(path):
     epochs = {r["run_epoch"] for r in rows}
     if len(epochs) != 1:
         return report
-    branches = [r for r in rows if r.get("task_id") in (1, 2) and cores[r["worker_id"]] == "aiv"]
-    join = [r for r in rows if r.get("task_id") == 3 and cores[r["worker_id"]] == "aic"]
+    branches = [r for r in rows if r.get("task_id") in sources and cores[r["worker_id"]] == "aiv"]
+    join = [r for r in rows if r.get("task_id") == target and cores[r["worker_id"]] == "aic"]
     shape = {(r.get("task_id"), cores[r["worker_id"]]) for r in rows if r["kind"] == "kernel_end"}
-    if shape != {(0, "aic"), (1, "aiv"), (2, "aiv"), (3, "aic")}:
+    if diamond and shape != {(0, "aic"), (1, "aiv"), (2, "aiv"), (3, "aic")}:
         return report
     sends = [r for r in rows if r["kind"] == "peer_dmb_published"]
     received = [r for r in join if r["kind"] == "peer_dmb_mov_changed"]
@@ -68,20 +77,22 @@ def inspect_trace(path):
                  and r["cycles"] <= min(rx["cycles"], tx["cycles"])]
         if len(begin) != 1:
             continue
-        rechecks = [r.get("ready_inputs") for r in join if r["kind"] == "peer_dmb_observed"
+        rechecks = [r.get("ready_inputs", r.get("count")) for r in join if r["kind"] == "peer_dmb_observed"
                     and r["worker_id"] == rx["worker_id"] and r.get("token") == token
                     and r["cycles"] >= rx["cycles"]]
         credits = [r["cycles"] for r in branches if r["kind"] == "completion_issue"
                    and r["worker_id"] == tx["worker_id"] and r["task_id"] == tx["task_id"]
                    and r.get("block_index") == tx.get("block_index") and r.get("contribution") == 1
                    and r["cycles"] <= begin[0]["cycles"]]
-        matches.append({"from_task": tx["task_id"], "from_worker": tx["worker_id"], "to_task": 3,
+        matches.append({"from_task": tx["task_id"], "from_worker": tx["worker_id"], "to_task": target,
                         "to_worker": rx["worker_id"], "token": token, "write_begin": begin[0]["cycles"],
                         "issued": tx["cycles"], "observed_change": rx["cycles"], "ready_inputs": rechecks,
                         "completion_issue": credits})
     hints = any(r["kind"].startswith("peer_dmb_") for r in branches + join)
+    ordered = sum(bool(m["completion_issue"]) and any(isinstance(n, int) and n > 0 for n in m["ready_inputs"])
+                  for m in matches)
     report.update(status="matched_peer_change" if matches else ("unpaired_events" if hints else "no_peer_events"),
-                  paired_count=len(matches), samples=matches[:4])
+                  paired_count=len(matches), ordered_ready_pairs=ordered, samples=matches[:4])
     return report
 
 

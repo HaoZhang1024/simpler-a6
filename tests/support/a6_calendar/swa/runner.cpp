@@ -236,14 +236,17 @@ int run(int argc, char **argv) {
     std::string runtime_name = "host_build_graph";
     if (argc < 10) {
         std::cerr << "usage: native-runner BUNDLE RUNTIME_LIB DEVICE RANK ROOTINFO OUTPUT LEVEL WARMUP ROUNDS "
-                     "[--materialize] [--runtime=host_build_graph|percounter|tensormap_and_ringbuffer]\n";
+                     "[--materialize] [--runtime=host_build_graph|host_build_graph_hscb|percounter|"
+                     "percounter_hscb|tensormap_and_ringbuffer]\n";
         return 2;
     }
     for (int i = 10; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--materialize") materialize = true;
         else if (option == "--runtime=host_build_graph") runtime_name = "host_build_graph";
+        else if (option == "--runtime=host_build_graph_hscb") runtime_name = "host_build_graph_hscb";
         else if (option == "--runtime=percounter") runtime_name = "percounter";
+        else if (option == "--runtime=percounter_hscb") runtime_name = "percounter_hscb";
         else if (option == "--runtime=tensormap_and_ringbuffer") runtime_name = "tensormap_and_ringbuffer";
         else throw std::runtime_error("Unknown runner option: " + option);
     }
