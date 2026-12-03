@@ -305,12 +305,22 @@ def build_all(
 
         logger.info(f"  Building {platform}/{runtime_name}...")
         # Process-global helper libraries are pre-built before runtime tasks.
-        builder.get_binaries(
+        binaries = builder.get_binaries(
             runtime_name,
             build=True,
             build_shared=False,
             profiling_config=profiling_config,
         )
+        default_build = PROJECT_ROOT / "build"
+        if (
+            (platform, runtime_name) == ("a6", "host_build_graph")
+            and (PROJECT_ROOT / ".git").exists()
+            and lib_dir.absolute() == default_build / "lib"
+            and binaries.host_path.absolute().parent == default_build / "lib/a6/onboard/host_build_graph"
+        ):
+            from simpler_setup.a6_calendar_manifest import record_build  # noqa: PLC0415
+
+            record_build(PROJECT_ROOT, default_build, "cntnotify", binaries, cache_dir)
 
     with ThreadPoolExecutor(max_workers=len(tasks) or 1) as executor:
         futures = {executor.submit(_build_runtime, p, r): (p, r) for p, r in tasks}

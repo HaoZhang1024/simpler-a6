@@ -13,9 +13,7 @@ import argparse
 import importlib
 import importlib.abc
 import importlib.machinery
-import importlib.util
 import runpy
-import subprocess
 import sys
 from pathlib import Path
 
@@ -69,13 +67,18 @@ def select_checkout(*, require_binding=False):
     if environment.PROJECT_ROOT.resolve() != root:
         raise ImportError(f"PROJECT_ROOT resolves to {environment.PROJECT_ROOT}, expected {root}")
     if require_binding:
-        spec = importlib.util.find_spec("_task_interface")
-        if not isinstance(spec.loader, importlib.machinery.ExtensionFileLoader):
-            raise ImportError(f"Build _task_interface in {root / 'python'}")
-        binding = importlib.import_module("_task_interface")
-        commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-        if getattr(binding, "__build_commit__", None) != commit:
-            raise ImportError(f"_task_interface in {binding.__file__} must be rebuilt at {commit}")
+        _require_local_binding(root)
+
+
+def _require_local_binding(root):
+    from simpler._binding_revision import BindingNeedsBuild, check_binding_revision  # noqa: PLC0415
+
+    spec = importlib.machinery.PathFinder.find_spec("_task_interface", [str(root / "python")])
+    if spec is None:
+        raise BindingNeedsBuild(f"Missing _task_interface for {sys.executable} in {root / 'python'}")
+    if not isinstance(spec.loader, importlib.machinery.ExtensionFileLoader):
+        raise ImportError(f"Expected a native extension in {root / 'python'}, got {spec.origin}")
+    check_binding_revision(importlib.import_module("_task_interface"), root, required=True)
 
 
 def main():
@@ -88,7 +91,16 @@ def main():
     mode.add_argument("--provision-pto", action="store_true")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    select_checkout(require_binding=args.require_binding)
+    select_checkout()
+    if args.require_binding:
+        from simpler._binding_revision import BindingNeedsBuild  # noqa: PLC0415 -- selected checkout
+
+        try:
+            _require_local_binding(REPO)
+        except BindingNeedsBuild as exc:
+            if args.check:
+                parser.exit(3, f"{exc}\n")
+            raise
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
     if args.module:
         sys.argv = [args.module, *arguments]

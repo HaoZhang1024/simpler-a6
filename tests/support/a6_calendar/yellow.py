@@ -50,7 +50,7 @@ def completed(batch, state, key, result=None):
     return directory.is_dir() and (result is None or (directory / result).is_file())
 
 
-def execute(batch, state, key, make_command, *, result=None, summarize=None, stdout_json=False):
+def execute(batch, state, key, make_command, *, venv, result=None, summarize=None, stdout_json=False):
     """A successful step may be reused in this batch; retries always get a fresh directory."""
     steps = state["steps"]
     if completed(batch, state, key, result):
@@ -63,7 +63,8 @@ def execute(batch, state, key, make_command, *, result=None, summarize=None, std
     print(f"{key}: {run.name}/console.log", flush=True)
     try:
         with (run / "console.log").open("w", encoding="utf-8") as console:
-            subprocess.run(make_command(run), cwd=REPO, stdout=console, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(make_command(run), cwd=REPO, stdout=console, stderr=subprocess.STDOUT, check=True,
+                           env={**os.environ, "VIRTUAL_ENV": str(venv)})
         if stdout_json:
             # The ACL loader can print informational text in the same process.
             with (run / "console.log").open(encoding="utf-8", errors="replace") as log:
@@ -139,13 +140,14 @@ def current_gm_values(report, baseline):
     for field in ("device", "callable_sha256"):
         if gm[field] != cnt[field]:
             raise ValueError(f"current GM and CntNotify differ on {field}")
-    for field in ("revision", "runtime_source_sha256", "pto_isa_pin"):
+    for field in ("runtime_source_sha256", "pto_isa_pin"):
         if gm["provenance"][field] != cnt["provenance"][field]:
             raise ValueError(f"current GM and CntNotify differ on {field}")
     values = chain_values(report)
     values["backend"] = gm["provenance"]["backend"]
     values["source"] = "current_checkout"
     values["version"] = gm["provenance"]["revision"]
+    values["cntnotify_version"] = cnt["provenance"]["revision"]
     values["callable_sha256"] = gm["callable_sha256"]
     values["cntnotify_aicore_us"] = cnt["timing"]["aicore_us"]["mean"]
     values["gm_minus_cntnotify_aicore_us"] = gm["timing"]["aicore_us"]["mean"] - values["cntnotify_aicore_us"]
@@ -219,7 +221,8 @@ def resume_batch(batch, source, revision, pto_pin, selected_device):
     payload = (source / "feedback.json").read_bytes()
     old = json.loads(payload)
     old_revision = old["revision"]
-    if not isinstance(old_revision, str) or len(old_revision) != 40 or any(c not in "0123456789abcdef" for c in old_revision):
+    if (not isinstance(old_revision, str) or len(old_revision) != 40
+            or any(c not in "0123456789abcdef" for c in old_revision)):
         raise ValueError("source feedback does not contain a full Git revision")
     ancestor = subprocess.run(["git", "-C", REPO, "merge-base", "--is-ancestor", old_revision, revision], check=False)
     if ancestor.returncode != 0:
@@ -229,7 +232,8 @@ def resume_batch(batch, source, revision, pto_pin, selected_device):
     same_host = old.get("device_host") == host
     same_device = same_host and type(old_device) is int and (selected_device is None or selected_device == old_device)
     probe_unchanged = old.get("pto_isa_pin") == pto_pin and subprocess.run(
-        ["git", "-C", REPO, "diff", "--quiet", old_revision, revision, "--", str((HERE / "cnt_probe").relative_to(REPO)), "pto_isa.pin"],
+        ["git", "-C", REPO, "diff", "--quiet", old_revision, revision, "--",
+         str((HERE / "cnt_probe").relative_to(REPO)), "pto_isa.pin"],
         check=False,
     ).returncode == 0
     allowed = {"gm"}
@@ -263,8 +267,9 @@ def resume_batch(batch, source, revision, pto_pin, selected_device):
 
 def dispatch(args, state):
     batch = args.output
-    run = partial(execute, batch, state)
-    py = REPO / ".venv/bin/python"
+    venv = Path(os.environ.get("VIRTUAL_ENV") or (sys.prefix if sys.prefix != sys.base_prefix else REPO / ".venv"))
+    run = partial(execute, batch, state, venv=venv)
+    py = venv / "bin/python"
 
     def probe_build():
         return run("probe_build", lambda d: ["bash", HERE / "cnt_probe/build.sh", REPO / "build/pto-isa", d / "bin"],
@@ -331,13 +336,13 @@ def dispatch(args, state):
     return all((gm_ok, chain_ok, swa_ok))
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "run", "hscb"))
     parser.add_argument("output", type=Path, help="Batch directory, reuse the same path when resuming")
     parser.add_argument("--device", type=int)
     parser.add_argument("--resume-from", type=Path, help="Import completed independent evidence into a new batch")
-    parser.add_argument("--result", action="append", default=[], help="Existing HSCB report, trace file, or internal link")
+    parser.add_argument("--result", action="append", default=[], help="Existing HSCB report, trace, or internal link")
     parser.add_argument(
         "--compare-gm", nargs="?", const="gm-lddev", choices=GM_BACKENDS,
         help="Opt in to an additional six-stage run with a GM backend built from this checkout",
@@ -359,6 +364,11 @@ def main():
         if (args.output == args.resume_from or args.output.is_relative_to(args.resume_from)
                 or args.resume_from.is_relative_to(args.output)):
             parser.error("--resume-from requires a batch directory separate from the source")
+    return parser, args
+
+
+def main():
+    parser, args = parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     revision = subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
     state_file = args.output / "feedback.json"
@@ -382,8 +392,6 @@ def main():
             print(f"Imported completed evidence: {reused}", flush=True)
         else:
             state = {"revision": revision, "pto_isa_pin": pto_pin, "steps": {}}
-        if state["revision"] != revision:
-            parser.error("Use a new batch directory with --resume-from OLD_BATCH after changing the Simpler revision")
         if args.device is not None and state.get("device", args.device) != args.device:
             parser.error("Use a new batch directory for a different A6 device")
         state.setdefault("hscb", {"status": "awaiting_yellow_return"})
@@ -395,6 +403,8 @@ def main():
             feedback(args.output, state)
             print(f"Recorded existing HSCB evidence in {state_file}")
             return 0
+        if state["revision"] != revision:
+            parser.error("Use a new batch directory with --resume-from OLD_BATCH after changing the Simpler revision")
         if args.device is not None:
             if state.get("device_host", socket.gethostname()) != socket.gethostname():
                 parser.error("Use a new batch directory on a different device host")

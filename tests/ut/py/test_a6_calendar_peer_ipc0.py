@@ -38,7 +38,8 @@ class PeerEvidenceTest(unittest.TestCase):
             event("peer_dmb_observed", 3, 2, 40, token=44, ready_inputs=2),
         ]
         self.raw = {"chip_swimlane_level": 2, "metadata": {"scheduler_model": "calendar",
-                    "core_types": ["aiv", "aiv", "aic"]}, "calendar_task_events": {"dropped": 0, "records": self.events}}
+                    "core_types": ["aiv", "aiv", "aic"]},
+                    "calendar_task_events": {"dropped": 0, "records": self.events}}
         self.events.insert(0, event("kernel_end", 0, 2, 5))
 
     def inspect(self):
@@ -75,6 +76,31 @@ class PeerEvidenceTest(unittest.TestCase):
             self.assertEqual(self.inspect()["status"], "trace_incomplete")
         with patch.dict(self.raw["metadata"], platform="a5"):
             self.assertEqual(self.inspect()["status"], "platform_mismatch")
+
+    @unittest.skipIf(os.name == "nt", "A6 native runner uses Linux directory links")
+    def test_field_variant_directory_works_with_an_existing_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cnt = base / "onboard/host_build_graph"
+            hscb = cnt.with_name("host_build_graph-hscb")
+            dispatcher = base / "dispatcher/libsimpler_aicpu_dispatcher.so"
+            dispatcher.parent.mkdir()
+            dispatcher.write_bytes(b"dispatcher")
+            for folder in (cnt, hscb):
+                folder.mkdir(parents=True)
+                for name in ("libhost_runtime.so", "libaicpu_kernel.so", "aicore_kernel.o"):
+                    (folder / name).write_bytes(folder.name.encode())
+            (base / "callable.bin").touch()
+            runner = base / "native-runner"
+            runner.touch()
+            hashes = module["image_hashes"](runner, base, hscb, "host_build_graph")
+            self.assertEqual(hashes["libhost_runtime.so"], module["fingerprint"](hscb / "libhost_runtime.so"))
+            with module["_runner_libraries"](hscb, "host_build_graph", base) as root:
+                self.assertTrue((root / "host_build_graph/libhost_runtime.so").samefile(hscb / "libhost_runtime.so"))
+                self.assertTrue((root.parent / "dispatcher" / dispatcher.name).samefile(dispatcher))
+            self.assertFalse(root.exists())
+            self.assertEqual((cnt / "libhost_runtime.so").read_bytes(), b"host_build_graph")
+            self.assertTrue(hscb.is_dir())
 
     def test_live_runner_arguments_and_checked_capture(self):
         with tempfile.TemporaryDirectory() as directory:

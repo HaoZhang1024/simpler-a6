@@ -15,7 +15,6 @@ import json
 import logging
 import re
 import shutil
-import subprocess
 from array import array
 from collections import Counter
 from pathlib import Path
@@ -170,6 +169,7 @@ def measure_swimlane(source, *, runtime=RUNTIME, require_completion_events=True)
 
 def _build_callable():
     from simpler.task_interface import ArgDirection  # noqa: PLC0415
+
     from simpler_setup.scene_test import compile_chip_callable_spec  # noqa: PLC0415
 
     signature = [ArgDirection.IN, ArgDirection.INOUT, *([ArgDirection.IN] * 3)]
@@ -193,69 +193,28 @@ def _build_callable():
     return compile_chip_callable_spec(spec, PLATFORM, RUNTIME, (__file__, PLATFORM))
 
 
-def _runtime_identity(backend):
-    from simpler_setup.runtime_builder import _runtime_source_stamp, a6_completion_build_root  # noqa: PLC0415
-
-    libraries = a6_completion_build_root(backend) / "lib"
-    paths = (
-        "a6/onboard/host_build_graph/libhost_runtime.so",
-        "a6/onboard/host_build_graph/libaicpu_kernel.so",
-        "a6/onboard/host_build_graph/aicore_kernel.o",
-        "a6/dispatcher/libsimpler_aicpu_dispatcher.so",
-    )
-    hashes = {}
-    for relative in paths:
-        path = libraries / relative
-        if path.resolve() != path or not path.is_file():
-            raise ValueError(f"missing or nonlocal A6 runtime artifact: {path}")
-        hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return {
-        "backend": backend,
-        "revision": subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip(),
-        "pto_isa_pin": (REPO / "pto_isa.pin").read_text().strip(),
-        "runtime_source_sha256": _runtime_source_stamp(REPO),
-        "runtime_sha256": hashes,
-    }
-
-
-def _prepared_path(backend):
-    from simpler_setup.runtime_builder import a6_completion_build_root  # noqa: PLC0415
-
-    return a6_completion_build_root(backend) / "a6-runtime.json"
-
-
-def _seal_runtime(backend):
-    path = _prepared_path(backend)
-    manifest = _runtime_identity(backend)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(manifest, indent=2) + "\n")
-    temporary.replace(path)
-
-
 def prepare_comparison(backend):
+    from simpler_setup.a6_calendar_manifest import record_build  # noqa: PLC0415
     from simpler_setup.runtime_builder import RuntimeBuilder, a6_completion_build_root  # noqa: PLC0415
 
     root = a6_completion_build_root(backend)
     builder = RuntimeBuilder(PLATFORM)
     builder._LIB_DIR = root / "lib"
     builder._CACHE_DIR = root / "cache"
-    builder.get_binaries(
+    binaries = builder.get_binaries(
         RUNTIME, build=True, profiling_config={"SIMPLER_DFX": "1"}, a6_completion_counters=backend
     )
+    record_build(REPO, root, backend, binaries, builder._CACHE_DIR)
     _build_callable()
-    _seal_runtime(backend)
 
 
 def _select_runtime(backend):
+    from simpler_setup.a6_calendar_manifest import verified_build  # noqa: PLC0415
     from simpler_setup.runtime_builder import RuntimeBuilder, a6_completion_build_root  # noqa: PLC0415
 
-    path = _prepared_path(backend)
-    if not path.is_file():
-        raise ValueError(f"prepare the {backend} runtime from this checkout before collecting")
-    provenance = _runtime_identity(backend)
-    if json.loads(path.read_text()) != provenance:
-        raise ValueError(f"the {backend} runtime differs from its current-checkout build manifest: {path}")
-    RuntimeBuilder._LIB_DIR = a6_completion_build_root(backend) / "lib"
+    root = a6_completion_build_root(backend)
+    provenance = verified_build(REPO, root, backend)
+    RuntimeBuilder._LIB_DIR = root / "lib"
     return provenance
 
 
@@ -428,8 +387,8 @@ def main():
     options = parser.parse_args()
 
     if options.action == "build":
+        _select_runtime("cntnotify")
         _build_callable()
-        _seal_runtime("cntnotify")
     elif options.action == "prepare-comparison":
         prepare_comparison(options.backend)
     elif options.action == "run":

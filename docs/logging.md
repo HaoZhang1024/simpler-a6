@@ -417,8 +417,8 @@ Two properties this deliberately keeps:
   warnings. The host log is the complete copy; the console is a view of it.
 - **The handler is installed where the threshold is seeded, not at import.**
   `import simpler` must keep working when `_task_interface` is missing or stale —
-  the build-stamp guard in `simpler/task_interface.py` raises on every
-  source-tree move until a rebuild — so putting the extension on the import path
+  the build-stamp guard checks the native inputs when the checkout revision
+  changes — so putting the extension on the import path
   of the logging surface would lose the logger exactly when it is needed to say
   why. Records logged before a worker is initialized stay on the root logger's
   handler.

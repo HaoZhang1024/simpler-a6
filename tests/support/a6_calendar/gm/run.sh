@@ -12,7 +12,7 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 repo=$(cd -- "$here/../../.." && pwd -P)
-python_source=("$repo/.venv/bin/python" -s "$here/source_python.py")
+python_source=("${VIRTUAL_ENV:-$repo/.venv}/bin/python" -s "$here/source_python.py")
 
 usage() {
     printf 'Usage: %s prepare {gm-lddev|gm-atomic} or %s collect {gm-lddev|gm-atomic} DEVICE NEW_RESULT\n' "$0" "$0" >&2
@@ -25,7 +25,7 @@ case "$backend" in
     *) usage ;;
 esac
 action=${1:-}
-[[ -x "${python_source[0]}" ]] || { printf 'Prepare the checkout-local .venv first.\n' >&2; exit 2; }
+[[ -x "${python_source[0]}" ]] || { printf 'Activate the Simpler environment used for A6.\n' >&2; exit 2; }
 : "${ASCEND_HOME_PATH:?Load the A6 CANN environment}"
 build_root="$repo/build/a6-comparison/$backend"
 for directory in "$repo/build" "$repo/build/a6-comparison" "$build_root"; do
