@@ -15,7 +15,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -44,7 +46,8 @@ def inspect_trace(path, *, sources=(1, 2), target=3, diamond=True):
     if raw.get("chip_swimlane_level") != 2 or not isinstance(cores, list) or not rows or section.get("dropped") != 0:
         return report
     archived = meta.get("runtime") in ("percounter", "percounter_hscb") and "percounter_task_events" in raw
-    if meta.get("scheduler_model", "calendar" if archived else None) != "calendar" or section.get("unmatched_deferred_updates", 0) != 0:
+    model = meta.get("scheduler_model", "calendar" if archived else None)
+    if model != "calendar" or section.get("unmatched_deferred_updates", 0) != 0:
         return report
     if any(not isinstance(r.get("run_epoch"), int) or not isinstance(r.get("cycles"), int)
            or not isinstance(r.get("worker_id"), int) or not 0 <= r["worker_id"] < len(cores) for r in rows):
@@ -121,31 +124,57 @@ def identify_board(identify):
     if not device.isascii() or not device.isdecimal():
         raise ValueError("Run inside a single-device allocation with TASK_DEVICE")
     board = subprocess.run([identify.resolve(strict=True), device, "--identify"], capture_output=True,
-                           text=True, timeout=30)
+                           text=True, timeout=30, check=False)
     if board.returncode:
         raise ValueError(f"A6 identification failed: {board.stderr.strip()}")
     identity = json.loads(board.stdout)
-    if identity.get("passed") is not True or identity.get("device") != int(device) or not identity["soc"].startswith("Ascend960"):
+    if (identity.get("passed") is not True or identity.get("device") != int(device)
+            or not identity["soc"].startswith("Ascend960")):
         raise ValueError("Expected the allocated Ascend960")
     return identity
 
 
+def _runtime_directory(libs, runtime):
+    # The field build can put a host_build_graph image in host_build_graph-hscb.
+    # Accept that exact directory as well as the original onboard library root.
+    return libs if (libs / "libhost_runtime.so").is_file() else libs / runtime
+
+
 def image_hashes(runner, bundle, libs, runtime):
     names = ("libhost_runtime.so", "libaicpu_kernel.so", "aicore_kernel.o")
-    images = [runner, bundle / "callable.bin", *(libs / runtime / n for n in names),
-              libs.parent / "dispatcher/libsimpler_aicpu_dispatcher.so"]
+    directory = _runtime_directory(libs, runtime)
+    images = [runner, bundle / "callable.bin", *(directory / n for n in names),
+              directory.parent.parent / "dispatcher/libsimpler_aicpu_dispatcher.so"]
     return {f.name: fingerprint(f) for f in images}
+
+
+@contextmanager
+def _runner_libraries(libs, runtime, output):
+    directory = _runtime_directory(libs, runtime)
+    if directory.name == runtime:
+        yield directory.parent
+        return
+    # The existing native runner looks up <onboard>/<runtime> and <onboard>/../dispatcher.
+    # Give it those names for this invocation, leaving the field installation in place.
+    with tempfile.TemporaryDirectory(prefix="runner-libs-", dir=output) as tmp:
+        base = Path(tmp)
+        onboard = base / "onboard"
+        onboard.mkdir()
+        (onboard / runtime).symlink_to(directory.resolve(strict=True), target_is_directory=True)
+        (base / "dispatcher").symlink_to((directory.parent.parent / "dispatcher").resolve(strict=True),
+                                        target_is_directory=True)
+        yield onboard
 
 
 def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, rounds):
     rank = folder / "rank0"
     logs = rank / "ascend"
     logs.mkdir(parents=True)
-    command = [runner, bundle, libs, str(device), "0", folder / "rootinfo", rank, str(level), str(warmup),
-               str(rounds), f"--runtime={runtime}"]
     env = {**os.environ, "ASCEND_PROCESS_LOG_PATH": str(logs), "SIMPLER_DEVICE_STRACE_ENABLE": "1",
            "DSV41_RECORD_PATH": str(rank / "submissions.bin"), "DSV41_ORIGINAL_ORCH": str(bundle / "orchestration.so")}
-    with (folder / "console.log").open("w", encoding="utf-8") as log:
+    with _runner_libraries(libs, runtime, folder) as root, (folder / "console.log").open("w", encoding="utf-8") as log:
+        command = [runner, bundle, root, str(device), "0", folder / "rootinfo", rank, str(level), str(warmup),
+                   str(rounds), f"--runtime={runtime}"]
         subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
     verdict = read_json(rank / "result.json")
     console = (folder / "console.log").read_text(errors="replace").splitlines()

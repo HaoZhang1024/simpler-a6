@@ -12,17 +12,27 @@ set -eo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 : "${ASCEND_HOME_PATH:?Load the A6 CANN environment before running this script}"
-if [[ ! -x "$root/.venv/bin/python" ]]; then
-    echo "Create the project's .venv before building A6." >&2
+export VIRTUAL_ENV="${VIRTUAL_ENV:-$root/.venv}"
+if [[ ! -x "$VIRTUAL_ENV/bin/python" ]]; then
+    echo "Activate the Simpler environment used for this A6 checkout." >&2
     exit 2
 fi
-export VIRTUAL_ENV="$root/.venv"
 export PATH="$VIRTUAL_ENV/bin:$PATH"
 entry="$root/tests/support/a6_calendar/source_python.py"
 python_source=("$VIRTUAL_ENV/bin/python" -s "$entry")
+if "${python_source[@]}" --require-binding --check; then
+    echo "Reusing the existing _task_interface binding."
+else
+    rc=$?
+    [[ $rc -eq 3 ]] || exit "$rc"
+    binding_build=build/a6-native
+    if [[ -f build/pybind/CMakeCache.txt ]]; then binding_build=build/pybind; fi
+    cmake_args=(-DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python")
+    if [[ ! -f "$binding_build/CMakeCache.txt" ]]; then cmake_args+=(-G Ninja -DCMAKE_BUILD_TYPE=Release); fi
+    cmake -S . -B "$binding_build" "${cmake_args[@]}"
+    cmake --build "$binding_build" --target _task_interface --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-8}"
+fi
 "${python_source[@]}" --provision-pto
-cmake -S . -B build/a6-native -G Ninja -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python" -DCMAKE_BUILD_TYPE=Release
-cmake --build build/a6-native --target _task_interface --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-8}"
 "${python_source[@]}" --require-binding --module simpler_setup.build_runtimes -- \
     --platforms a6 --runtime host_build_graph --profiling-dfx 1
 "${python_source[@]}" --require-binding --script tests/support/a6_calendar/run_full_wave.py build

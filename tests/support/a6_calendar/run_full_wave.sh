@@ -17,7 +17,7 @@ fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
-python_source=("$repo_root/.venv/bin/python" -s "$script_dir/source_python.py")
+python_source=("${VIRTUAL_ENV:-$repo_root/.venv}/bin/python" -s "$script_dir/source_python.py")
 backend=${3:-cntnotify}
 case "$backend" in cntnotify|gm-lddev|gm-atomic) ;; *) echo "Unknown counter backend: $backend" >&2; exit 2 ;; esac
 mkdir -- "$2"
