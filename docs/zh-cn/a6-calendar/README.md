@@ -2,7 +2,7 @@
 
 ## 最新回填区
 
-本次 run2 的 bind、等待编码、初始化摘录和退场日志已归档。**黄区本轮待执行项为 0**。保留 barm `7606d6b1d`、现场两处改动及原环境。六段链 HBG-HSCB 的独立性能参照已更新为实卡通过的 010；barm 自身的 B 臂仍缺 worker 0 的最后执行位置。[最新原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [分析及 010 数据](comparison.md#barm-run2)
+**本任务以我们自己的 barm `host_build_graph_hscb` 跑通为验收。** 当前 B 臂首轮没有完成；A0 读开写关已经通过六路输出和 padding。黄区本轮待执行项为 0，保留 `7606d6b1d`、两处现场改动和原环境。蓝区已准备仅改 Host 等待选路的候选，在 CPU 上核对了 434 行。barm 的 A6 放行、终点与退出仍待证实。[本方 run2 原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [自己的排表实验](comparison.md#own-wait-route)
 
 | 项目 | 本次状态 | 若现有材料中已记录，可补入此处 |
 | --- | --- | --- |
@@ -15,7 +15,7 @@
 
 - 现场的两处改动保留在原树。旧版 runner 配套的六段链清单使用其原生数字格式；010 的 runner 会把 `on_return` 写进 callable 的同步返回声明，010 须配套该版本生成的包。HSCB 构建单独关闭 peer hints，SRAM 读开写关仍沿用原配置。
 - 六段链 bundle、runner、两臂库和设备识别程序都已准备好。SRAM 的六路正确性来自 `run_full_wave`；本次 native-runner 冒烟因前一作业失败尚未执行。现场可直接保留两个结果各自的状态。
-- 蓝区优先核对 barm 的队列身份与收尾路径：前驱 Record、后继 Wait 是否属于实际执行队列的同组，以及取得终点 434 后谁向 AICPU 发布可见水位。现场现有摘录只覆盖了其中一部分。[run2 核对](comparison.md#barm-run2)
+- 蓝区先处理已在本仓生成表中定位的等待选路问题，再核对 barm 观察终点水位与发 EXIT 的顺序。候选只针对 barm 定义了 `PLATFORM_CALENDAR_HSCB_COUNTERS` 的 Host 构建，尚未在黄区实际构建树或 A6 上验证。本轮没有上卡或下载任务。[Host 候选](../../../tests/support/a6_calendar/barm-hscb-wait-list.patch)
 
 ## 已验证的现场版本
 
