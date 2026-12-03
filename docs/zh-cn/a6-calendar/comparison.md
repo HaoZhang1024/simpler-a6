@@ -118,6 +118,27 @@ Host 侧的独立 CPU 检查使用本仓六段链形状生成 108 个 worker 的
 
 AICPU 在正常完成或上游失败后都会发起退出，再逐 worker 收 ACK。因此要先看本次 supervisor 的首次结果及 sink 水位，再解释后面的退出错误；单凭 107 个释放记录无法判定哪些业务行已完成。现有比较材料各有明确范围：009 的 `percounter_hscb` 已过板；010 的 `host_build_graph_hscb` 的后续实卡归档见[最新核对](#barm-run2)；上午 HBG 旧镜像的六轮通过来自另一构建；barm 晚间第二轮仍未正常退场。[退出处理](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp) · [退场报错产生处](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp) · [010 板测归档](https://github.com/mihudaner/simpler-a6/blob/2dd829d93b896003011b73c2ceadc6a45063617a/tests/fdwic/a6_dsv41_scheduler/results/010-calendar-main-merge/README.zh-CN.md) · [晚间回执](https://github.com/HaoZhang1024/simpler-a6/blob/9f7c2dd3e5dd7974dddd332e209dbdee36619216/docs/zh-cn/a6-calendar/README.md#最新回填区)
 
+<a id="own-wait-route"></a>
+
+### 本方 run2 · 完成计数写到了哪里，下一行去哪里等
+
+我们自己的结果是：此前 percounter 可以工作，六段链在 barm 的 **HBG 日历 A0** 下也已通过六路校验；当前失败的是 **HBG 日历 B**。同一份回执表明，B 的 `percounter_calendar_add()` 只给 HSCB 上报，`percounter_calendar_wait_list()` 的 DEFER 分支已接 HSCB。Host 关闭 peer 提醒时，`plan_spmd_notifications()` 仍给部分行设置 `PACED_WAIT`。核侧优先把这些行分派给 `percounter_wait_paced_inputs()`，随后调用 `percounter_calendar_poll_completion()`。本分支该函数的 DEFER 分支读普通计数字。现场摘录没有给出该分支是否另有 HSCB 处理，也没有最终行 flags。[Host 选路](../../../src/a5/runtime/host_build_graph/host/calendar_image.h#L413-L428) · [核侧分派](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L645-L657) · [轮询读数](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L295-L315)
+
+在本机用真实 Host 排表与绑定代码生成 54 组 1C1V 六段链。关闭 peer 提醒后，软件轮询行的分布如下。所有这些行绑定的等待类型都是 DEFER。
+
+| 等待行 | 检查哪段完成 | 等待的累计计数 | 软件轮询行数 |
+| --- | --- | ---: | ---: |
+| t2 | t1 | 162 | 54 |
+| t3 | t2 | 216 | 54 |
+| t4 | t3 | 324 | 1 |
+| t5 | t4 | 326 | 54 |
+
+按回执中的“前驱只发 HSCB Record”做离线可见性计算：若 paced-DEFER 仍读原计数，t0 和 t1 可产生 162 次贡献，最早缺数的是 t2 的 54 个 AIV。这说明仅修 peer 门控还可能漏掉一条软件等待路径。**t2 是该条件下的首个断点，现场没有 t2 停机 PC 或逐行执行记录。**
+
+候选在 barm 的 HSCB Host 模式跳过会生成 peer/paced 标志的选边步骤，保留原始依赖列表。用本仓 Host 源码以及回执给出的模式常量分别编译软件模式与硬件模式后，硬件模式 163 个软件轮询标志降为 0，软件模式逐行与原计划一致。434 个成员的放置、依赖描述符、DONE 命令、worker 0 唯一的终点等待和阈值 434 均一致。离线可见性模型推进到 434；这个检查未执行 HSCB 指令。[候选补丁](../../../tests/support/a6_calendar/barm-hscb-wait-list.patch)
+
+**退场是另一条因果链。** 本仓由线程 0 做握手后初始化，运行时最后一个 AICPU 线程执行 `supervise()` 并发布 `shutdown_ready_`；其他线程看到它才发 EXIT 和回收 ACK。若现场沿用这段流程，且四条成功日志均属于该次执行，监督函数已经返回；只凭打印拓扑的线程号推断它还在监督循环里，与这段控制流不符。要区分提前发 EXIT 与 worker 0 自己卡住，最直接的代码证据是：barm 的 `percounter_task_published()` 具体凭什么判定 sink 完成、唯一的 range owner 何时发布它所读的值、`finish_shutdown_partition()` 在何处拿不到 ACK。若终点已被正确发布并观察到，单靠 t2 的等待选路无法解释最后的退场失败。[监督与退出顺序](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp#L359-L396) · [辅助线程等待](../../../src/a5/runtime/host_build_graph/aicpu/steps.cpp#L64-L80)
+
 <a id="barm-run2"></a>
 
 ### run2 的绑定、等待与终点交接
