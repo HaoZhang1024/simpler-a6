@@ -105,6 +105,19 @@ HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。run
 
 现场确认 AICPU 成功绑定端点，后继核能执行本核 IPC0 读取。对照差异定位到这套 AIV 标量写路径。正式 A（SRAM 加对端提醒）仍无实测时延；本轮未提供可计算的 L0 均值。排表修复后 `peer_spmd_edges` 为 3（原 4），`peer_spmd_wait_rows` 为 109（原 163），2 个绑定槽的链阈值与 009 一致。后续依据 A6 明确的核侧写接口再评估 A 组；现有 009 数据继续作为 B 的独立基准。
 
+<a id="barm-hbg-evening"></a>
+
+### 12 月 3 日晚 · barm HBG-HSCB 的两次冒烟
+
+| 现场批次 | 实际观察 | 结论 |
+| --- | --- | --- |
+| 19:19，HSCB 仍允许 peer 行 | `lane reported error 6`，0/1 sinks。现场在 Host 的 `enable_peer_hints` 增加计数器模式门控 | 19:40 的运行已越过该错误。此前掩码修复改变了满波选边，4 条 → 3 条是现场 SRAM 配置的统计；两个 HSCB 镜像的具体排表须各自核对 |
+| 19:40，HSCB 关闭 peer 行 | 54 组 1C1V 拓扑握手完成，退场时 107 个 worker 已释放，日志报告 `core 0 not released` | 本轮 B 失败，性能留空。该消息标识未通过退场确认的 worker 槽位；具体等待指令、轮次和阈值尚未定位 |
+
+Host 侧的独立 CPU 检查使用本仓六段链形状生成 108 个 worker 的日历，关闭 peer 提醒。worker 0 的 t0 没有行依赖或 range 入口依赖；t3、t4、t5 行仍带 `PACED_WAIT`，其末尾另有全图唯一的 range 出口等待，目标是 t5 的累计 434。010 在绑定 HSCB 依赖时显式清掉这些行的 `PACED_WAIT`，由硬件等待路径处理。对 barm 最有区分度的两处是这些行在最终镜像中的实际模式，以及是否已经经过末端等待并发布完成水位。CPU 检查覆盖本仓 Host 排表；barm 的最终镜像与核上执行位置仍需独立证据。[本仓排表](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [010 的等待行绑定](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/src/a5/runtime/host_build_graph/host/calendar_image.h#L1081-L1098)
+
+AICPU 在正常完成或上游失败后都会发起退出，再逐 worker 收 ACK。因此要先看本次 supervisor 的首次结果及 sink 水位，再解释后面的退出错误；单凭 107 个释放记录无法判定哪些业务行已完成。现有比较材料各有明确范围：009 的 `percounter_hscb` 已过板；010 的 `host_build_graph_hscb` 报告了离线构建和 CPU 测试；上午 HBG 旧镜像的六轮通过来自另一构建；barm 晚间第二轮仍未正常退场。[退出处理](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp) · [退场报错产生处](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp) · [010 的验证状态](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/tests/fdwic/a6_dsv41_scheduler/results/010-calendar-main-merge/README.zh-CN.md#L138-L192) · [晚间回执](https://github.com/HaoZhang1024/simpler-a6/blob/9f7c2dd3e5dd7974dddd332e209dbdee36619216/docs/zh-cn/a6-calendar/README.md#最新回填区)
+
 <a id="hscb-ab"></a>
 
 ### 同卡 A/B 怎样替换 SRAM 与 DMB
@@ -113,7 +126,7 @@ HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。run
 | --- | --- | --- | --- |
 | A0 · 已测对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE | 查 SRAM，达到本轮阈值 | 六段链 25.4426 µs、SWA 255.1194 µs（AICore L0）。此版关闭 peer-DMB |
 | A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 的 barm 标量直写两次触发核异常；该臂目前没有性能数值 |
-| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 009 已通过 A6 六段链；与 A6 SRAM＋对端提醒的正式配对以及 SWA 对照待采 |
+| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 009 六段链已过板；barm HBG 版 19:40 的运行在 worker 0 退场时失败，暂无本版整链时延 |
 
 **A5 的选边规则。** DMB 指后继核的 `DATA_MAIN_BASE` 寄存器。AIV 在 `percounter_order_credit_before_dmb()` 排序后对选中的后继写 token。后继在 `percounter_wait_paced_inputs()` 观察变化，再用 `percounter_calendar_poll_completion()` 查 DONE。A5 合入 #3261 后的一组六段链 L2 中，五条边的实际 DMB 目标数依次为 32、64、32、1、32，t3→t4 命中一个目标。A6 用 54 组 1C1V，目标数以本次排表和发送/接收事件为准。[A5 设计与实测](../design/percounter-peer-dmb.md) · [核侧执行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
 
