@@ -91,6 +91,20 @@ HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。run
 
 009 减少了前驱的 GM 镜像写及后继的软件轮询/GM 复核。相对 008，整链核窗口均值缩短 39.10%，这组数据给出两项改动的合计差异。组 0 的五个后继阈值依次为 54、162、216、324、326；t3 贡献 108 次，t4 实际等累计 324。末段到 434 后由收尾核把完成水位发布到 GM 供 AICPU 观察。原记录另列一次共享设备上的失败；14.375 µs 取自通过校验的独立复测。与 A6 SRAM+DMB 的同卡收益仍待直接测量。[009 核侧代码](https://github.com/mihudaner/simpler-a6/blob/df670bf05f3d4833e839f187d72a3a901c3fe6ea/src/a5/runtime/percounter/aicore/calendar_hscb.h)
 
+<a id="field-barm"></a>
+
+### 12 月 3 日 · barm 读写对照
+
+现场 `7606d6b1d` 保留 IPC0 读和已验证的 1C1V 排表，关闭 AIV 对端写。对照使用 A6 六段链，L0 各 1 轮预热、1 轮正式。回填给出功能结果与错误签名。[原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/5323c6281ba0d99bb405bfc20fcfade4769e7018/docs/zh-cn/a6-calendar/README.md#最新回填区)
+
+| 记录 | 后继核读 IPC0 | AIV 对端标量写 | 结果 |
+| --- | --- | --- | --- |
+| diag1、diag7 | 开 | 开 | 两次均出现 AICore `EZ9999`，约 21 s 后看门狗超时，现场复位 |
+| diag5 | 关 | 关 | 六路及 padding 通过 |
+| diag6 | 开 | 关 | 六路及 padding 通过，作为 barm 的 A0 功能结果 |
+
+现场确认 AICPU 成功绑定端点，后继核能执行本核 IPC0 读取。对照差异定位到这套 AIV 标量写路径。正式 A（SRAM 加对端提醒）仍无实测时延；本轮未提供可计算的 L0 均值。排表修复后 `peer_spmd_edges` 为 3（原 4），`peer_spmd_wait_rows` 为 109（原 163），2 个绑定槽的链阈值与 009 一致。后续依据 A6 明确的核侧写接口再评估 A 组；现有 009 数据继续作为 B 的独立基准。
+
 <a id="hscb-ab"></a>
 
 ### 同卡 A/B 怎样替换 SRAM 与 DMB
@@ -98,11 +112,11 @@ HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。run
 | A6 组别 | 前驱返回后 | 后继何时放行 | 目前证据 |
 | --- | --- | --- | --- |
 | A0 · 已测对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE | 查 SRAM，达到本轮阈值 | 六段链 25.4426 µs、SWA 255.1194 µs（AICore L0）。此版关闭 peer-DMB |
-| A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 需验证核到核的写入与读回并接入日历，再在所测边上确认命中 |
+| A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 的 barm 标量直写两次触发核异常；该臂目前没有性能数值 |
 | B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 009 已通过 A6 六段链；与 A6 SRAM＋对端提醒的正式配对以及 SWA 对照待采 |
 
 **A5 的选边规则。** DMB 指后继核的 `DATA_MAIN_BASE` 寄存器。AIV 在 `percounter_order_credit_before_dmb()` 排序后对选中的后继写 token。后继在 `percounter_wait_paced_inputs()` 观察变化，再用 `percounter_calendar_poll_completion()` 查 DONE。A5 合入 #3261 后的一组六段链 L2 中，五条边的实际 DMB 目标数依次为 32、64、32、1、32，t3→t4 命中一个目标。A6 用 54 组 1C1V，目标数以本次排表和发送/接收事件为准。[A5 设计与实测](../design/percounter-peer-dmb.md) · [核侧执行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
 
-**A6 的缺口。** `host/state.h` 只为 A5 启用 peer hints；`percounter_bind_peer_endpoints()` 在 A6 拒绝非空端点表；核侧拒绝 peer 行，`percounter_read_dmb_sample()` 在 A6 返回 0，AIV 的对端发送代码也没有进入 A6 构建。已有实卡记录覆盖 CP1 写目标窗口 `+0x5500` → 核读 IPC0，以及核写 IPC4 → CP1 读 `+0x5520`。现在要补的是 **AIV 作为写方**时，另一核可读的端点、允许的写法和实际读回值。HSCB 四方向测试覆盖另一条消息通路。[Host 选边](../../../src/a5/runtime/host_build_graph/host/state.h) · [端点绑定](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h) · [IPC0/IPC4 实卡证据](https://github.com/mihudaner/simpler/blob/392fae8b8efa15dc65cff15e6ce1f764ecd60d9a/tests/fdwic/a6_dsv41_scheduler/doc/a6-migration.zh-CN.md#L182-L194)
+**A6 写端的状态。** 本仓默认 A0 关闭 peer hints。现场 barm 已完成端点绑定和核侧 IPC0 读取；AIV 标量写的负例与读开写关的正例见[本批对照](#field-barm)。CP1 的窗口与 IPC0/IPC4 启停握手已有独立实测；A6 核间 HSCB 的收发见[009](#field-009)。[Host 选边](../../../src/a5/runtime/host_build_graph/host/state.h) · [现场原始报告](https://github.com/HaoZhang1024/simpler-a6/blob/5323c6281ba0d99bb405bfc20fcfade4769e7018/docs/zh-cn/a6-calendar/README.md#最新回填区)
 
 **判定收益。** t3→t4 的 108 次贡献应与槽位的起点合起来看：009 中 t4 的实际阈值为 324。保留业务输出屏障并验证晚到等待者、最末前驱输出和多轮隔离。要把收益归给两步替换，A 组须在同一边看到真实对端发送、接收与 DONE 复查，B 组须确认该边的旧写、旧读和 DMB 提醒均已消除；若某个 SRAM 槽仍服务其他消费者，单列剩余访问及用途。若 t3→t4 的 A6 排表未选中提示，再选一条 L2 已证实命中的边作正式对照。A/B 比同卡同排表的逐轮 AICore L0 和末前驱返回至后继入核的时间；A0 可单列衡量提醒带来的变化。[黄区任务与回填位置](README.md#yellow-next)
