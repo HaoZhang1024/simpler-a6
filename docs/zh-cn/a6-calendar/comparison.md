@@ -116,7 +116,21 @@ HSCB 相对 sramr 的 AICore 多 0.50 µs（1.59%），Device 多 0.32 µs。run
 
 Host 侧的独立 CPU 检查使用本仓六段链形状生成 108 个 worker 的日历，关闭 peer 提醒。worker 0 的 t0 没有行依赖或 range 入口依赖；t3、t4、t5 行仍带 `PACED_WAIT`，其末尾另有全图唯一的 range 出口等待，目标是 t5 的累计 434。010 在绑定 HSCB 依赖时显式清掉这些行的 `PACED_WAIT`，由硬件等待路径处理。对 barm 最有区分度的两处是这些行在最终镜像中的实际模式，以及是否已经经过末端等待并发布完成水位。CPU 检查覆盖本仓 Host 排表；barm 的最终镜像与核上执行位置仍需独立证据。[本仓排表](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [010 的等待行绑定](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/src/a5/runtime/host_build_graph/host/calendar_image.h#L1081-L1098)
 
-AICPU 在正常完成或上游失败后都会发起退出，再逐 worker 收 ACK。因此要先看本次 supervisor 的首次结果及 sink 水位，再解释后面的退出错误；单凭 107 个释放记录无法判定哪些业务行已完成。现有比较材料各有明确范围：009 的 `percounter_hscb` 已过板；010 的 `host_build_graph_hscb` 报告了离线构建和 CPU 测试；上午 HBG 旧镜像的六轮通过来自另一构建；barm 晚间第二轮仍未正常退场。[退出处理](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp) · [退场报错产生处](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp) · [010 的验证状态](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/tests/fdwic/a6_dsv41_scheduler/results/010-calendar-main-merge/README.zh-CN.md#L138-L192) · [晚间回执](https://github.com/HaoZhang1024/simpler-a6/blob/9f7c2dd3e5dd7974dddd332e209dbdee36619216/docs/zh-cn/a6-calendar/README.md#最新回填区)
+AICPU 在正常完成或上游失败后都会发起退出，再逐 worker 收 ACK。因此要先看本次 supervisor 的首次结果及 sink 水位，再解释后面的退出错误；单凭 107 个释放记录无法判定哪些业务行已完成。现有比较材料各有明确范围：009 的 `percounter_hscb` 已过板；010 的 `host_build_graph_hscb` 的后续实卡归档见[最新核对](#barm-run2)；上午 HBG 旧镜像的六轮通过来自另一构建；barm 晚间第二轮仍未正常退场。[退出处理](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp) · [退场报错产生处](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp) · [010 板测归档](https://github.com/mihudaner/simpler-a6/blob/2dd829d93b896003011b73c2ceadc6a45063617a/tests/fdwic/a6_dsv41_scheduler/results/010-calendar-main-merge/README.zh-CN.md) · [晚间回执](https://github.com/HaoZhang1024/simpler-a6/blob/9f7c2dd3e5dd7974dddd332e209dbdee36619216/docs/zh-cn/a6-calendar/README.md#最新回填区)
+
+<a id="barm-run2"></a>
+
+### run2 的绑定、等待与终点交接
+
+run2 使用现场 barm 镜像，首次预热就失败。Host 显示 434 行、108 ranges、一个完成计数链，`peer_spmd_edges=0`、`peer_spmd_wait_rows=0`，前一轮的 error 6 已消失。把 dump 中六个 target 各取低 24 位，得到 54、162、216、324、326、434；wait 命令携带同一个 slot 7200。dump 记录的是绑定顺序：终点表项先打印，最终排表把它挂在 worker 0 的 range 出口。t0 的行依赖为空，仍有 `sync_start` 会合；实际 Record 的槽和核上到达数仍缺证据。[现场回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [出口等待的生成](../../../src/a5/runtime/host_build_graph/host/calendar_image.h#L634-L645)
+
+| 优先级 | 核对结果 |
+| --- | --- |
+| 1 · 实际队列、通知组与初始化 | 过板 010 从本核 `get_acsqid()` 取队列身份，worker 0 初始化组后放行其他 worker。barm 摘录把 Host 选的 segment 同时用于队列字段和通知编号；本轮 segment 为 45，日志没有给出实际 ACSQ。Record 与 Wait 的软件编码彼此一致，仍需确认与运行队列及实际 add 命令一致。[010 命令](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/src/a5/runtime/host_build_graph/aicore/calendar_hscb_command.h#L17-L33) · [010 初始化](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/src/a5/runtime/host_build_graph/aicore/calendar_hscb.h#L16-L46) |
+| 2 · 终点及监督 | 010 的 range owner 等到 434 后发布 AICPU 可读的 GM 完成水位。barm 的成员 add 走 HSCB，回执没有给出末端发布与 supervisor 读取同一位置的代码或读数。worker 0 还承担本仓 Host 排表的唯一出口等待，应优先核对这对生产者和消费者。10.4 s 后的 507018 和缺一份退出确认均未定位具体 PC。[010 终点发布](https://github.com/mihudaner/simpler-a6/blob/0dc76cbb6c9c73ebfc6d503f32be3079e5795fe8/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L303-L312) |
+| 已降低优先级 | 与已通过的编码对照，`8 << 17` 置 bit 20，清组由 bit 22 单独控制；普通等待也是 `WaitSpr`。本次首轮 round 按回执为 1，乘法不会放大阈值。另有独立的跨轮算术问题：若槽从零开始、每轮累积 434 且跨轮保留，则第二轮 t1 的正确阈值为 434 + 54 = 488，简单乘二只得到 108，会提前满足。该例解释跨轮风险，首轮失败仍按前两项定位。 |
+
+**010 已有 HBG 实卡参照。** A6 device 0、54C+54V，L0/L2 各 1 轮预热、10 轮正式，六路及 padding 全通过，每轮 434 个成员。核窗口 L0 均值 **12.875 µs**，Device L0 均值 **174.483 µs**，t3→t4 L2 中位数 **1.053 µs**。实测源为 `0dc76cbb6` 加 54 簇容量修正；后来单独收录该修正的 `8077bc3a` 已位于下一次主线合并之后。010 是可复用的 B 组实现与实测样本，barm 的随机段协议和镜像身份另行记录。011 的 A6 数据栏仍待测。[010 板测原表](https://github.com/mihudaner/simpler-a6/blob/a727c8ed5ce7940d0a80c580a3c45f9379724051/tests/fdwic/a6_dsv41_scheduler/results/010-calendar-main-merge/README.zh-CN.md#L169-L189) · [容量修正](https://github.com/mihudaner/simpler-a6/commit/8077bc3a18655150f5146354a4f0576320a349ca) · [011 状态](https://github.com/mihudaner/simpler-a6/blob/a727c8ed5ce7940d0a80c580a3c45f9379724051/tests/fdwic/a6_dsv41_scheduler/results/011-calendar-main-merge-hscb/README.zh-CN.md)
 
 <a id="hscb-ab"></a>
 
@@ -126,7 +140,7 @@ AICPU 在正常完成或上游失败后都会发起退出，再逐 worker 收 AC
 | --- | --- | --- | --- |
 | A0 · 已测对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE | 查 SRAM，达到本轮阈值 | 六段链 25.4426 µs、SWA 255.1194 µs（AICore L0）。此版关闭 peer-DMB |
 | A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 的 barm 标量直写两次触发核异常；该臂目前没有性能数值 |
-| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 009 六段链已过板；barm HBG 版 19:40 的运行在 worker 0 退场时失败，暂无本版整链时延 |
+| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 010 HBG 已过板；barm HBG 版 run2 缺 worker 0 的退场确认，暂无本版整链时延 |
 
 **A5 的选边规则。** DMB 指后继核的 `DATA_MAIN_BASE` 寄存器。AIV 在 `percounter_order_credit_before_dmb()` 排序后对选中的后继写 token。后继在 `percounter_wait_paced_inputs()` 观察变化，再用 `percounter_calendar_poll_completion()` 查 DONE。A5 合入 #3261 后的一组六段链 L2 中，五条边的实际 DMB 目标数依次为 32、64、32、1、32，t3→t4 命中一个目标。A6 用 54 组 1C1V，目标数以本次排表和发送/接收事件为准。[A5 设计与实测](../design/percounter-peer-dmb.md) · [核侧执行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
 
