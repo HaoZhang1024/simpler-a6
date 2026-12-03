@@ -41,6 +41,60 @@ TEST(A6CalendarTopology, PlansHostStateForEveryClusterInTheFullWaveChain) {
     EXPECT_FALSE(plan_layout(6, blocks, &layout, clusters, 4, {}, 0, 2, false, workers + 1));
 }
 
+TEST(A6CalendarTopology, SelectsReturnHintsForOneVectorPerCube) {
+    constexpr uint32_t clusters = 54;
+    const int32_t producer = 0;
+    for (const bool another_consumer : {false, true}) {
+        SCOPED_TRACE(another_consumer);
+        std::vector<TaskInput> tasks(another_consumer ? 3 : 2);
+        tasks[0].active_mask = 2;
+        tasks[0].core_type_index = 1;
+        tasks[1].active_mask = 3;
+        tasks[1].is_mix = true;
+        tasks[1].subtask_count = 2;
+        if (another_consumer) tasks[2].active_mask = 1;
+        tasks[0].block_num = clusters;
+        for (size_t i = 1; i < tasks.size(); ++i) {
+            tasks[i].block_num = clusters;
+            tasks[i].fanin_count = 1;
+            tasks[i].fanin_ids = &producer;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, clusters, {}, plan.get()));
+        for (const bool hints : {false, true}) {
+            SCOPED_TRACE(hints);
+            RangeCalendarImage image;
+            ASSERT_TRUE(
+                build_range_calendar({{&phases.front(), plan, false}}, {}, tasks.size(), clusters, &image, nullptr, hints)
+            );
+            const auto header = image.load<CalendarRangeHeader>(0);
+            uint32_t notified = 0, paced = 0, senders = 0;
+            for (uint32_t i = 0; i < header.range_count; ++i) {
+                const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+                for (uint32_t j = 0; j < range.row_count; ++j) {
+                    const auto row = image.load<CalendarExecutionRow>(
+                        range.rows_offset + j * sizeof(CalendarExecutionRow)
+                    );
+                    const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+                    const auto task =
+                        image.load<CalendarExecutionExtra>(range.binding_offset + dispatch.extra_offset).task_id;
+                    if (task == 0 && (row.flags & CALENDAR_EXEC_SPMD_SEND)) ++senders;
+                    if (task != 1 || (row.flags & CALENDAR_EXEC_ROLE_MASK) != 0) continue;
+                    ASSERT_EQ(row.wait_count, 1U);
+                    if (row.flags & CALENDAR_EXEC_SPMD_WAIT) ++notified;
+                    if (row.flags & CALENDAR_EXEC_PACED_WAIT) ++paced;
+                }
+            }
+            const bool expect_hint = hints && another_consumer;
+            EXPECT_EQ(senders, expect_hint ? clusters : 0U);
+            EXPECT_EQ(notified, expect_hint ? clusters : 0U);
+            EXPECT_EQ(paced, expect_hint ? 0U : clusters);
+        }
+    }
+}
+
 TEST(A6CalendarTopology, UsesOneVectorPerCubeAndRejectsUnavailableRoles) {
     constexpr uint32_t clusters = 54;
     static_assert(PLATFORM_CORES_PER_BLOCKDIM == 2);

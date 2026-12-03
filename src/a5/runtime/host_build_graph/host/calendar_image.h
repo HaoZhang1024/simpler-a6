@@ -356,6 +356,9 @@ struct VectorMixHandoff {
     std::bitset<PLATFORM_MAX_BLOCKDIM> remote_leaders;
 };
 
+inline constexpr uint32_t full_cluster_mask = calendar_detail::mask_count - 1U;
+inline constexpr uint32_t vector_lane_mask = full_cluster_mask & ~1U;
+
 inline void plan_spmd_notifications(
     const CalendarPhase &phase, const CalendarPlan &plan, std::vector<CalendarPeerEndpoint> &endpoints,
     std::vector<PeerTask> &peers, bool enable_peer_hints, CalendarPeerPlan &result
@@ -386,15 +389,15 @@ inline void plan_spmd_notifications(
             inputs[0] != phase.fanins[task][0] || waits.summarized_fanins[task])
             continue;
         const uint32_t source = inputs[0];
-        if (!available(source) || (phase.tasks[source].active_mask & 6U) == 0) continue;
+        if (!available(source) || (phase.tasks[source].active_mask & vector_lane_mask) == 0) continue;
         const auto &from = phase.tasks[source];
         const auto &to = phase.tasks[task];
         if (from.block_num == 1 && from.subtask_count == 1 && to.block_num == 1 && to.subtask_count == 1) continue;
         producer_for[task] = source;
-        if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters) {
+        if (enable_peer_hints && to.active_mask == full_cluster_mask && static_cast<uint32_t>(to.block_num) == clusters) {
             const bool all_vectors = !from.is_mix && from.core_type_index == 1 &&
                                      static_cast<uint32_t>(from.block_num) == workers - clusters;
-            const bool narrow_mix = from.is_mix && from.block_num == 1 &&
+            const bool narrow_mix = from.is_mix && from.block_num == 1 && from.active_mask != full_cluster_mask &&
                                     (from.active_mask == 3U || from.active_mask == 5U) && clusters > 2;
             if (all_vectors || narrow_mix) {
                 if (handoffs.empty()) handoffs.resize(tasks);
@@ -529,7 +532,7 @@ plan_peer_notifications(const CalendarPhase &phase, const CalendarPlan &plan, bo
             }))
             continue;
         const auto has_vector_sender = [&](uint32_t producer) {
-            return (phase.tasks[producer].active_mask & 6U) != 0;
+            return (phase.tasks[producer].active_mask & vector_lane_mask) != 0;
         };
         const bool has_sender = std::any_of(inputs.begin(), inputs.end(), has_vector_sender);
         if (!has_sender && inputs.size() != 1) continue;

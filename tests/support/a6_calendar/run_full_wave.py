@@ -95,10 +95,11 @@ def measure_swimlane(source, *, runtime=RUNTIME, require_completion_events=True)
     """Check per-stage block and role coverage, and derive the five inter-stage gaps."""
     raw = json.loads(source.read_text())
     metadata = raw["metadata"]
+    field_calendar = runtime in ("percounter", "percounter_hscb") and "percounter_task_events" in raw
     if (
         raw.get("chip_swimlane_level") != 2
         or metadata.get("runtime") != runtime
-        or metadata.get("scheduler_model") != "calendar"
+        or metadata.get("scheduler_model", "calendar" if field_calendar else None) != "calendar"
     ):
         raise ValueError(f"{source} must be a level-2 {runtime} calendar capture")
     frequency = int(metadata["clock_freq_hz"])
