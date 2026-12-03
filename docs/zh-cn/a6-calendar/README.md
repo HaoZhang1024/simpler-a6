@@ -1,7 +1,92 @@
 # A6 日历调度 · 黄区交接
 
 ## 最新回填区
+对应蓝区 12-03 提交 `56c594e3b`（"Fix: plan peer hints for A6 topology and verify calendar comparisons"，黄区以 patch 文件接收，cherry-pick 为 `227d1c501`）。本文目标：说清黄区 barm 树当前长什么样、黄区自己改了什么、A 臂还差什么，以及**蓝区下次推什么、怎么推才能直接可用**。
 
+## 1. TL;DR
+
+- 蓝区的掩码修复（`full_cluster_mask`/`vector_lane_mask`）已在黄区树实装并验证：A6 规划正确（peer_spmd_edges 4→3、wait_rows 163→109），链 target 54/162/216/324/326/434 与 009 一致。
+- A 臂六段链在"读开写关"状态下 **L0 全部 verified**（六段输出+padding 校验通过）。
+- 二分定论：**A6 上 AIV 用标量原子写对端 `DATA_MAIN_BASE` 窗口 → aicore 异常（EZ9999）+ 21s 看门狗挂死 + 整卡强制复位**；仅关这一处写 → 全过。读侧（AICPU bind 读对端窗口、核侧 `read_reg(DATA_MAIN_BASE)`）全部正常。
+- 这正是蓝区 comparison.md 自述的缺口："AIV 作为写方时，另一核可读的端点、允许的写法和实际读回值"。**请下次提交直接带答案或带修复（§4-§5）。**
+- B 线正式配对（`hscb_pair.py run`）的 route_checks 要求 SRAM 臂 L2 有真实对端接收事件，**同样被写路径阻塞**；黄区先做基础设施（bundle/runner/双臂库），写机制一到位即可跑正式配对。
+
+## 2. barm 树现状（基于蓝区分支 `a6-calendar-hscb-port`）
+
+提交栈（线性，工作树干净，库已按 HEAD 重编）：
+
+| 提交        | 内容                                                         |
+| ----------- | ------------------------------------------------------------ |
+| `d242b1b65` | 蓝区分支基线（黄区同步点）                                   |
+| `ec7cd764a` | WIP 合并：oahisil 的 HSCB 日历实现（`hscb_sync.h` 等 13 文件）+ 黄区 A 臂 A6 适配 |
+| `227d1c501` | 蓝区 `56c594e3b` cherry-pick（掩码修复 + hscb_pair/peer_ipc0/runner 更新 + 009 数据回填） |
+| `7606d6b1d` | AARM_interim_read_on_write_off_verified：读开/写关验证态（L0 verified_outputs=6） |
+
+相对 `d242b1b65` 全量差异：24 文件 +1040/−167（含 HSCB 实现、A 臂适配、六段链 production 烤制脚本、swa native runner、hscb_pair.py）。
+
+## 3. 黄区自行改动清单（相对蓝区原分支）
+
+**A 臂 A6 适配（设备侧）**：
+
+- `host/state.h`：`enable_peer_hints` 从 a5 扩到 a5||a6
+- `aicpu/supervisor.h`：删除 A6 拒绝非空 peer 端点表的早退（A6 可绑定 peer endpoints）
+- `calendar_loop.h percounter_read_dmb_sample()`：A6 走 `read_reg(RegId::DATA_MAIN_BASE)`（A5 内联 asm 的 SPR 等价读）
+- 三处 `__DAV_CUBE__` 守卫解锁（A6 1C+1V 拓扑下 vector lane 代码进构建）
+- `percounter_write_peer_dmb()` / `percounter_send_prepared_fanout()` 的 MTE3 路径排除 A6（A5 多播宽度 32/64/96 硬编码 + MTE3 写法未验证）
+- 两处 peer_endpoints 空检查错误码 INVALID_ARGUMENTS → UNSUPPORTED_SHAPE
+
+**当前 V3 验证态（读开写关）**：
+
+- 读：ON（`read_reg(DATA_MAIN_BASE)`，diag6 实证不崩）
+- `percounter_write_peer_dmb()`：A6 早退不写（**唯一阻塞点，等蓝区写机制**）
+- `percounter_send_prepared_fanout()`：A6 早退 `return true`（当前排表 peer_single/peer_dual=0，本就不走此路径）
+
+**诊断**：`calendar_image.h` 非 HSCB 分支的 bind dump（task 链 slot/target/defer + wait target 明细），用于核对规划记账。
+
+**蓝区掩码修复的实测效果**：A6 = 54 blockdim ×（1C+1V）→ 掩码 3U/2U（A5 的 7U/6U 行为不变）；旧 `==7U` 在 A6 永不成立（mix handoff 原为死路径），修复后规划 peer_spmd_edges 4→3、peer_spmd_wait_rows 163→109，CntNotify bind slots=2，链 target 与 009 完全一致。
+
+## 4. 二分定论（同一二进制，L0 warmup=1 rounds=1，六段链 54C+54V）
+
+| 实验                  | IPC0 读  | 对端写        | 结果                          |
+| --------------------- | -------- | ------------- | ----------------------------- |
+| diag1                 | read_reg | 标量原子写 ON | **崩**：EZ9999 aicore 异常    |
+| diag5                 | return 0 | OFF           | verified 6/6                  |
+| diag6（=`7606d6b1d`） | read_reg | OFF           | verified 6/6                  |
+| diag7                 | read_reg | 标量原子写 ON | **崩**，签名与 diag1 完全一致 |
+
+崩溃签名（diag7=diag1）：core 0；pc start `0x12005c60022c`，current `0x12005c6448e0`（diag1 为 `0x12005c646474`）；su error info `0x1c0000001efe0000,0x4500040086020002,0xc880000040e`；mte error info `0x6b051a660025bf9b`；21s 看门狗 + `SCHEDULER_TIMEOUT`（shared scheduler header not read）→ 507018 → 507015 强制复位整卡。日志：`/tmp/aarm-diag7/host-logs/host.639597.log`（diag1 在 `/tmp/aarm-diag1/`）。
+
+关键事实：
+
+1. 写地址 = `get_reg_ptr(对端核 core_reg_base, RegId::DATA_MAIN_BASE)`（拓扑推导，非 A5 硬编码）；AICPU bind 阶段 `reg_load_acquire` 读该窗口正常 → **地址可读**。
+2. 写指令 = `__atomic_store_n(__gm__ uint32_t*, token, __ATOMIC_RELEASE)`（最保守标量写，MTE3 已排除）。
+3. 写开关只改这一处，其余二进制一致 → 崩因锁定在"AIV 写对端窗口"本身。
+
+**给蓝区的精确问题**：A6 核→核方向，AIV 作为写方：(1) 对端可读的端点是什么（对端 DATA_MAIN_BASE/IPC0？IPC4？还是必须经 CP1 中转）；(2) 允许的写法（标量 GM 写？MTE3？专用 `__st_hscb`/IPC 指令？）；(3) 读侧对应寄存器与实际读回值是什么。
+
+## 5. 对蓝区下次提交的要求（确保推过来即可用、避免挂死）
+
+1. **写机制修复**：请直接改 `calendar_loop.h percounter_write_peer_dmb()` 的 A6 分支（当前早退处，7606d6b1d 基线），给出正确端点+写法；读侧与规划侧已验证，**请勿动**。若 A6 确认不支持核→核直写，请明确说明，黄区保持写关闭（此时 A 臂语义 = A0 对照，功能已 verified）。
+2. **切勿在脚本/默认配置打开 A6 写路径**：现状下打开即触发上述 aicore 异常 + 21s 看门狗 + 整卡强制复位（设备毒化，影响同卡一切任务）。黄区侧运行一律走 barm 树 + 设备锁（`/tmp/a6-device.lock`）；蓝区脚本若要在这台卡上跑，请遵守同一约定。
+3. **每次提交后需重编 python 绑定**（`.so` 内嵌 commit 戳，`source_python --require-binding` 严格校验）：
+   `cd build/pybind && cmake . && cmake --build . --target _task_interface`
+   否则报 `_task_interface ... must be rebuilt at <commit>`（黄区已踩过）。
+4. 运行清单（黄区验证可用）：构建 `python simpler_setup/build_runtimes.py --platforms a6 --runtime host_build_graph`（HSCB 臂加 `--calendar-hscb`，产物在 `build/lib/a6/onboard/host_build_graph-hscb`）；六段链运行走 `tests/support/a6_calendar/run_full_wave.py`（先 `r._seal_runtime("cntnotify")` 刷 manifest，否则 `a6-runtime.json` 校验失败——黄区已踩过）。
+5. **交付通道**：box 无 GitHub 凭据（12-03 `git fetch` 直连失败），请继续以 patch 文件给（`git format-patch` 或 `git diff` 均可），黄区 cherry-pick。
+6. **验收标准**：在 `7606d6b1d` 基础上仅回开 `percounter_write_peer_dmb`（标量路径）→ L0 verified 且 L2 的 t3→t4 出现真实对端收发事件（`ordered_ready_pairs > 0`）。diag7 即现成失败用例。
+
+## 6. B 线现状与计划（黄区推进中）
+
+- 蓝区 `56c594e3b` 已提供配对测量框架：`hscb_pair.py run`（--runner/--bundle/--sram/--hscb/--hscb-runtime）+ `swa/runner.cpp` 的 `--runtime=host_build_graph_hscb/percounter_hscb` 支持；作业序列 [(L2,sram),(L2,hscb),(L0,sram),(L0,hscb),(L0,hscb),(L0,sram)]，L2 3 轮 / L0 1+5 轮。
+- **依赖说明**：`hscb_pair` 在第 2 个作业前检查 SRAM 臂路由——`cntnotify_bind`、`ordered_peer_receive`（t3→t4 真实对端接收）、`sram_events_complete`——任一不满足即 `routes_unverified` 中止。**前两项中的对端接收依赖 A 臂写路径**，故正式配对在写机制修复后进行；这是设计使然（A/B 须在同边看到真实收发才能归因收益）。
+- 黄区先完成：六段链 analytical bundle 烤制（case=full_wave_mix_chain、434 executions、含 padding 的 reference）、native runner 构建、双臂库在 `7606d6b1d` 基线重编（sram 臂已完成、hscb 臂进行中）。写机制到位后当天可出正式配对表。
+- diamond + `peer_ipc0.py`（任务 4）排在正式配对之后。
+
+## 7. 环境备注
+
+- 黄区主战场：`/npu/machine/z00880344/a6-swa-port/src/simpler-a6-barm`（`$B`）；干净基线仓 `/npu/machine/z00880344/a6-swa-port/src/simpler-a6` 在 `d242b1b65` 带本地构建配置改动。
+- 构建/运行环境：`ASCEND_HOME_PATH=/npu/cann/1022/cann-9.3.0` + `set_env.sh`；python 绑定需 3.11（`$R/.venv/bin/python`）。
+- 保留证据：`/tmp/ab-dmb-diag21/`（162=54+108 链累积实证）、`/tmp/aarm-diag1|5|6|7/`（二分矩阵）、`agg006.json`（B 臂回执数据）；`/tmp/aarm-diag*` 与 `bluezone-fix.patch` 均为 12-03 当天产物
 黄区本轮只需补 A6 **AIV → 后继 AIC** 的通知端点资料。优先复用已有双核记录或实际使用该路径的日历 L2。请在此填写：设备和版本、发送核、目标核、写端接口或厂商说明、接收指令、初值/发送值/实读值。如任务先发布 DONE，一并贴接收后观察到的计数。现有资料仅覆盖 CP1 写 IPC0 时，注明“写方为 CP1”即可。
 
 <a id="yellow-next"></a>
