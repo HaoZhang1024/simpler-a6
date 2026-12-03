@@ -99,6 +99,10 @@ a5_hbg_case(test_hbg_a6_calendar.cpp NO_OBJS TIMEOUT 20
     INCLUDES ${A5_HBG_DIR}/aicore ${A5_HBG_DIR}/host ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM SIMPLER_PLATFORM_A6=1)
 
+a5_hbg_case(test_hbg_a6_calendar_handoff.cpp NO_OBJS
+    INCLUDES ${A5_HBG_DIR}
+    DEFINES __CPU_SIM SIMPLER_PLATFORM_A6=1)
+
 foreach(gm_load IN ITEMS 1 2)
     simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_gm_${gm_load} PRIVATE_WORKDIR
         SOURCES test_hbg_a6_calendar.cpp
