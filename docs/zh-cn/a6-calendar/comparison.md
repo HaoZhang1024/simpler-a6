@@ -185,9 +185,11 @@ run2 使用现场 barm 镜像，首次预热就失败。Host 显示 434 行、10
 
 | A6 组别 | 前驱返回后 | 后继何时放行 | 目前证据 |
 | --- | --- | --- | --- |
-| A0 · 已测对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE | 查 SRAM，达到本轮阈值 | 六段链 25.4426 µs、SWA 255.1194 µs（AICore L0）。此版关闭 peer-DMB |
-| A · 正式基线，对齐 A5 | 同样发布 DONE；排表选中的 AIV 在完成写入排序后给后继的对端寄存器写 token | 后继观察到 token 变化时提前查 DONE，达到阈值才放行；保留入场及周期复查 | A5 有实际收发。A6 的 barm 标量直写两次触发核异常；该臂目前没有性能数值 |
-| B · HSCB 替换两步 | 前驱在相同的输出屏障后发 HSCB Record；硬件累计该边的贡献，达到阈值后给等待核发回执 | 等待核登记同一通知组，收到本核 SCB 回执后放行。该边应观测到 SRAM DONE 写/轮询和对端 DMB 写均为 0 | 010 HBG 已过板；barm HBG 版 run2 缺 worker 0 的退场确认，暂无本版整链时延 |
+| A0 · CntNotify 对照 | 在输出屏障后对 CntNotify SRAM 发布 DONE，对端提醒关闭 | 后继查 SRAM，达到本轮阈值即放行 | 较早版本六段链 AICore L0 为 25.4426 µs。当前同版本 A0/B 命令已交付，结果填在[黄区交接](README.md#最新回填区) |
+| A · A5 式 CntNotify + DMB | 前驱发布 DONE 后，由排表选中的 AIV 给后继核写通知值 | 后继观察到通知值变化，提前复查 DONE，达到阈值后放行 | A6 已验证 CntNotify 和本核读 IPC0。两次打开 AIV 对端标量写均报 `EZ9999`。发送接口及成功收发记录待补。[读写对照](#field-barm) |
+| B · HSCB | 前驱在输出屏障后发 Record，硬件累计本组贡献 | 后继登记 Wait，从本核 SCB0 收到回执后放行 | 本仓 `114bb0942` 六段链在 A6 上通过三轮，均完成 434 个成员，终点实读 434，AICPU 观察到完成。已有五处 L2 间隔，正式 A/B 的同卡 L0 待测。[本方结果](#own-hscb) |
+
+正式 A/B 还剩两步。蓝区先确认 A6 允许 AIV 向指定后继发提醒的接口和方向，并接入 A 组。黄区用单条依赖核对同一通知值的发送、接收和 DONE 复查。随后在同一张 A6 上用相同 callable、输入和落核运行六段链，核对选中边的实际通路，比较整链 AICore L0 和五处 L2 交接间隔。若平台确认只允许 CP1 写 IPC0，且没有等价的核间通知接口，则记录正式 A 在该平台的能力边界，并单列 A0/B 实测。[核间通知验证入口](../../../tests/support/a6_calendar/peer_ipc0.py) · [正式 A/B 对照入口](../../../tests/support/a6_calendar/hscb_pair.py)
 
 **A5 的选边规则。** DMB 指后继核的 `DATA_MAIN_BASE` 寄存器。AIV 在 `percounter_order_credit_before_dmb()` 排序后对选中的后继写 token。后继在 `percounter_wait_paced_inputs()` 观察变化，再用 `percounter_calendar_poll_completion()` 查 DONE。A5 合入 #3261 后的一组六段链 L2 中，五条边的实际 DMB 目标数依次为 32、64、32、1、32，t3→t4 命中一个目标。A6 用 54 组 1C1V，目标数以本次排表和发送/接收事件为准。[A5 设计与实测](../design/percounter-peer-dmb.md) · [核侧执行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h)
 
