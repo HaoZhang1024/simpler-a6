@@ -39,6 +39,37 @@
 | 两份 L2 | 填 `same_observed_l2_layout`、A0 的 CntNotify 槽数、B 的 `terminal`，以及两组各五个 `gaps_us` 和 `L2_B_minus_A0_gaps_us` |
 | 两组 L0 | 从 `feedback.json` 贴 `L0` 和 `B_minus_A0_us`，包含 AICore、Device 的均值和中位数。负差表示 B 用时较短。原始逐轮数据和日志留在该批输出目录 |
 
+<a id="peer-a-check"></a>
+
+## A 组：确认 AIV 向指定后继发提醒的通路
+
+B 组按上面的命令继续运行。蓝区已经查过两套迁移代码、A5 收发记录和 CANN 9.3.0 目标指令。A6 的 CP1→核 IPC0、核→CP1 IPC4 已有实卡证据。现有 AIV 对端标量写两次报核异常。**目前缺的资料是 Ascend960DT_966B7 支持的 AIV 发端。** [证据与验收方法](comparison.md#hscb-ab)
+
+**黄区现在可以补什么。** 如果内网已有接口说明或成功样例，请在下表填出处、发送者、目标核选择方式、允许的位宽和可达范围。若只有此前的启停记录、HSCB 回执或 `diag1/diag7`，这些结果已归档。正式 A 的上卡用例由蓝区根据确认的接口准备。
+
+若已有 A 组的原始 L2 或带调度事件的 Perfetto 文件，可以在 B 运行期间用 CPU 检查。将 `A_L2` 指向那份文件或它的批次目录。在 `/npu` 上当前 Simpler checkout 根目录执行下面一段，工具和报告写入新目录。
+
+```bash
+(
+  set -e
+  : "${A_L2:?请指定已有 A 组 L2 文件或该次运行的目录}"
+  a_out=$(mktemp -d "$PWD/build/a-peer-offline-XXXXXX")
+  git fetch --no-tags https://github.com/HaoZhang1024/simpler-a6.git calendar-cntnotify
+  git show FETCH_HEAD:tests/support/a6_calendar/peer_ipc0.py > "$a_out/peer_ipc0.py"
+  python3 "$a_out/peer_ipc0.py" audit "$A_L2" --case six-stage --output "$a_out/trace"
+  printf 'A 组离线回填文件 %s\n' "$a_out/trace/feedback.json"
+)
+```
+
+六段链会分别检查 t3→t4 的 V→C 和 t1→t2 的 V→V。四任务菱形用 `--case diamond`。只含业务核条带的 Worker View 会得到 `insufficient`。报告分别列出定向发布、收端读到新序号、首次及后续复查。旧记录的 `count` 是 DONE 读数，当前记录的 `ready_inputs` 是已满足的输入数。
+
+蓝区已完成 CANN 9.3.0 的本核指令对照。若现场编译器版本不同，在含新工具的 checkout 根目录执行 `python3 tests/support/a6_calendar/inspect_ipc_sdk.py --output "build/a-ipc-sdk-$(date +%Y%m%d-%H%M%S)"`，回填 `feedback.json` 中的编译器版本和两种目标的结果。[离线指令检查](../../../tests/support/a6_calendar/inspect_ipc_sdk.py)
+
+| A 组回填项 | 在这里填写 |
+| --- | --- |
+| 平台接口或已有成功样例 | 型号、CANN 版本、文档或样例位置、核侧 API、写方、目标角色/簇、位宽和发布顺序。若平台明确限定 CP1 为写方，填适用的寄存器和接口范围 |
+| 已有 L2 的离线结果 | 填 `status`、`evidence_scope`、边、协议支持的发送方式，以及一条配对样本的 epoch、两端 worker、token、后继复查值。若信息不足，填 `reason` 或该边的 `limitations` |
+
 ## 已验证的现场版本
 
 | 项目 | 结果与用途 |

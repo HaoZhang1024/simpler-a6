@@ -21,6 +21,7 @@ from unittest.mock import patch
 MODULE = Path(__file__).resolve().parents[2] / "support/a6_calendar/peer_ipc0.py"
 module = runpy.run_path(str(MODULE))
 inspect_trace = module["inspect_trace"]
+audit_trace = module["audit_trace"]
 
 
 def event(kind, task, worker, cycles, **fields):
@@ -58,6 +59,22 @@ class PeerEvidenceTest(unittest.TestCase):
         del self.events[5:]
         self.assertEqual(self.inspect()["status"], "no_peer_events")
 
+    def test_only_a_checked_threshold_counts_as_ready(self):
+        base = dict(kind="peer_dmb_observed", task_id=3, worker_id=2, block_index=0,
+                    run_epoch=3, cycles=40, token=44)
+        for fields in ({"ready_inputs": 1}, {"count": 0}, {"count": 288},
+                       {"count": 288, "join_threshold": 324}):
+            with self.subTest(fields=fields), patch.dict(self.events[-1], {**base, **fields}, clear=True):
+                result = self.inspect()
+                self.assertEqual(result["paired_count"], 1)
+                self.assertEqual(result["ordered_ready_pairs"], 0)
+                expected_counts = [fields["count"]] if "count" in fields else []
+                self.assertEqual(result["samples"][0]["raw_done_counts"], expected_counts)
+        with patch.dict(self.events[-1], {**base, "count": 324, "join_threshold": 324}, clear=True):
+            self.assertEqual(self.inspect()["ordered_ready_pairs"], 1)
+        with patch.dict(self.events[4], cycles=34):
+            self.assertEqual(self.inspect()["ordered_ready_pairs"], 0)
+
     def test_wrong_worker_token_or_epoch_never_proves_delivery(self):
         for overrides in ({"token": 100}, {"worker_id": 1}, {"run_epoch": 5}, {"cycles": 33}):
             with self.subTest(overrides=overrides), patch.dict(self.events[7], overrides):
@@ -76,6 +93,101 @@ class PeerEvidenceTest(unittest.TestCase):
             self.assertEqual(self.inspect()["status"], "trace_incomplete")
         with patch.dict(self.raw["metadata"], platform="a5"):
             self.assertEqual(self.inspect()["status"], "platform_mismatch")
+
+    def test_raw_audit_tracks_order_and_rejection(self):
+        self.raw["metadata"]["platform"] = "a6"
+        result = audit_trace(Path("raw.json"), raw=self.raw)
+        edge = result["edges"][0]
+        self.assertEqual(result["status"], "observed_peer_handoff")
+        self.assertEqual(edge["same_target_rechecks"], 1)
+        self.assertEqual(edge["a6_credit_ordered_rechecks"], 1)
+        with patch.dict(self.raw["calendar_task_events"], dropped=1):
+            self.assertEqual(audit_trace(Path("raw.json"), raw=self.raw)["status"], "dropped_events")
+        with patch.dict(self.events[-1], run_epoch=4):
+            self.assertEqual(audit_trace(Path("raw.json"), raw=self.raw)["status"], "mixed_epochs")
+        with patch.dict(self.events[-1], block_index=1):
+            edge = audit_trace(Path("raw.json"), raw=self.raw)["edges"][0]
+        self.assertEqual(edge["same_target_rechecks"], 0)
+        self.assertEqual(edge["limitations"]["missing_same_target_recheck"], 1)
+
+    def test_perfetto_handoff_without_a_write_begin_is_observational(self):
+        # The source's DONE-issue sample comes after the publication sample.
+        # 'count' is the reread value and carries no threshold.
+        del self.events[5]
+        self.events[4]["cycles"] = 39
+        self.events[5]["transport"] = "MTE3"
+        self.events[-1]["count"] = self.events[-1].pop("ready_inputs") * 144
+        raw = {"traceEvents": [
+            {"ph": "i", "ts": e["cycles"], "args": {**e, "role": "C" if e["worker_id"] == 2 else "V0"}}
+            for e in self.events
+        ]}
+        result = audit_trace(Path("scheduler.json"), raw=raw)
+        edge = result["edges"][0]
+        sample = edge["samples"][0]
+        self.assertEqual(result["evidence_scope"], "observational")
+        self.assertEqual(result["status"], "observed_peer_handoff")
+        self.assertEqual(sample["transport"], "MTE3")
+        self.assertEqual(sample["rechecks"], [{"cycles": 40, "raw_done_count": 288}])
+        self.assertEqual(edge["limitations"]["missing_write_begin"], 1)
+        self.assertFalse(sample["credit_before_write_proven"])
+        self.assertFalse(sample["recheck_ready"])
+        self.assertEqual(edge["a6_credit_ordered_rechecks"], 0)
+
+        worker = {"traceEvents": [{"ph": "X", "ts": 1, "dur": 3, "args": {"task": 2}}]}
+        self.assertEqual(audit_trace(Path("worker-view.json"), raw=worker)["status"], "insufficient")
+
+    def test_duplicate_token_and_ambiguous_target_do_not_match(self):
+        path = Path("raw.json")
+        self.events.append(dict(self.events[6]))
+        edge = audit_trace(path, raw=self.raw)["edges"][0]
+        self.assertEqual(edge["limitations"]["duplicate_token_at_destination"], 1)
+        self.assertEqual(edge["same_target_rechecks"], 0)
+        self.events.pop()
+        del self.events[6]["target_worker"]
+        edge = audit_trace(path, raw=self.raw)["edges"][0]
+        self.assertEqual(edge["limitations"]["ambiguous_target"], 1)
+        self.assertEqual(edge["same_target_rechecks"], 0)
+
+    def test_batch_and_periodic_polls_do_not_match_a_v_to_v_notification(self):
+        self.events[:] = [
+            event("peer_dmb_batch_issued", 1, 0, 21, transport="MTE3", sequence=44),
+            event("peer_dmb_periodic_ready", 2, 1, 35, ready_inputs=1),
+        ]
+        report = audit_trace(Path("raw.json"), case="six-stage", raw=self.raw)
+        edge = report["edges"][1]
+        self.assertEqual(report["status"], "inconclusive_peer_events")
+        self.assertEqual(edge["direction"], "aiv->aiv")
+        self.assertEqual(edge["batch_issue_transports"], {"MTE3": 1})
+        self.assertEqual(edge["same_target_rechecks"], 0)
+
+    def test_retained_directory_keeps_captures_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "run1").mkdir()
+            (root / "run1/raw.json").write_text(json.dumps(self.raw))
+            (root / "worker-view.json").write_text('{"traceEvents":[{"ph":"X","args":{"task":3}}]}')
+            (root / "feedback.json").write_text('{"status":"completed"}')
+            traces = module["audit_archive"](root, case="diamond")
+        self.assertEqual([trace["file"] for trace in traces], ["run1/raw.json", "worker-view.json"])
+        self.assertEqual([trace["status"] for trace in traces], ["observed_peer_handoff", "insufficient"])
+
+    def test_v_to_v_same_worker_cannot_prove_peer_delivery(self):
+        self.events[:] = [
+            event("peer_dmb_published", 1, 0, 20, target_worker=0, token=44),
+            event("peer_dmb_mov_changed", 2, 0, 30, token=44),
+            event("peer_dmb_observed", 2, 0, 40, token=44, ready_inputs=1),
+        ]
+        report = audit_trace(Path("raw.json"), case="six-stage", raw=self.raw)
+        edge = report["edges"][1]
+        self.assertEqual(report["status"], "inconclusive_peer_events")
+        self.assertEqual(edge["matched_publications"], 0)
+        self.assertEqual(edge["limitations"]["same_worker"], 1)
+
+    def test_receive_before_write_begin_cannot_match_a_peer_publication(self):
+        with patch.dict(self.events[5], cycles=37):
+            edge = audit_trace(Path("raw.json"), raw=self.raw)["edges"][0]
+        self.assertEqual(edge["same_target_rechecks"], 0)
+        self.assertEqual(edge["limitations"]["inconsistent_write_begin"], 1)
 
     @unittest.skipIf(os.name == "nt", "A6 native runner uses Linux directory links")
     def test_field_variant_directory_works_with_an_existing_runner(self):

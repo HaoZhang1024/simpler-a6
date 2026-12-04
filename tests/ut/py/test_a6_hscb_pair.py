@@ -42,7 +42,7 @@ def trace(runtime="percounter", *, peer=True, hscb=True):
                   dict(sender, kind="peer_dmb_write_begin", cycles=4120),
                   dict(sender, kind="peer_dmb_published", cycles=4124),
                   dict(receiver, kind="peer_dmb_mov_changed", cycles=4125),
-                  dict(receiver, kind="peer_dmb_observed", cycles=4860, count=1)]
+                  dict(receiver, kind="peer_dmb_observed", cycles=4860, ready_inputs=1)]
     if runtime == "percounter_hscb" and hscb:
         events = [dict(common, task_id=task, worker_id=0, kind="hscb_wait_satisfied",
                        cycles=1000 * (task + 1) - 10, group=0, threshold=threshold)
@@ -82,7 +82,9 @@ class HscbPairTest(unittest.TestCase):
             (rank / "host").mkdir(parents=True)
             if level == 2:
                 if bind and libraries == self.args.sram:
-                    (rank / "host/host.123.log").write_text("A6 calendar: CntNotify bind add_offset=0x20 slots=2 expected=2")
+                    (rank / "host/host.123.log").write_text(
+                        "A6 calendar: CntNotify bind add_offset=0x20 slots=2 expected=2"
+                    )
                 for n in range(rounds):
                     if missing and n == 1:
                         continue
