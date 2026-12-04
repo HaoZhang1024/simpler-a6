@@ -32,7 +32,7 @@ struct RangeCalendarInput {
 };
 
 struct RangeCalendarImage {
-    enum class WaitKind { COMPLETION, PHASE_END, MATERIALIZED, FANIN, FUSED_FANIN, FUSED_PRODUCER };
+    enum class WaitKind { COMPLETION, PHASE_END, MATERIALIZED, FANIN, FANIN_PRODUCER, FUSED_FANIN, FUSED_PRODUCER };
 
     struct WaitPatch {
         uint32_t offset;
@@ -81,6 +81,7 @@ struct RangeCalendarImage {
     std::vector<uint32_t> sample_offsets;
     std::vector<uint32_t> graph_shells;
     std::vector<FusedFanin> fused_fanins;
+    std::vector<bool> hscb_executable;
     uint32_t peer_endpoints_offset{0};
     uint32_t peer_fanouts_offset{0};
     uint32_t peer_single_waits{0};
@@ -213,10 +214,9 @@ inline bool decode_template(
             if (owner != CALENDAR_NO_INPUT_OWNER) {
                 const bool summary = (flags & CALENDAR_EXEC_FANIN) != 0;
                 if (PLATFORM_AIV_CORES_PER_BLOCKDIM != 2 || lane == 0 || input.is_mix || input.sync_start ||
-                    input.has_predicate || input.active_mask == 0 ||
-                    row.local_join != CALENDAR_NO_JOIN || (!summary && wait_count != 1) ||
-                    (summary && owner != i && wait_count != 0) || owner >= header.row_count ||
-                    waits.row_input_owners[owner] != owner ||
+                    input.has_predicate || input.active_mask == 0 || row.local_join != CALENDAR_NO_JOIN ||
+                    (!summary && wait_count != 1) || (summary && owner != i && wait_count != 0) ||
+                    owner >= header.row_count || waits.row_input_owners[owner] != owner ||
                     percounter_order_task_id(result.rows[owner].entry) != task)
                     return false;
                 const uint32_t owner_worker = owner == i ? worker : (lane == 1 ? worker + 1 : worker - 1);
@@ -372,8 +372,8 @@ inline void plan_spmd_notifications(
         const auto &to = phase.tasks[task];
         if (from.block_num == 1 && from.subtask_count == 1 && to.block_num == 1 && to.subtask_count == 1) continue;
         producer_for[task] = source;
-        if (enable_peer_hints && to.active_mask == full_cluster_mask && static_cast<uint32_t>(to.block_num) == clusters &&
-            !from.is_mix && from.core_type_index == 1 &&
+        if (enable_peer_hints && to.active_mask == full_cluster_mask &&
+            static_cast<uint32_t>(to.block_num) == clusters && !from.is_mix && from.core_type_index == 1 &&
             static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters) {
             if (handoffs.empty()) handoffs.resize(tasks);
             handoffs[source].consumer = task;
@@ -585,6 +585,7 @@ inline bool build_range_calendar(
         total_tasks += static_cast<uint32_t>(tasks);
     }
     image.completion.tasks.resize(total_tasks);
+    if constexpr (CALENDAR_USE_HSCB) image.hscb_executable.resize(total_tasks);
     CompletionChains chains(image.completion);
     const uint32_t patch_offset = graphs.invocation_count == 0 ? 0 : image.allocate<CalendarDispatchPatch>(total_tasks);
     if (graphs.invocation_count != 0 && patch_offset == 0) return false;
@@ -611,7 +612,8 @@ inline bool build_range_calendar(
         std::vector<PeerTask> peer_tasks;
         if (inputs.size() == 1 && graphs.invocation_count == 0) {
             materialize_fused_fanins(phase, input.plan->waits, image, fused_consumers, fused_producers);
-            peer_tasks = plan_peer_notifications(phase, input.plan->waits, tmpl, image, enable_peer_hints);
+            peer_tasks =
+                plan_peer_notifications(phase, input.plan->waits, tmpl, image, enable_peer_hints && !CALENDAR_USE_HSCB);
             if (!prepare_peer_fanouts(image, peer_tasks)) return false;
             if ((image.peer_single_waits || image.peer_double_waits || image.peer_spmd_edges) &&
                 !image.peer_endpoints_offset)
@@ -653,6 +655,10 @@ inline bool build_range_calendar(
         for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
             const uint32_t global = physical_task(task, phase, body_base);
             const auto &task_input = phase.tasks[task];
+            if constexpr (CALENDAR_USE_HSCB) {
+                image.hscb_executable[global] =
+                    graph == nullptr && !task_input.has_predicate && task_input.active_mask != 0;
+            }
             if (task_input.sync_start) {
                 const uint32_t domain = task_input.is_mix ? 2 : task_input.core_type_index;
                 image.sync_widths[domain] =
@@ -676,8 +682,9 @@ inline bool build_range_calendar(
                 if (producer < 0 || static_cast<uint32_t>(producer) >= task) return false;
                 // No execution row reads the input bindings of an unobserved task.
                 if (!tmpl.polls_task_fanins[task] && !fused_producers.empty() && fused_producers[producer]) continue;
-                const auto kind = group != UINT32_MAX ? RangeCalendarImage::WaitKind::FUSED_PRODUCER :
-                                                        RangeCalendarImage::WaitKind::COMPLETION;
+                auto kind = RangeCalendarImage::WaitKind::COMPLETION;
+                if (group != UINT32_MAX) kind = RangeCalendarImage::WaitKind::FUSED_PRODUCER;
+                else if (fanin) kind = RangeCalendarImage::WaitKind::FANIN_PRODUCER;
                 image.waits.push_back(
                     {static_cast<uint32_t>(wait_offset + (i + fanin) * sizeof(CalendarWait)), kind,
                      physical_task(producer, phase, body_base), 0}
@@ -832,8 +839,7 @@ inline bool build_range_calendar(
 }
 
 inline uint64_t calendar_counter_add_command(uint64_t address) {
-    if constexpr (CALENDAR_COMPLETION_IN_GM)
-        return address % alignof(CalendarGmCounter) == 0 ? address : 0;
+    if constexpr (CALENDAR_COMPLETION_IN_GM) return address % alignof(CalendarGmCounter) == 0 ? address : 0;
     return a5_soc_sram_add_address(address);
 }
 
@@ -842,6 +848,13 @@ inline uint64_t range_add_command(const PercounterCounter &counter) {
 }
 
 inline CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task) {
+    if constexpr (CALENDAR_USE_HSCB) {
+        if (counter.hscb_group_plus_one != 0)
+            return {
+                counter.completion_notify_address | CALENDAR_WAIT_NOTIFY,
+                (uint64_t{counter.hscb_group_plus_one} << 32) | counter.completion_notify_target
+            };
+    }
     if (counter.calendar_defer_bit == 0)
         return {counter.completion_notify_address | CALENDAR_WAIT_NOTIFY, counter.completion_notify_target};
     const auto bit = static_cast<uint32_t>(__builtin_ctz(counter.calendar_defer_bit));
@@ -851,28 +864,93 @@ inline CalendarWait range_completion_wait(const PercounterCounter &counter, uint
     };
 }
 
+// A cumulative slot uses one backend for every credit on the slot. Distributed
+// helpers need to poll several producers without blocking on any one of them.
+inline std::vector<uint32_t> calendar_hscb_groups(
+    const RangeCalendarImage &image, const std::vector<bool> &completes_on_return, uint32_t &group_count
+) {
+    const auto &completion = image.completion;
+    std::vector<uint32_t> groups(completion.slot_count, 0);
+    group_count = 0;
+    if (completes_on_return.empty() || image.uses_cluster_input_share || image.peer_endpoints_offset != 0)
+        return groups;
+
+    std::vector<bool> eligible(completion.slot_count, true);
+    for (size_t task = 0; task < completion.tasks.size(); ++task) {
+        const auto slot = completion.tasks[task].slot;
+        if (slot != UINT32_MAX &&
+            (!image.hscb_executable[task] || task >= completes_on_return.size() || !completes_on_return[task]))
+            eligible[slot] = false;
+    }
+    for (const auto &wait : image.waits) {
+        if (wait.kind != RangeCalendarImage::WaitKind::FANIN_PRODUCER &&
+            wait.kind != RangeCalendarImage::WaitKind::FUSED_PRODUCER)
+            continue;
+        if (wait.index >= completion.tasks.size()) continue;
+        const auto slot = completion.tasks[wait.index].slot;
+        if (slot != UINT32_MAX) eligible[slot] = false;
+    }
+    for (size_t slot = 0; slot < groups.size() && group_count < CALENDAR_HSCB_GROUP_LIMIT; ++slot)
+        if (eligible[slot]) groups[slot] = ++group_count;
+    return groups;
+}
+
+inline void calendar_hscb_clear_paced_waits(RangeCalendarImage &image, const CalendarRangeHeader &header) {
+    // PACED_WAIT can poll only a GM counter, not a hardware credit.
+    for (uint32_t i = 0; i < header.range_count; ++i) {
+        const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+        for (uint32_t j = 0; j < range.row_count; ++j) {
+            const auto offset = range.rows_offset + j * sizeof(CalendarExecutionRow);
+            auto row = image.load<CalendarExecutionRow>(offset);
+            if ((row.flags & CALENDAR_EXEC_PACED_WAIT) == 0) continue;
+            const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+            for (uint32_t k = 0; k < row.wait_count; ++k) {
+                const auto wait =
+                    image.load<CalendarWait>(range.binding_offset + dispatch.waits_offset + k * sizeof(CalendarWait));
+                if ((wait.read_cmd & CALENDAR_WAIT_TAG_MASK) == CALENDAR_WAIT_NOTIFY && (wait.target >> 32) != 0) {
+                    row.flags &= ~CALENDAR_EXEC_PACED_WAIT;
+                    image.store(offset, row);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 inline bool bind_range_calendar(
     RangeCalendarImage &image, uint64_t base, const PercounterLayout &layout, void *host,
-    const std::vector<uint64_t> &notifications
+    const std::vector<uint64_t> &notifications, const std::vector<bool> &completes_on_return = {}
 ) {
     const auto header = image.load<CalendarRangeHeader>(0);
     if (image.completion.tasks.size() != layout.task_count || notifications.size() != header.notify_slots_count)
+        return false;
+    if (image.completion.slot_count > notifications.size() ||
+        std::any_of(image.completion.tasks.begin(), image.completion.tasks.end(), [&](const auto &mapped) {
+            return mapped.slot != UINT32_MAX && mapped.slot >= image.completion.slot_count;
+        }))
         return false;
     for (size_t i = 0; i < notifications.size(); ++i) {
         if (calendar_counter_add_command(notifications[i]) == 0) return false;
         image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
     }
+    auto *control = region_at<PercounterControl>(host, layout.control_offset);
+    std::vector<uint32_t> hscb_groups;
+    if constexpr (CALENDAR_USE_HSCB) {
+        if (image.hscb_executable.size() != layout.task_count) return false;
+        uint32_t group_count = 0;
+        hscb_groups = calendar_hscb_groups(image, completes_on_return, group_count);
+        control->hscb_group_count = group_count;
+    }
     auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
     for (size_t task_id = 0; task_id < image.completion.tasks.size(); ++task_id) {
         const auto &mapped = image.completion.tasks[task_id];
         if (mapped.slot == UINT32_MAX) continue;
-        if (mapped.slot >= image.completion.slot_count) return false;
         auto &counter = counters[task_id];
         counter.completion_notify_address = notifications[mapped.slot];
         counter.completion_notify_target = mapped.target;
         counter.calendar_defer_bit = mapped.defer_bit;
+        if constexpr (CALENDAR_USE_HSCB) counter.hscb_group_plus_one = hscb_groups[mapped.slot];
     }
-    auto *control = region_at<PercounterControl>(host, layout.control_offset);
     std::copy(image.sync_widths.begin(), image.sync_widths.end(), control->max_sync_blocks);
     std::map<uint32_t, uint64_t> ready_address;
     if (layout.graph_invocation_count != 0) {
@@ -924,6 +1002,7 @@ inline bool bind_range_calendar(
     for (const auto &patch : image.waits) {
         switch (patch.kind) {
         case RangeCalendarImage::WaitKind::COMPLETION:
+        case RangeCalendarImage::WaitKind::FANIN_PRODUCER:
         case RangeCalendarImage::WaitKind::FUSED_PRODUCER: {
             if (patch.index >= layout.task_count || counters[patch.index].completion_notify_address == 0) return false;
             const bool fused = image.completion.tasks[patch.index].slot == UINT32_MAX;
@@ -962,11 +1041,18 @@ inline bool bind_range_calendar(
         const auto &counter = counters[patch.global_task];
         if (counter.completion_notify_address == 0) return false;
         record.done_add_cmd = range_add_command(counter);
+        if constexpr (CALENDAR_USE_HSCB) {
+            if (counter.hscb_group_plus_one != 0)
+                record.done_add_cmd = (uint64_t{counter.hscb_group_plus_one - 1} << 1) | CALENDAR_HSCB_RECORD_BIT;
+        }
         if (patch.shell < 0) {
             record.kernel_entry = counter.function_addresses[patch.role];
             record.args_address = counter.arguments_address;
         }
         image.store(patch.offset, record);
+    }
+    if constexpr (CALENDAR_USE_HSCB) {
+        if (control->hscb_group_count != 0) calendar_hscb_clear_paced_waits(image, header);
     }
     for (const auto &patch : image.extras) {
         auto extra = image.load<CalendarExecutionExtra>(patch.offset);

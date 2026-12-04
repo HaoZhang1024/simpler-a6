@@ -41,7 +41,13 @@ namespace simpler::percounter {
 inline constexpr uint64_t CALENDAR_COUNTER_CNTNOTIFY = 0;
 inline constexpr uint64_t CALENDAR_COUNTER_GM_LDDEV = 1;
 inline constexpr uint64_t CALENDAR_COUNTER_GM_ATOMIC = 2;
-#if defined(SIMPLER_A6_GM_COUNTER_LOAD)
+inline constexpr uint64_t CALENDAR_COUNTER_HSCB = 3;
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+#if !defined(SIMPLER_PLATFORM_A6) || defined(SIMPLER_A6_GM_COUNTER_LOAD)
+#error "HSCB requires a single A6 calendar completion backend"
+#endif
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = CALENDAR_COUNTER_HSCB;
+#elif defined(SIMPLER_A6_GM_COUNTER_LOAD)
 #if !defined(SIMPLER_PLATFORM_A6)
 #error "GM completion counters require A6"
 #endif
@@ -51,6 +57,7 @@ static_assert(CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_LDDEV || CALENDAR_COU
 inline constexpr uint64_t CALENDAR_COUNTER_MODE = CALENDAR_COUNTER_CNTNOTIFY;
 #endif
 inline constexpr bool CALENDAR_COMPLETION_IN_GM = CALENDAR_COUNTER_MODE != CALENDAR_COUNTER_CNTNOTIFY;
+inline constexpr bool CALENDAR_USE_HSCB = CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_HSCB;
 
 struct alignas(64) CalendarGmCounter {
     uint32_t value;
@@ -85,6 +92,7 @@ struct alignas(128) PercounterCounter {
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
     uint64_t predicate_address;
+    uint32_t hscb_group_plus_one;  // Zero selects the ordinary completion counter.
 };
 static_assert(sizeof(PercounterCounter) == 128);
 
@@ -250,6 +258,9 @@ struct alignas(128) PercounterControl {
     uint64_t async_settled;
     uint64_t aicpu_profile_offset;
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
+    uint32_t hscb_group_count;
+    uint32_t hscb_groups_ready;  // Worker 0 publishes the initialized queue ID plus one.
+    uint64_t hscb_progress_cycle;
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
 };

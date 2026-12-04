@@ -203,9 +203,9 @@ def assemble_callable(tools, bundle, manifest, files):
             raise ValueError("The assembled SWA callable differs from compiled A6 instructions")
     if layout != {
         "signature": signature,
-        "kernels": [{"id": k["func_id"], "signature": k["signature"]} for k in kernels],
+        "kernels": [{"id": k["func_id"], "signature": k["signature"], "completes_on_return": False} for k in kernels],
     }:
-        raise ValueError("The assembled SWA callable has incorrect signatures")
+        raise ValueError("The assembled SWA callable has incorrect signatures or completion declarations")
 
 
 def build(args):

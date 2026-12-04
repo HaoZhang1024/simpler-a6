@@ -3081,3 +3081,30 @@ TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurre
     bind_registered_input_cache_proofs(runtime, second);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
 }
+
+TEST(HbgCompletionOnReturnBinding, ProofFollowsOnlyItsRegisteredFunctionTable) {
+    Runtime runtime;
+    const uint64_t objects[] = {0, 0x1000};
+    const std::vector<uint8_t> declarations{1, 1};
+    const std::vector<uint8_t> wrong_length{1};
+
+    runtime.set_active_callable_id(7);
+    runtime.set_callable_tables(objects, 0x2000, 0, 2);
+    EXPECT_FALSE(runtime.function_completes_on_return(1));
+    runtime.bind_synchronous_kernels(wrong_length);
+    EXPECT_FALSE(runtime.function_completes_on_return(1));
+    runtime.bind_synchronous_kernels(declarations);
+    EXPECT_TRUE(runtime.function_completes_on_return(1));
+    EXPECT_FALSE(runtime.function_completes_on_return(0));
+    EXPECT_FALSE(runtime.function_completes_on_return(-1));
+    EXPECT_FALSE(runtime.function_completes_on_return(2));
+
+    runtime.set_active_callable_id(8);
+    EXPECT_FALSE(runtime.function_completes_on_return(1));
+    runtime.bind_synchronous_kernels(declarations);
+    runtime.set_callable_tables(objects, 0x2000, 0, 2);
+    EXPECT_FALSE(runtime.function_completes_on_return(1));
+    runtime.bind_synchronous_kernels(declarations);
+    runtime.clear_callable_tables();
+    EXPECT_FALSE(runtime.function_completes_on_return(1));
+}

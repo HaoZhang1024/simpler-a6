@@ -222,7 +222,7 @@ inline bool publish_calendar_state(
         );
         return false;
     }
-    if constexpr (CALENDAR_COMPLETION_IN_GM) {
+    if constexpr (CALENDAR_COMPLETION_IN_GM && !CALENDAR_USE_HSCB) {
         if (!graph.invocations.empty()) {
             LOG_ERROR("A6 calendar: GM completion experiment requires synchronous task rows");
             return false;
@@ -459,7 +459,9 @@ inline bool publish_calendar_state(
     uint64_t gm_counters_offset = 0;
     if constexpr (CALENDAR_COMPLETION_IN_GM) {
         const uint64_t counter_bytes = uint64_t{calendar_header.notify_slots_count} * sizeof(CalendarGmCounter);
-        if (!scheduler_layout_reserve(&allocation_size, counter_bytes, alignof(CalendarGmCounter), &gm_counters_offset)) {
+        if (!scheduler_layout_reserve(
+                &allocation_size, counter_bytes, alignof(CalendarGmCounter), &gm_counters_offset
+            )) {
             LOG_ERROR("A6 calendar: GM completion counter allocation overflow");
             return false;
         }
@@ -478,7 +480,8 @@ inline bool publish_calendar_state(
     SchedulerDoneNotifications notifications{};
     // The last SET slot is a run-wide lifecycle word. Keep it out of the
     // calendar slot table: lanes sample the previous generation before discovery.
-    const size_t requested = CALENDAR_COMPLETION_IN_GM ? 1 : static_cast<size_t>(calendar_header.notify_slots_count) + 1;
+    const size_t requested =
+        CALENDAR_COMPLETION_IN_GM ? 1 : static_cast<size_t>(calendar_header.notify_slots_count) + 1;
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
     if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
@@ -521,7 +524,9 @@ inline bool publish_calendar_state(
         if (allocation_size > UINT64_MAX - device_base) return false;
         notifications.addresses.reserve(calendar_header.notify_slots_count);
         for (uint32_t slot = 0; slot < calendar_header.notify_slots_count; ++slot)
-            notifications.addresses.push_back(device_base + gm_counters_offset + uint64_t{slot} * sizeof(CalendarGmCounter));
+            notifications.addresses.push_back(
+                device_base + gm_counters_offset + uint64_t{slot} * sizeof(CalendarGmCounter)
+            );
     }
 
     ExternalAddresses external{};
@@ -551,6 +556,7 @@ inline bool publish_calendar_state(
         return true;
     };
     auto *counters = region_at<PercounterCounter>(host_base, layout.counters_offset);
+    std::vector<bool> completes_on_return(CALENDAR_USE_HSCB ? task_count : 0, false);
     for (size_t id = 0; id < task_count; ++id) {
         const auto &input = inputs[id];
         if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
@@ -566,11 +572,17 @@ inline bool publish_calendar_state(
             !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
             return false;
         uint64_t functions[PLATFORM_CORES_PER_BLOCKDIM]{};
-        for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
-            if (input.active_mask & (1U << lane))
-                functions[lane] = scheduler_resolve_callable_entry(
-                    runtime->get_function_bin_addr(task_metadata[id].kernel_ids[lane]), address_space
-                );
+        bool synchronous = CALENDAR_USE_HSCB && !input.has_predicate;
+        for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
+            if (!(input.active_mask & (1U << lane))) continue;
+            const int kernel_id = task_metadata[id].kernel_ids[lane];
+            functions[lane] =
+                scheduler_resolve_callable_entry(runtime->get_function_bin_addr(kernel_id), address_space);
+#if defined(SIMPLER_PLATFORM_A6)
+            if (synchronous && !runtime->function_completes_on_return(kernel_id)) synchronous = false;
+#endif
+        }
+        if constexpr (CALENDAR_USE_HSCB) completes_on_return[id] = synchronous;
         const auto prepared = percounter_prepare_argument_metadata(
             counters[id], functions, input.active_mask, arguments_address, tensors, scalars
         );
@@ -607,12 +619,19 @@ inline bool publish_calendar_state(
                 HostPhaseKind::Count, {}
             );
         }
-        if (!bind_range_calendar(calendar, device_base, layout, host_base, notifications.addresses)) {
+        if (!bind_range_calendar(
+                calendar, device_base, layout, host_base, notifications.addresses, completes_on_return
+            )) {
             LOG_ERROR("calendar: failed to bind completion counters");
             return false;
         }
 #if defined(SIMPLER_PLATFORM_A6)
-        if constexpr (CALENDAR_COMPLETION_IN_GM) {
+        if constexpr (CALENDAR_USE_HSCB) {
+            LOG_INFO(
+                "A6 calendar: HSCB groups=%u GM watermark/fallback slots=%u", control->hscb_group_count,
+                calendar_header.notify_slots_count
+            );
+        } else if constexpr (CALENDAR_COMPLETION_IN_GM) {
             constexpr const char *mode = CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_ATOMIC ? "gm-atomic" : "gm-lddev";
             LOG_INFO(
                 "A6 calendar: GM completion bind mode=%s slots=%zu expected=%u", mode, notifications.addresses.size(),
@@ -620,8 +639,8 @@ inline bool publish_calendar_state(
             );
         } else {
             LOG_INFO(
-                "A6 calendar: CntNotify bind add_offset=0x%" PRIx64 " slots=%zu expected=%zu",
-                SOC_SRAM_ADD_OFFSET, notifications.addresses.size() + 1, requested
+                "A6 calendar: CntNotify bind add_offset=0x%" PRIx64 " slots=%zu expected=%zu", SOC_SRAM_ADD_OFFSET,
+                notifications.addresses.size() + 1, requested
             );
         }
 #endif
@@ -673,6 +692,8 @@ inline bool publish_calendar_state(
             );
         }
     }
+    // The L2 terminal read also covers the GM slots appended after the calendar.
+    if constexpr (CALENDAR_USE_HSCB) layout.total_size = allocation_size;
     retain_profile_state(runtime, api, device_state, layout, folded, inline_completed_task_ids);
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,

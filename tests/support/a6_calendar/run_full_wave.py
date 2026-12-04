@@ -193,7 +193,7 @@ def _build_callable():
     return compile_chip_callable_spec(spec, PLATFORM, RUNTIME, (__file__, PLATFORM))
 
 
-def prepare_comparison(backend):
+def build_calendar_runtime(backend):
     from simpler_setup.a6_calendar_manifest import record_build  # noqa: PLC0415
     from simpler_setup.runtime_builder import RuntimeBuilder, a6_completion_build_root  # noqa: PLC0415
 
@@ -205,6 +205,11 @@ def prepare_comparison(backend):
         RUNTIME, build=True, profiling_config={"SIMPLER_DFX": "1"}, a6_completion_counters=backend
     )
     record_build(REPO, root, backend, binaries, builder._CACHE_DIR)
+    return root
+
+
+def prepare_comparison(backend):
+    build_calendar_runtime(backend)
     _build_callable()
 
 

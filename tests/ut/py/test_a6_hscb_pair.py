@@ -19,6 +19,7 @@ support = Path(__file__).resolve().parents[2] / "support/a6_calendar"
 sys.path.insert(0, str(support))
 try:
     import hscb_pair as pair
+    import hscb_smoke as smoke
 finally:
     sys.path.pop(0)
 
@@ -159,6 +160,29 @@ class HscbPairTest(unittest.TestCase):
         path = self.args.bundle / "wrong-threshold.json"
         path.write_text(json.dumps(raw))
         self.assertFalse(pair.capture_round(path, "percounter_hscb")["field_group0_thresholds_match"])
+
+    def test_own_hscb_requires_both_hardware_waits_and_this_launch_terminal(self):
+        raw = trace("percounter_hscb")
+        raw["metadata"].update(runtime="host_build_graph", platform="a6", scheduler_model="calendar")
+        events = raw["calendar_task_events"] = raw.pop("percounter_task_events")
+        sink = {"task_id": 5, "group": 0, "target": 434, "observed": 434}
+        events.update(hscb_group_count=1, hscb_terminal=[sink], unmatched_deferred_updates=0)
+        raw["aicpu_lifecycle_records"] = [{"sinks_observed_cycles": 8000}]
+        events["records"].extend({"run_epoch": row[6], "worker_id": row[0], "task_id": row[1],
+                                  "kind": "kernel_end", "cycles": row[4]} for row in raw["aicore_tasks"])
+        path = self.args.bundle / "own.json"
+        path.write_text(json.dumps(raw))
+        self.assertEqual(smoke.verify_round(path)["terminal"], [sink])
+        for stale in (0, 162, 868):
+            sink["observed"] = stale
+            path.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(ValueError, "route mismatch"):
+                smoke.verify_round(path)
+        sink["observed"] = 434
+        events["records"] = [r for r in events["records"] if r["kind"] == "kernel_end"]
+        path.write_text(json.dumps(raw))
+        with self.assertRaisesRegex(ValueError, "route mismatch"):
+            smoke.verify_round(path)
 
 
 if __name__ == "__main__":

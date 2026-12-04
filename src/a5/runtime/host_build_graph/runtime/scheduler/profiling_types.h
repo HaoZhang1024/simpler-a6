@@ -190,6 +190,7 @@ enum class PercounterTaskEventKind : uint32_t {
     PeerDmbMovAtEntry,
     PeerDmbMovChanged,
     PeerPeriodicReady,
+    HscbWaitSatisfied,
 };
 
 struct PercounterTaskEvent {

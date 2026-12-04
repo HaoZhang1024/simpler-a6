@@ -15,8 +15,8 @@ cmake_minimum_required(VERSION 3.16.3)
 project(host_runtime LANGUAGES C CXX)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/../calendar_counters.cmake")
-if(A6_GM_COUNTER_DEFINITION)
-    add_compile_definitions(${A6_GM_COUNTER_DEFINITION})
+if(A6_COUNTER_DEFINITION)
+    add_compile_definitions(${A6_COUNTER_DEFINITION})
 endif()
 
 include("${SIMPLER_CMAKE_DIR}/host_log_sources.cmake")

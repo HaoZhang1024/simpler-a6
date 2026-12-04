@@ -72,7 +72,8 @@ inline uint32_t percounter_read_slot(uint64_t address) {
     return __atomic_load_n(word, __ATOMIC_RELAXED);
 }
 
-inline bool percounter_reset_calendar_notifications(const PercounterControl &control, const CalendarRangeHeader &calendar) {
+inline bool
+percounter_reset_calendar_notifications(const PercounterControl &control, const CalendarRangeHeader &calendar) {
     const uint64_t count = calendar.notify_slots_count;
     if (count == 0) return true;
     const auto *slots = percounter_calendar_slots(calendar);
@@ -80,7 +81,8 @@ inline bool percounter_reset_calendar_notifications(const PercounterControl &con
         const uint64_t bytes = control.image_bytes - control.calendar_offset;
         const uint64_t slot_bytes = count * sizeof(CalendarGmCounter);
         if (slot_bytes > bytes || calendar.notify_slots_offset < sizeof(calendar) ||
-            calendar.notify_slots_offset % alignof(uint64_t) != 0 || calendar.notify_slots_offset > bytes - slot_bytes ||
+            calendar.notify_slots_offset % alignof(uint64_t) != 0 ||
+            calendar.notify_slots_offset > bytes - slot_bytes ||
             count > (bytes - slot_bytes - calendar.notify_slots_offset) / sizeof(*slots))
             return false;
         const uint64_t gm_base = reinterpret_cast<uint64_t>(&calendar) + bytes - slot_bytes;
@@ -196,6 +198,14 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     control->aiv_per_cluster = static_cast<uint64_t>(PLATFORM_AIV_CORES_PER_BLOCKDIM);
     // Publish the configured timeout for AICPU supervision and bounded lane startup waits.
     control->scheduler_timeout_cycles = scheduler_timeout_cycles;
+    if constexpr (CALENDAR_USE_HSCB) {
+        if (control->hscb_group_count > CALENDAR_HSCB_GROUP_LIMIT) {
+            LOG_ERROR("A6 calendar: invalid HSCB group count %u", control->hscb_group_count);
+            return -1;
+        }
+        control->hscb_groups_ready = 0;
+        control->hscb_progress_cycle = 0;
+    }
     cache_flush_range(control, sizeof(*control));
     percounter_graph_prepare_init(control);
     const uint64_t offset = control->calendar_offset;
@@ -324,6 +334,7 @@ inline int32_t percounter_supervise(
     // nothing: any sink or deferred progress resets both.
     const uint64_t scan_cycles = timeout_cycles / 2;
     uint64_t fingerprint = 0;
+    uint64_t hscb_progress = 0;
     bool scanned = false;
     uint32_t error_poll_count = 0;
     uint64_t error = 0;
@@ -375,10 +386,18 @@ inline int32_t percounter_supervise(
         }
         if (scheduler_watchdog_expired(last_progress_cycles, now, scan_cycles)) {
             const uint64_t current = percounter_progress_fingerprint(*calendar);
-            if (!scanned || current != fingerprint) {
+            uint64_t progress_cycle = 0;
+            if constexpr (CALENDAR_USE_HSCB) {
+                if (control->hscb_group_count != 0) {
+                    cache_invalidate_range(&control->hscb_progress_cycle, sizeof(control->hscb_progress_cycle));
+                    progress_cycle = control->hscb_progress_cycle;
+                }
+            }
+            if (!scanned || current != fingerprint || progress_cycle != hscb_progress) {
                 // Some component moved, so the graph is running and only the
                 // sinks and the deferred counts were still.
                 fingerprint = current;
+                hscb_progress = progress_cycle;
                 scanned = true;
                 last_progress_cycles = now;
             } else {
@@ -416,6 +435,18 @@ inline int32_t percounter_supervise(
     // reading this back, and before the report, so an assistant still holding
     // an invocation stops at its next slice.
     percounter_graph_prepare_stop(control, error);
+    if constexpr (CALENDAR_USE_HSCB) {
+        if (error != 0 && resolved < sink_count) {
+            const auto task = sinks[resolved];
+            const auto &sink = counters[task];
+            cache_invalidate_range(&control->hscb_groups_ready, sizeof(control->hscb_groups_ready));
+            LOG_ERROR(
+                "A6 HSCB: ready_queue_plus_one=%u sink=%" PRIu64 " target=%u observed=%u",
+                control->hscb_groups_ready, static_cast<uint64_t>(task), sink.completion_notify_target,
+                percounter_read_slot(sink.completion_notify_address)
+            );
+        }
+    }
     percounter_graph_prepare_report(control, start_cycles);
     if (timing != nullptr) {
         timing->observe_end_cycles = get_sys_cnt_aicpu();

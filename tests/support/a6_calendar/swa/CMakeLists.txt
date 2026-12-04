@@ -42,6 +42,15 @@ target_include_directories(native-runner PRIVATE
 )
 target_link_libraries(native-runner PRIVATE ${CMAKE_DL_LIBS} pthread rt)
 
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME swa_callable_assembly COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/check_callable_assembly.py $<TARGET_FILE:native-runner>)
+    endif()
+endif()
+
 add_executable(record-tool record_tool.cpp)
 target_compile_features(record-tool PRIVATE cxx_std_17)
 target_include_directories(record-tool PRIVATE ${COMMON} ${COMMON}/task_interface)

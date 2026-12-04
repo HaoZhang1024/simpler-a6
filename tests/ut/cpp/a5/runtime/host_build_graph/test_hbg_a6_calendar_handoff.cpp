@@ -19,6 +19,26 @@
 namespace simpler::percounter {
 namespace {
 
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+template <size_t N>
+struct HostTables {
+    PercounterControl control{};
+    std::array<PercounterCounter, N> counters{};
+
+    bool bind(RangeCalendarImage &image, const std::vector<bool> &synchronous) {
+        const auto header = image.load<CalendarRangeHeader>(0);
+        std::vector<uint64_t> addresses(header.notify_slots_count);
+        for (size_t slot = 0; slot < addresses.size(); ++slot)
+            addresses[slot] = 0x10000 + slot * sizeof(CalendarGmCounter);
+        PercounterLayout layout{};
+        layout.task_count = N;
+        layout.control_offset = offsetof(HostTables, control);
+        layout.counters_offset = offsetof(HostTables, counters);
+        return bind_range_calendar(image, 0, layout, this, addresses, synchronous);
+    }
+};
+#endif
+
 TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWaitWhenPeerHintsAreOff) {
     constexpr uint32_t clusters = 54;
     constexpr std::array<uint8_t, 6> masks{1, 3, 2, 3, 3, 3};
@@ -51,6 +71,14 @@ TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWaitWhenPeerHintsAreOff)
     ASSERT_EQ(header.worker_count, 108U);
     EXPECT_EQ(header.peer_endpoints_offset, 0U);
     EXPECT_EQ(image.completion.tasks.back().target, 434U);
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+    HostTables<masks.size()> tables;
+    ASSERT_TRUE(tables.bind(image, std::vector<bool>(tasks.size(), true)));
+    ASSERT_EQ(tables.control.hscb_group_count, 1U);
+    for (const auto &counter : tables.counters)
+        EXPECT_EQ(counter.hscb_group_plus_one, 1U);
+    uint32_t hscb_wait_rows = 0;
+#endif
 
     uint32_t exits = 0, members = 0;
     for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
@@ -61,6 +89,22 @@ TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWaitWhenPeerHintsAreOff)
         for (uint32_t i = first; i < end; ++i) {
             const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
             members += range.row_count;
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+            for (uint32_t j = 0; j < range.row_count; ++j) {
+                const auto row = image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
+                const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+                EXPECT_EQ(dispatch.done_add_cmd, 1U);
+                for (uint32_t k = 0; k < row.wait_count; ++k) {
+                    const auto wait = image.load<CalendarWait>(
+                        range.binding_offset + dispatch.waits_offset + k * sizeof(CalendarWait)
+                    );
+                    EXPECT_EQ(wait.read_cmd, tables.counters.back().completion_notify_address | CALENDAR_WAIT_NOTIFY);
+                    EXPECT_EQ(wait.target >> 32, 1U);
+                    EXPECT_EQ(row.flags & CALENDAR_EXEC_PACED_WAIT, 0U);
+                }
+                hscb_wait_rows += row.wait_count != 0;
+            }
+#endif
             if (worker == 0 && i == first) {
                 EXPECT_EQ(range.entry_wait_count, 0U);
                 ASSERT_GT(range.row_count, 0U);
@@ -78,12 +122,96 @@ TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWaitWhenPeerHintsAreOff)
             ASSERT_NE(patch, image.waits.end());
             EXPECT_EQ(patch->kind, RangeCalendarImage::WaitKind::COMPLETION);
             EXPECT_EQ(patch->index, 5U);
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+            const auto wait = image.load<CalendarWait>(range.exit_wait_offset);
+            EXPECT_EQ(wait.read_cmd, tables.counters.back().completion_notify_address | CALENDAR_WAIT_NOTIFY);
+            EXPECT_EQ(wait.target, (uint64_t{1} << 32) | 434U);
+#endif
             ++exits;
         }
     }
     EXPECT_EQ(members, 434U);
     EXPECT_EQ(exits, 1U);
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+    EXPECT_GT(hscb_wait_rows, 0U);
+#endif
 }
+
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+TEST(A6CalendarHscb, KeepsMixedCertificationAndPredicateSlotsOnGm) {
+    constexpr uint32_t clusters = 2;
+    const int32_t parent = 0;
+    std::vector<TaskInput> tasks(4);
+    tasks[0].active_mask = 1;
+    tasks[1].active_mask = 2;
+    tasks[1].core_type_index = 1;
+    tasks[1].fanin_count = 1;
+    tasks[1].fanin_ids = &parent;
+    tasks[2].active_mask = 1;
+    tasks[3].active_mask = 1;
+    tasks[3].has_predicate = true;
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+
+    HostTables<4> tables;
+    ASSERT_TRUE(tables.bind(image, {true, false, true, true}));
+    EXPECT_EQ(tables.control.hscb_group_count, 1U);
+    const auto &counters = tables.counters;
+    ASSERT_EQ(counters[0].completion_notify_address, counters[1].completion_notify_address);
+    EXPECT_EQ(counters[0].hscb_group_plus_one, 0U);
+    EXPECT_EQ(counters[1].hscb_group_plus_one, 0U);
+    EXPECT_EQ(counters[2].hscb_group_plus_one, 1U);
+    EXPECT_EQ(counters[3].hscb_group_plus_one, 0U);
+    for (const auto &patch : image.dispatches) {
+        const auto dispatch = image.load<CalendarDispatch>(patch.offset);
+        EXPECT_EQ(
+            dispatch.done_add_cmd, patch.global_task == 2 ? 1U : counters[patch.global_task].completion_notify_address
+        );
+    }
+}
+
+TEST(A6CalendarHscb, KeepsDistributedFaninProducersPollable) {
+    constexpr uint32_t clusters = 3;
+    const std::array<int32_t, 3> parents{0, 1, 2};
+    std::vector<TaskInput> tasks(4);
+    for (uint32_t producer = 0; producer < parents.size(); ++producer)
+        tasks[producer].active_mask = 1;
+    auto &consumer = tasks.back();
+    consumer.active_mask = 2;
+    consumer.core_type_index = 1;
+    consumer.block_num = 2;
+    consumer.fanin_count = parents.size();
+    consumer.fanin_ids = parents.data();
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+    ASSERT_TRUE(plan->waits.summarized_fanins.back());
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+    ASSERT_TRUE(image.fused_fanins.empty());
+
+    HostTables<4> tables;
+    ASSERT_TRUE(tables.bind(image, {true, true, true, true}));
+    for (uint32_t producer = 0; producer < parents.size(); ++producer)
+        EXPECT_EQ(tables.counters[producer].hscb_group_plus_one, 0U);
+    uint32_t helper_waits = 0;
+    for (const auto &patch : image.waits) {
+        if (patch.kind != RangeCalendarImage::WaitKind::FANIN_PRODUCER) continue;
+        const auto wait = image.load<CalendarWait>(patch.offset);
+        EXPECT_EQ(wait.read_cmd & CALENDAR_WAIT_TAG_MASK, CALENDAR_WAIT_DEFER);
+        EXPECT_EQ(wait.read_cmd & ~CALENDAR_WAIT_TAG_MASK, tables.counters[patch.index].completion_notify_address);
+        ++helper_waits;
+    }
+    EXPECT_EQ(helper_waits, parents.size());
+}
+#endif
 
 }  // namespace
 }  // namespace simpler::percounter

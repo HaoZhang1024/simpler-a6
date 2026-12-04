@@ -35,6 +35,8 @@ namespace simpler::percounter {
 
 inline constexpr uint32_t CALENDAR_NO_JOIN = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_INPUT_OWNER = UINT32_MAX;
+inline constexpr uint64_t CALENDAR_HSCB_RECORD_BIT = 1;
+inline constexpr uint32_t CALENDAR_HSCB_GROUP_LIMIT = 8;
 inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
 
 // Offsets are relative to the start of this immutable image in GM.

@@ -325,3 +325,33 @@ TEST(CoreInputCacheProof, RegistrationChecksCurrentCodeAndLastChildForEachFuncti
     proofs = chip_callable_input_cache_proofs(chip, 5);
     EXPECT_EQ(proofs[4].mode, CoreInputCacheMode::UNKNOWN);
 }
+
+TEST(CoreCompletionOnReturn, DeclarationIsBoundToExecutableBytes) {
+    auto buffer = make_chip_with_children({3});
+    auto *chip = reinterpret_cast<ChipCallable *>(buffer.data());
+    auto &child = const_cast<CoreCallable &>(chip->child(0));
+    EXPECT_FALSE(child.completes_on_return());
+    const auto original_layout = compute_chip_callable_layout(chip);
+
+    child.declare_completion_on_return();
+    EXPECT_TRUE(child.completes_on_return());
+    const auto declared_layout = compute_chip_callable_layout(chip);
+    EXPECT_EQ(declared_layout.aicore_image_hash, original_layout.aicore_image_hash);
+    EXPECT_EQ(declared_layout.total_size, original_layout.total_size);
+    EXPECT_NE(declared_layout.content_hash, original_layout.content_hash);
+
+    child.set_resolved_addr(kDeviceBase);
+    EXPECT_TRUE(child.completes_on_return());
+    auto *text = static_cast<uint8_t *>(const_cast<void *>(child.binary_data()));
+    text[0] ^= 1;
+    EXPECT_FALSE(child.completes_on_return());
+}
+
+TEST(CoreCompletionOnReturn, RegistrationUsesTheSameLastChildAsDispatch) {
+    auto buffer = make_chip_with_children({2, 4, 2});
+    const auto *chip = as_chip(buffer);
+    EXPECT_TRUE(chip_callable_synchronous_kernels(chip, 5).empty());
+    for (int i : {0, 1})
+        const_cast<CoreCallable &>(chip->child(i)).declare_completion_on_return();
+    EXPECT_EQ(chip_callable_synchronous_kernels(chip, 5), (std::vector<uint8_t>{0, 0, 0, 0, 1}));
+}
