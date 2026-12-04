@@ -1,82 +1,43 @@
 # A6 日历调度 · 黄区交接
 
+## 12 月 4 日已完成
+
+本仓 `114bb0942` 的 HSCB 六段日历已在 Ascend960DT_966B7 设备 0 跑通。黄区用 x86_64 本机包完成同进程两轮、新进程一轮。每轮六路输出和 padding 均通过，434 个成员全部执行，AICPU 三次均观察到末段完成值 434。原始四个 runtime 文件的摘要、三轮排表签名和间隔保存在本次回执中。[现场回填](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md) · [本仓 L2 对比](comparison.md#own-hscb)
+
+| 执行包 | 在哪一步得到什么结果 |
+| --- | --- |
+| GitHub r1，Linux AArch64 宿主 | 现场下载校验一致。x86_64 Linux 在执行 `native-runner --describe-layout` 时返回 `[Errno 8] Exec format error`，此时尚未打开 A6。发布页和附件标签已标明宿主架构。[r1 发布页](https://github.com/HaoZhang1024/simpler-a6/releases/tag/a6-hscb-six-stage-r1) |
+| 现场留存包，Linux x86_64 宿主 | 相同源码和 PTO-ISA pin，先得到 `offline_pass`，再得到 `a6_pass`。本轮直接使用这一包。打包工具以 x86_64 为黄区目标，在编译前核对宿主，在运行前核对 native-runner、Host runtime、编排库、识别工具和它的宿主侧库共五个 ELF。[打包入口](../../../tests/support/a6_calendar/make_hscb_smoke.py) |
+
+上批 release CDN 受现场代理限制，黄区经 GitHub API 资产端点取得原文件并校验一致。这次只通过 Git 更新测量脚本。
+
 <a id="yellow-next"></a>
 
 ## 黄区本轮执行
-**结果：`a6_pass`**（附一次包本身失败的记录，见文末"包错误"）
 
-- 设备：Ascend960DT_966B7，逻辑卡 0，54 AIC + 54 AIV，CANN 9.3.0（1022）
-- revision：`114bb0942ede8aa0aaac1c14697763731e5c18fc`；pto_isa `d5008d76c67d180e2a8a184001576b68d81d6c3e`
-- **执行包为黄区按同源码本机重建**（原因见文末），runtime sha256 为本机（x86_64 宿主）构建：
+这批只比较六段链的 **A0（CntNotify，关闭对端提醒）与 B（HSCB，本核 SCB0 轮询）**。沿用上次在 `/npu` 卷本机重建 B 的 checkout、CANN 9.3.0（1022）、Python 3.11 环境和同一张设备 0。分卡入口提供 `TASK_DEVICE`。新批次由 Git 拉取脚本，输入使用现场已有的 x86_64 包。
 
-```
-a6/onboard/host_build_graph/libhost_runtime.so       f14e96d10eaa93a7d32bc091736d71f99d680c26851bfbb52667b46f51a04cb1
-a6/onboard/host_build_graph/libaicpu_kernel.so       39e57c74e4591ce117ca676e9eaaf7ccb0133aa608fe84196d2c9c654e0e001a
-a6/onboard/host_build_graph/aicore_kernel.o          83384278a4854446ca74674ea0d937d012d38ea2ed9d60035a2dd325ffd29f25
-a6/dispatcher/libsimpler_aicpu_dispatcher.so         2e0047c5a5fc417381dfcf61dd4aa385ec207eacb0cf5be61af8865dba7f6b0d
-```
+在上述 checkout 根目录执行下面一段。若上次把本机包另存在其他目录，先把 `B_PYZ` 设为那份已返回 `a6_pass` 的包的绝对路径。输出目录与编译临时目录都放在该 checkout 的 `build/` 下，使用 `/npu` 空间。
 
-## 三轮明细（replay 同进程 2 轮 + fresh 新进程 1 轮，均通过）
-
-| 轮次           | members                       | waits（task, group, 阈值）                       | terminal                           | aicpu_observed_sink |
-| -------------- | ----------------------------- | ------------------------------------------------ | ---------------------------------- | ------------------- |
-| replay epoch 1 | 54 / 108 / 54 / 108 / 2 / 108 | (1,0,54) (2,0,162) (3,0,216) (4,0,324) (5,0,326) | t5 group 0 target=434 observed=434 | true                |
-| replay epoch 2 | 54 / 108 / 54 / 108 / 2 / 108 | (1,0,54) (2,0,162) (3,0,216) (4,0,324) (5,0,326) | t5 group 0 target=434 observed=434 | true                |
-| fresh epoch 1  | 54 / 108 / 54 / 108 / 2 / 108 | (1,0,54) (2,0,162) (3,0,216) (4,0,324) (5,0,326) | t5 group 0 target=434 observed=434 | true                |
-
-- 六路输出及 padding 数值校验三轮全过（numerical_validation=true）
-- layout hash 三轮一致：`ef183a0fb82549c333eddeb1248c902259a5f3288e9b78269aca094f9a653327`
-
-## 五处阶段交接间隔（µs，首次实测）
-
-| 轮次           | t0→t1 | t1→t2 | t2→t3 | t3→t4 | t4→t5 |
-| -------------- | ----: | ----: | ----: | ----: | ----: |
-| replay epoch 1 | 3.490 | 3.175 | 1.227 | 1.827 | 1.275 |
-| replay epoch 2 | 1.299 | 2.018 | 1.448 | 1.485 | 0.696 |
-| fresh epoch 1  | 4.076 | 3.074 | 1.206 | 1.960 | 0.853 |
-
-## 包错误（需蓝区处理）
-
-release `a6-hscb-six-stage-r1` 的 `a6-hscb-smoke.pyz` **宿主侧二进制为 AArch64**（native-runner、libhost_runtime.so），现场宿主为 x86_64。下载校验无误（sha256 `de4801968a4b9fba9b45b308cec9d11621f7a33976c8d37ba0ab0dbe128bffb4` 与 release 一致），自检第一步 `--describe-layout` 即失败：
-
-```
-Failed: [Errno 8] Exec format error: PosixPath('.../bin/native-runner')
+```bash
+(
+  set -e
+  git pull --ff-only https://github.com/HaoZhang1024/simpler-a6.git calendar-cntnotify
+  TMPDIR="$PWD/build" python3 tests/support/a6_calendar/compare_hscb_a0.py \
+    "${B_PYZ:-$PWD/build/a6-hscb-smoke.pyz}" \
+    --output "$PWD/build/a6-a0-hscb-$(date +%Y%m%d-%H%M%S)"
+)
 ```
 
-错误回执（含蓝区原构建的 runtime sha256）：`/tmp/a6-hscb-smoke/hscb-4_z7f41a/feedback.json`。
-
-**黄区处置**：worktree detach 于 `114bb0942`（`/npu/machine/z00880344/a6-swa-port/src/a6-hscb-repo`），用仓内 `make_hscb_smoke.py` 本机重建执行包（宿主侧 x86_64，设备侧同 pto-isa pin），离线自检 `offline_pass` 后上卡执行如上。barm 现场树（`7606d6b1d` + 2 个未提交修复）未动。
-
-## 现场备注
-
-- GitHub release 的 CDN（objects.githubusercontent.com）被现场代理拦截，经 api.github.com 资产端点下载，逐字节 sha256 校验一致
-- 137 根分区已满（~100%），本次构建与结果均在 /npu 卷；pyz 原包与两份 feedback.json 已留档
-用本仓 `calendar-cntnotify` 的预编译包，在一张 54 AIC + 54 AIV 的 A6 上运行六段 MIX 链。它使用 `host_build_graph` 日历的 HSCB 后端。上次本方 B 首轮在约 10.4 秒后失败，108 个 worker 收到 107 个退场确认。这次用同一条链检查等待选路、终点和跨轮复用。A0 的六路结果已通过。[上次本方回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [本版实现和证据](comparison.md#own-hscb)
-
-1. 从下载页取 `a6-hscb-smoke.pyz`，放在黄区可写的工作目录。包内已有 Host、AICPU、AICore、dispatcher、native-runner、六段链 callable、输入和六份参考输出。[下载本轮执行包](https://github.com/HaoZhang1024/simpler-a6/releases/tag/a6-hscb-six-stage-r1)
-2. 在已分配 Ascend960 的终端，沿用现场 CANN 9.3.0 和系统 Python 3.11。分卡入口提供 `TASK_DEVICE`。执行包会申请或复用 `/tmp/a6-device.lock`，识别实卡型号，在当前目录新建结果目录。
-
-   ```bash
-   python3 ./a6-hscb-smoke.pyz
-   ```
-
-3. 包在一个进程里连续跑两轮 L2，再开一个进程跑一轮 L2。每轮逐字节核对六路输出及 padding，查 434 个 kernel、五次阶段交接的实际组号和累计阈值，并读回终点 GM 水位。首个失败会结束这批测试，输出保留在现场。程序最后打印 `feedback.json` 的路径。
+脚本复用包内同一份 runner、callable、输入与参考值。A0 优先取源码、PTO pin 和四份运行库校验匹配的已有构建，缺少时在独立目录只构建 A0。每组先跑一次预热和一次正式 L2，核对实际落核、434 个成员和两种通知通路。两份正式 L2 的排表一致后，按 A0、B、B、A0 跑 L0，每个进程预热 1 轮、正式 5 轮，每组共 10 个正式样本。每轮均核对数值。[执行代码](../../../tests/support/a6_calendar/compare_hscb_a0.py)
 
 ## 最新回填区
 
-| 回填项 | 本轮结果 |
+| 回填项 | 本轮填写 |
 | --- | --- |
-| 本方 B，A6 实卡 | 待执行。粘贴程序打印的 `a6_pass` 或 `failed`、设备型号及包的 `revision` |
-| 通过时 | 粘贴三轮的 `members`、`waits`、`terminal`、`aicpu_observed_sink`。每轮应为 54 / 108 / 54 / 108 / 2 / 108，group 0 的五个阈值为 54 / 162 / 216 / 324 / 326，最后 `target=observed=434` |
-| 失败时 | 粘贴 `error`、`runs` 中最后一轮的状态及 `log_lines`。若已有一轮 L2 通过，保留该轮结果。原始日志和泳道继续留在黄区 |
-
-这批确认我们自己的日历能否在 A6 完成并正常退出。拿到三轮实卡回填后，再在同卡、同排表下比较调度间隔及 L0。
-
-蓝区用固定版本 Simpler 和 `build/pto-isa`、AArch64 Linux 与 CANN 9.3.0 生成执行包。以下命令在仓库根目录的项目 Python 环境执行；生成过程会重新装配 callable，并用 native-runner 读取打包后的两个 kernel 核对指令与声明。
-
-```bash
-PYTHONPATH="$PWD/python:$PWD" python3 tests/support/a6_calendar/make_hscb_smoke.py build/a6-hscb-smoke.pyz
-```
+| 执行状态 | 填 `status`、设备型号和 `build.host_arch`。成功为 `completed`。中途停止则贴 `error`、`log_lines` 与 `runs` 里最后一组的目录名 |
+| 两份 L2 | 填 `same_observed_l2_layout`、A0 的 CntNotify 槽数、B 的 `terminal`，以及两组各五个 `gaps_us` 和 `L2_B_minus_A0_gaps_us` |
+| 两组 L0 | 从 `feedback.json` 贴 `L0` 和 `B_minus_A0_us`，包含 AICore、Device 的均值和中位数。负差表示 B 用时较短。原始逐轮数据和日志留在该批输出目录 |
 
 ## 已验证的现场版本
 
@@ -85,16 +46,16 @@ PYTHONPATH="$PWD/python:$PWD" python3 tests/support/a6_calendar/make_hscb_smoke.
 | 1C1V 排表 | 蓝区 `56c594e3b` 在现场对应 `227d1c501`。满波 MIX 掩码 3、Vector 掩码 2；带提醒的 SPMD 边数 4 → 3，等待行数 163 → 109。CntNotify 绑定 2 槽，六段链累计 target 为 54、162、216、324、326、434 |
 | A0 · 读开写关 | `diag5` 关闭读、写，`diag6` 打开核侧 IPC0 读、保持对端写关闭。两组 L0 都是 1 次预热、1 次正式，六路输出及 padding 均通过。保留 `diag6` 为现场功能基线 |
 | A · SRAM DONE + 对端寄存器提醒 | `diag1`、`diag7` 启用 AIV 向对端窗口的标量写时均出现 `EZ9999`，随后看门狗超时并需要复位。本轮结束这条写法的验证，A 组性能栏留空。核侧 IPC0 读、AICPU 绑定和 Host 规划沿用现场已验版本 |
-| B · HSCB | 010 的 `host_build_graph_hscb` 已实卡通过，AICore L0 均值 12.875 µs；009 的 `percounter_hscb` 为 14.375 µs。barm 晚间镜像本轮未通过，时延留空 |
+| B · HSCB | 本仓 `114bb0942` 在 x86_64 宿主、A6 设备 0 上三轮通过，五处 L2 间隔已归档。本仓 AICore/Device L0 在本轮 A0/B 任务中测量。其他实现的 L0 按原版本保留在[性能对比](comparison.md#field-009) |
 
 AICPU 能读目标窗口和 AIC 能读自己的 IPC0，分别覆盖两个读端。HAL 给出的是指定目标进程的虚拟地址，本仓对寄存器窗指定 CP1。现有资料与实测支持“该 AIV 标量写路径在此环境不可用”；其他物理接口的能力仍需平台依据。HSCB 的核间通知已有实测。后续发送接口的确认与改动归蓝区。[HAL 地址约定](https://gitcode.com/cann/driver/blob/master/pkg_inc/ascend_hal_base.h) · [数据与对照范围](comparison.md#field-barm)
 
 ## 历史批次的构建与环境
 
-- **现场工作目录。** 继续使用 barm 现有 checkout、CANN 9.3.0（1022）和已激活的 Simpler Python 3.11 环境。Python 包和本地 `_task_interface` 从 barm 取，解释器可以沿用已验证的 venv。现场已用 `build/pybind` 构建绑定。
+- **现场工作目录。** 当时使用 barm checkout、CANN 9.3.0（1022）和已激活的 Simpler Python 3.11 环境。该批 Python 包和本地 `_task_interface` 来自 barm，解释器来自现场已验证的 venv。现场已用 `build/pybind` 构建绑定。
 - **已有产物。** 现场 CntNotify 在 `build/lib/a6/onboard/host_build_graph`，barm 的 `--calendar-hscb` 产物目录名是 `host_build_graph-hscb`。工具可以直接接收包含三个 runtime 文件的目录；沿用原 runner 接受的 runtime 名，在本次输出目录临时对应到原库，原库继续留在现场构建位置。
 - **环境修复。** 更新交接记录时，绑定按参与编译的源码检查；六段链按原清单中的后端、runtime 源码、PTO pin 和四个库文件校验，保留原构建提交。后续确有库代码变动时，普通 A6 CntNotify 构建成功会写清单。运行时只读清单。蓝区使用已有 Python 3.11 绑定做过改前、改后对照，原绑定、四个库和原清单均逐文件核验一致。
-- **交付。** 环境工具补丁文件为 `a6-env-reuse-3fd0f98d5.patch`，对应蓝区 `3fd0f98d5`。已对上次交付基线 `56c594e3b` 试应用并逐文件核对；`7606d6b1d` 是黄区本地提交。补丁可留到下次需要更新工具时再用。后续上卡沿用现场持有 `/tmp/a6-device.lock` 的入口。[工具补丁](https://github.com/HaoZhang1024/simpler-a6/commit/3fd0f98d5ba8fa82665623666c76cd018d1907d3.patch)
+- **交付。** 环境工具补丁文件为 `a6-env-reuse-3fd0f98d5.patch`，对应蓝区 `3fd0f98d5`。已对上次交付基线 `56c594e3b` 试应用并逐文件核对；`7606d6b1d` 是黄区本地提交。该批上卡使用现场持有 `/tmp/a6-device.lock` 的入口。[工具补丁](https://github.com/HaoZhang1024/simpler-a6/commit/3fd0f98d5ba8fa82665623666c76cd018d1907d3.patch)
 
 ### 复用已有记录
 

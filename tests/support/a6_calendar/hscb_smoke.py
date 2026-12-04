@@ -11,6 +11,7 @@
 
 import argparse
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,60 @@ from pathlib import Path, PurePosixPath
 from peer_ipc0 import fingerprint, identify_board, read_json, run_native
 from run_full_wave import EXECUTIONS, RUNTIME, STAGES, initial_and_expected, measure_swimlane
 
+HOST_ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
+NATIVE_RUNNER = "bin/native-runner"
+HOST_RUNTIME = "lib/a6/onboard/host_build_graph/libhost_runtime.so"
+HOST_ARTIFACTS = (
+    NATIVE_RUNNER,
+    HOST_RUNTIME,
+    "bin/cntnotify_probe",
+    "bin/libcntnotify_probe.so",
+    "bundle/orchestration.so",
+)
+DEVICE_ARTIFACTS = {
+    "lib/a6/dispatcher/libsimpler_aicpu_dispatcher.so",
+    "lib/a6/onboard/host_build_graph/libaicpu_kernel.so",
+    "lib/a6/onboard/host_build_graph/aicore_kernel.o",
+}
+
+
+def native_host_arch():
+    machine = platform.machine().lower()
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+
+
+def _host_elf_arch(path):
+    with path.open("rb") as stream:
+        header = stream.read(64)
+    if len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError(f"Expected a 64-bit little-endian host ELF: {path}")
+    machine = int.from_bytes(header[18:20], "little")
+    for arch, elf_machine in HOST_ELF_MACHINES.items():
+        if machine == elf_machine:
+            return arch
+    raise ValueError(f"Unsupported host ELF e_machine={machine}: {path}")
+
+
+def verify_host_elf(path, host_arch):
+    actual = _host_elf_arch(path)
+    if actual != host_arch:
+        raise ValueError(f"Host ELF {path} is {actual}, expected {host_arch}")
+
+
+def _verify_package_host(files, host_arch=None):
+    for name in HOST_ARTIFACTS:
+        if name not in files:
+            raise ValueError(f"Missing host artifact {name}")
+    if host_arch is None:
+        host_arch = _host_elf_arch(files[NATIVE_RUNNER])
+    for name, path in files.items():
+        library = path.name.endswith(".so") or ".so." in path.name
+        if name not in DEVICE_ARTIFACTS and (name.startswith("bin/") or library):
+            verify_host_elf(path, host_arch)
+    actual = native_host_arch()
+    if host_arch != actual:
+        raise ValueError(f"HSCB smoke package targets {host_arch}, but this host is {actual}. Use a {actual} package.")
+
 
 def unpack(archive, dest):
     with zipfile.ZipFile(archive) as packed:
@@ -31,9 +86,13 @@ def unpack(archive, dest):
         receipt = manifest["build"]
         if receipt["backend"] != "hscb" or len(receipt["runtime_sha256"]) != 4:
             raise ValueError("Expected four A6 HSCB runtime artifacts")
+        host_arch = manifest.get("host_arch")
+        if "host_arch" in manifest and (not isinstance(host_arch, str) or host_arch not in HOST_ELF_MACHINES):
+            raise ValueError(f"Invalid package host_arch {host_arch!r}")
+        files = {}
         for name, digest in manifest["files"].items():
             rel = PurePosixPath(name)
-            if rel.is_absolute() or ".." in rel.parts or rel.parts[0] not in ("bin", "bundle", "lib"):
+            if len(rel.parts) < 2 or rel.parts[0] not in ("bin", "bundle", "lib") or ".." in rel.parts or "\\" in name:
                 raise ValueError(f"Invalid artifact path {name}")
             path = dest / rel
             path.parent.mkdir(exist_ok=True, parents=True)
@@ -43,16 +102,27 @@ def unpack(archive, dest):
                 raise ValueError(f"Damaged artifact {name}")
             if rel.parts[0] == "bin":
                 path.chmod(0o700)
+            files[name] = path
         for name, digest in receipt["runtime_sha256"].items():
             if manifest["files"].get(f"lib/{name}") != digest:
                 raise ValueError(f"Runtime differs from its build receipt: {name}")
+        _verify_package_host(files, host_arch)
     return receipt
 
 
 def verify_bundle(dest):
+    files = {
+        path.relative_to(dest).as_posix(): path
+        for folder in ("bin", "bundle", "lib")
+        for path in (dest / folder).rglob("*")
+        if path.is_file()
+    }
+    _verify_package_host(files)
+    if platform.system() != "Linux":
+        raise ValueError(f"The native A6 runner requires Linux, got {platform.system()}")
     bundle = dest / "bundle"
     data = (bundle / "callable.bin").read_bytes()
-    runner = dest / "bin/native-runner"
+    runner = dest / NATIVE_RUNNER
     layout = json.loads(subprocess.check_output([runner, "--describe-layout", bundle / "callable.bin"]))
     if layout["signature"] != [1] + [3] * 6 or len(layout["kernels"]) != 2:
         raise ValueError("Expected one input, six writable outputs and two registered kernels")
@@ -179,6 +249,34 @@ def runs(package, output, feedback, save):
                 raise ValueError(f"{process} returned {len(run['captures'])}/{rounds} L2 captures")
 
 
+def failure_log_lines(output):
+    logs = {}
+    markers = (
+        "a6 hscb:",
+        "hscb groups=",
+        "cntnotify bind",
+        "lane reported",
+        "no progress",
+        "timeout",
+        "retirement",
+        "ez9999",
+    )
+    for log in sorted(output.rglob("*.log")):
+        try:
+            with log.open("rb") as stream:
+                stream.seek(max(0, log.stat().st_size - 65536))
+                lines = stream.read().decode(errors="replace").splitlines()
+        except OSError:
+            continue
+        if log.name != "console.log":
+            lines = [line for line in lines if any(token in line.lower() for token in markers)]
+        if lines:
+            logs[str(log.relative_to(output))] = [line[-500:] for line in lines[-5:]]
+        if len(logs) == 8:
+            break
+    return logs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Verify native runner, binaries and data on CPU only")
@@ -207,7 +305,10 @@ def main():
             package = Path(tmp)
             receipt = unpack(archive, package)
             report.update(
-                revision=receipt["revision"], pto_isa=receipt["pto_isa_pin"], runtime=receipt["runtime_sha256"]
+                revision=receipt["revision"],
+                pto_isa=receipt["pto_isa_pin"],
+                runtime=receipt["runtime_sha256"],
+                host_arch=native_host_arch(),
             )
             verify_bundle(package)
             if args.check:
@@ -219,31 +320,7 @@ def main():
                 report["status"] = "a6_pass"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         report.update(status="failed", error=str(exc))
-        for log in sorted(output.rglob("*.log")):
-            with log.open("rb") as stream:
-                stream.seek(max(0, log.stat().st_size - 65536))
-                lines = stream.read().decode(errors="replace").splitlines()
-            if log.name != "console.log":
-                lines = [
-                    line
-                    for line in lines
-                    if any(
-                        token in line.lower()
-                        for token in (
-                            "a6 hscb:",
-                            "hscb groups=",
-                            "lane reported",
-                            "no progress",
-                            "timeout",
-                            "retirement",
-                            "ez9999",
-                        )
-                    )
-                ]
-            if lines:
-                report.setdefault("log_lines", {})[str(log.relative_to(output))] = [line[-500:] for line in lines[-5:]]
-            if len(report.get("log_lines", {})) >= 8:
-                break
+        report["log_lines"] = failure_log_lines(output)
         print(f"Failed: {exc}", file=sys.stderr)
     save()
     print(f"{report['status']}  {result}", flush=True)

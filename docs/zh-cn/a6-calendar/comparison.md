@@ -6,7 +6,18 @@
 
 ## 本仓 A6 HSCB 日历
 
-目标是在同一张 A6 上测核间调度。先用六段 MIX 链验明前驱走 HSCB、后继收到通知且本轮正确退场，再测同排表的 AICore L0 和五处交接间隔。下表记录本仓版本，现场其他构建的时延仍归在各自批次。[黄区执行和回填](README.md#yellow-next)
+12 月 4 日，本仓 `114bb0942` 在 Ascend960DT_966B7 设备 0 上完成六段 MIX 链。同进程连续两轮，新进程再跑一轮，三轮均通过。现场使用 Linux x86_64 宿主、CANN 9.3.0（1022）、PTO-ISA `d5008d76`，每轮启用 54 AIC + 54 AIV。[本方实卡原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md#黄区本轮执行)
+
+| L2，单位 µs | t0→t1 | t1→t2 | t2→t3 | t3→t4 | t4→t5 | 五处合计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 本仓 HSCB，同进程首轮 | 3.490 | 3.175 | 1.227 | 1.827 | 1.275 | 10.994 |
+| 本仓 HSCB，同进程第二轮 | 1.299 | 2.018 | 1.448 | 1.485 | 0.696 | 6.946 |
+| 本仓 HSCB，新进程首轮 | 4.076 | 3.074 | 1.206 | 1.960 | 0.853 | 11.169 |
+| 历史 A0，`26cd74733`，预热后 1 轮 | 3.824 | 7.824 | 1.440 | 1.984 | 1.401 | 16.473 |
+
+间隔从前段最后一个成员返回算到后段第一个成员入核。t1→t2 是 54 个 MIX block（108 个成员）交给 54 个 AIV，较历史 A0 单轮短 4.649–5.806 µs。t3→t4 是 54 个 MIX block 交给 1 个 MIX block，较历史值短 0.024–0.499 µs。三轮 B 的排表签名相同，同进程第二轮五处合计仍比两个首轮分别短 4.048 和 4.223 µs。版本、运行入口和预热条件均会影响跨批次比较，本批只有 L2。整链收益看下一批同源码、同卡 A0/B 的 AICore L0，Device L0 和五个 L2 间隔单列。[历史 A0](#六段链的五处交接) · [下一批执行与回填](README.md#yellow-next)
+
+三轮均校验六份输出的全部字节及 padding，t0–t5 的执行成员数为 54、108、54、108、2、108。L2 在 group 0 观测到的五个等待阈值为 54、162、216、324、326，t5 终点三次均为 `target=434, observed=434`，AICPU 三次均观察到该终点。B 使用本核 SCB0 软件轮询。正式 A 的对端 DMB 提醒是另一项待验证的硬件能力。[三轮回执](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md)
 
 | 从前驱到退场 | 本版做法 | 可核对的证据 |
 | --- | --- | --- |
@@ -15,7 +26,7 @@
 | AICore 之间传递完成 | 每次 launch 由 worker 0 在本次队列初始化组。前驱通过自己核的 HSCB 端口发 Record，后继向本组登记普通 Wait，并轮询**本核** SCB0 回执。等待中检查 EXIT、错误和超时 | 蓝区用 CANN 9.3.0 编译的 AICore ELF 含 `ST_HSCB.no_comp.b64` 和 `MOV Xn, IPC_SCB_0`。黄区每轮 L2 应出现五个 `hscb_wait_satisfied` 阈值。当前使用可超时的轮询，后续可单独测 WaitSpr。[核侧收发](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h) |
 | 最后一段通知 AICPU | worker 0 收到阈值 434 的硬件回执，再把 434 发布到本次运行分配的 GM 水位。AICPU 看见终点后进入原有发 EXIT、收 ACK 流程。每次启动重新清组和水位 | L2 写出 `hscb_terminal` 的实读值和 AICPU 的 `sinks_observed_cycles`。通过条件还包括 native-runner 正常返回与六份完整输出相符。[AICPU 监督](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h) · [L2 导出](../../../src/a5/runtime/host_build_graph/host/profiling.cpp) |
 
-本方旧 B 的回执止于 107/108 个退场确认。离线发现的首个潜在断点是 t2 的 54 个 AIV 等累计值 162；现场记录尚未给出停住的指令。这次分别记录前驱等待、终点实读和退出结果；失败时以当轮成功留下的最后一项为准。本仓新版的 A6 成功轮数及性能，按黄区的实际回填登记。[旧轮次分析](#own-wait-route)
+此前 barm 的旧 B 止于 107/108 个退场确认。离线排表显示 t2 的 54 个 AIV 等累计值 162 时可能走到 GM 轮询，旧批次停住的指令仍未知。本次三轮记录补齐了当前版本的核间等待、终点实读及正常返回证据。[旧轮次分析](#own-wait-route)
 
 <a id="calendar-backends"></a>
 

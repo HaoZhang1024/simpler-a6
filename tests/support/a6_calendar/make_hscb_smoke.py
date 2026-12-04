@@ -11,6 +11,7 @@
 
 import argparse
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -19,14 +20,16 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from hscb_smoke import HOST_ELF_MACHINES, HOST_RUNTIME, native_host_arch, verify_host_elf
 from peer_ipc0 import fingerprint
 from run_full_wave import HERE, REPO, RUNTIME, build_calendar_runtime, initial_and_expected
 
-from simpler_setup import KernelCompiler, extract_text_section
-from simpler_setup.a6_calendar_manifest import verified_build
+DEFAULT_HOST_ARCH = "x86_64"
 
 
-def prepare_case(bundle, runner):
+def prepare_case(bundle, runner, host_arch):
+    from simpler_setup import KernelCompiler, extract_text_section  # noqa: PLC0415
+
     compiler = KernelCompiler("a6")
     includes = compiler.get_orchestration_include_dirs(RUNTIME)
 
@@ -43,7 +46,9 @@ def prepare_case(bundle, runner):
     with ThreadPoolExecutor(max_workers=3) as pool:
         host = pool.submit(compiler.compile_orchestration, RUNTIME, str(HERE / "full_wave_mix_chain.cpp"))
         members = [pool.submit(build_member, core) for core in ("aic", "aiv")]
-        (bundle / "orchestration.so").write_bytes(host.result())
+        orchestration = bundle / "orchestration.so"
+        orchestration.write_bytes(host.result())
+        verify_host_elf(orchestration, host_arch)
         for member in members:
             member.result()
     # Both children execute a single synchronous store followed by dsb(DSB_DDR).
@@ -67,30 +72,47 @@ def prepare_case(bundle, runner):
     (bundle / "snapshot.txt").write_text("analytical\n")
 
 
-def build(output):
+def build(output, host_arch=DEFAULT_HOST_ARCH):
+    if host_arch not in HOST_ELF_MACHINES:
+        raise ValueError(f"Unsupported package host architecture {host_arch!r}")
+    actual = native_host_arch()
+    system = platform.system()
+    if actual != host_arch or system != "Linux":
+        raise ValueError(
+            f"Building a {host_arch} smoke package requires a native Linux {host_arch} host, got {system} {actual}"
+        )
+
     if output.exists():
         raise FileExistsError(output)
+
+    from simpler_setup.a6_calendar_manifest import verified_build  # noqa: PLC0415
+
     output.parent.mkdir(parents=True, exist_ok=True)
     root = build_calendar_runtime("hscb")
     receipt = verified_build(REPO, root, "hscb")
+    files = {f"lib/{path}": root / "lib" / path for path in receipt["runtime_sha256"]}
+    verify_host_elf(files[HOST_RUNTIME], host_arch)
     tools = REPO / "build/hscb-tools"
     subprocess.run(["cmake", "-S", HERE / "swa", "-B", tools, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"], check=True)
     subprocess.run(["cmake", "--build", tools, "--parallel", "4", "--target", "native-runner"], check=True)
+    runner = tools / "native-runner"
+    verify_host_elf(runner, host_arch)
+    files["bin/native-runner"] = runner
     subprocess.run(["ctest", "--test-dir", tools, "-R", "^swa_callable_assembly$", "--output-on-failure"], check=True)
     identify = tools / "identify"
     subprocess.run(["bash", HERE / "cnt_probe/build.sh", REPO / "build/pto-isa", identify], check=True)
+    for path in (identify / "cntnotify_probe", identify / "libcntnotify_probe.so"):
+        verify_host_elf(path, host_arch)
+        files[f"bin/{path.name}"] = path
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
-        prepare_case(stage / "bundle", tools / "native-runner")
-        files = {f"lib/{path}": root / "lib" / path for path in receipt["runtime_sha256"]}
-        files.update(
-            {
-                f"bin/{p.name}": p
-                for p in (tools / "native-runner", identify / "cntnotify_probe", identify / "libcntnotify_probe.so")
-            }
-        )
+        prepare_case(stage / "bundle", runner, host_arch)
         files.update({p.relative_to(stage).as_posix(): p for p in (stage / "bundle").rglob("*") if p.is_file()})
-        manifest = {"build": receipt, "files": {k: fingerprint(v) for k, v in sorted(files.items())}}
+        manifest = {
+            "build": receipt,
+            "host_arch": host_arch,
+            "files": {k: fingerprint(v) for k, v in sorted(files.items())},
+        }
         candidate = stage / "a6-hscb-smoke.pyz"
         module = "tests/support/a6_calendar"
         with zipfile.ZipFile(
@@ -114,4 +136,11 @@ def build(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    build(parser.parse_args().output.resolve())
+    parser.add_argument(
+        "--host-arch",
+        choices=HOST_ELF_MACHINES,
+        default=DEFAULT_HOST_ARCH,
+        help="native Linux host architecture for the package (default: %(default)s)",
+    )
+    args = parser.parse_args()
+    build(args.output.resolve(), args.host_arch)
