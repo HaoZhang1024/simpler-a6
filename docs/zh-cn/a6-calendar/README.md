@@ -3,7 +3,54 @@
 <a id="yellow-next"></a>
 
 ## 黄区本轮执行
+**结果：`a6_pass`**（附一次包本身失败的记录，见文末"包错误"）
 
+- 设备：Ascend960DT_966B7，逻辑卡 0，54 AIC + 54 AIV，CANN 9.3.0（1022）
+- revision：`114bb0942ede8aa0aaac1c14697763731e5c18fc`；pto_isa `d5008d76c67d180e2a8a184001576b68d81d6c3e`
+- **执行包为黄区按同源码本机重建**（原因见文末），runtime sha256 为本机（x86_64 宿主）构建：
+
+```
+a6/onboard/host_build_graph/libhost_runtime.so       f14e96d10eaa93a7d32bc091736d71f99d680c26851bfbb52667b46f51a04cb1
+a6/onboard/host_build_graph/libaicpu_kernel.so       39e57c74e4591ce117ca676e9eaaf7ccb0133aa608fe84196d2c9c654e0e001a
+a6/onboard/host_build_graph/aicore_kernel.o          83384278a4854446ca74674ea0d937d012d38ea2ed9d60035a2dd325ffd29f25
+a6/dispatcher/libsimpler_aicpu_dispatcher.so         2e0047c5a5fc417381dfcf61dd4aa385ec207eacb0cf5be61af8865dba7f6b0d
+```
+
+## 三轮明细（replay 同进程 2 轮 + fresh 新进程 1 轮，均通过）
+
+| 轮次           | members                       | waits（task, group, 阈值）                       | terminal                           | aicpu_observed_sink |
+| -------------- | ----------------------------- | ------------------------------------------------ | ---------------------------------- | ------------------- |
+| replay epoch 1 | 54 / 108 / 54 / 108 / 2 / 108 | (1,0,54) (2,0,162) (3,0,216) (4,0,324) (5,0,326) | t5 group 0 target=434 observed=434 | true                |
+| replay epoch 2 | 54 / 108 / 54 / 108 / 2 / 108 | (1,0,54) (2,0,162) (3,0,216) (4,0,324) (5,0,326) | t5 group 0 target=434 observed=434 | true                |
+| fresh epoch 1  | 54 / 108 / 54 / 108 / 2 / 108 | (1,0,54) (2,0,162) (3,0,216) (4,0,324) (5,0,326) | t5 group 0 target=434 observed=434 | true                |
+
+- 六路输出及 padding 数值校验三轮全过（numerical_validation=true）
+- layout hash 三轮一致：`ef183a0fb82549c333eddeb1248c902259a5f3288e9b78269aca094f9a653327`
+
+## 五处阶段交接间隔（µs，首次实测）
+
+| 轮次           | t0→t1 | t1→t2 | t2→t3 | t3→t4 | t4→t5 |
+| -------------- | ----: | ----: | ----: | ----: | ----: |
+| replay epoch 1 | 3.490 | 3.175 | 1.227 | 1.827 | 1.275 |
+| replay epoch 2 | 1.299 | 2.018 | 1.448 | 1.485 | 0.696 |
+| fresh epoch 1  | 4.076 | 3.074 | 1.206 | 1.960 | 0.853 |
+
+## 包错误（需蓝区处理）
+
+release `a6-hscb-six-stage-r1` 的 `a6-hscb-smoke.pyz` **宿主侧二进制为 AArch64**（native-runner、libhost_runtime.so），现场宿主为 x86_64。下载校验无误（sha256 `de4801968a4b9fba9b45b308cec9d11621f7a33976c8d37ba0ab0dbe128bffb4` 与 release 一致），自检第一步 `--describe-layout` 即失败：
+
+```
+Failed: [Errno 8] Exec format error: PosixPath('.../bin/native-runner')
+```
+
+错误回执（含蓝区原构建的 runtime sha256）：`/tmp/a6-hscb-smoke/hscb-4_z7f41a/feedback.json`。
+
+**黄区处置**：worktree detach 于 `114bb0942`（`/npu/machine/z00880344/a6-swa-port/src/a6-hscb-repo`），用仓内 `make_hscb_smoke.py` 本机重建执行包（宿主侧 x86_64，设备侧同 pto-isa pin），离线自检 `offline_pass` 后上卡执行如上。barm 现场树（`7606d6b1d` + 2 个未提交修复）未动。
+
+## 现场备注
+
+- GitHub release 的 CDN（objects.githubusercontent.com）被现场代理拦截，经 api.github.com 资产端点下载，逐字节 sha256 校验一致
+- 137 根分区已满（~100%），本次构建与结果均在 /npu 卷；pyz 原包与两份 feedback.json 已留档
 用本仓 `calendar-cntnotify` 的预编译包，在一张 54 AIC + 54 AIV 的 A6 上运行六段 MIX 链。它使用 `host_build_graph` 日历的 HSCB 后端。上次本方 B 首轮在约 10.4 秒后失败，108 个 worker 收到 107 个退场确认。这次用同一条链检查等待选路、终点和跨轮复用。A0 的六路结果已通过。[上次本方回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [本版实现和证据](comparison.md#own-hscb)
 
 1. 从下载页取 `a6-hscb-smoke.pyz`，放在黄区可写的工作目录。包内已有 Host、AICPU、AICore、dispatcher、native-runner、六段链 callable、输入和六份参考输出。[下载本轮执行包](https://github.com/HaoZhang1024/simpler-a6/releases/tag/a6-hscb-six-stage-r1)
