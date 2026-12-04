@@ -11,6 +11,10 @@
 
 #pragma once
 
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+#include "calendar_hscb.h"
+#endif
+
 inline __aicore__ uint32_t percounter_calendar_gm_add(__gm__ volatile uint32_t &word, uint32_t count) {
     return percounter_scalar_memory_result(ProfilePhase::AtomicFetchAdd, [&]() __aicore__ {
 #if defined(__CCE_AICORE__)
@@ -24,7 +28,7 @@ inline __aicore__ uint32_t percounter_calendar_gm_add(__gm__ volatile uint32_t &
 inline __aicore__ uint32_t percounter_calendar_read(__gm__ volatile uint32_t &word) {
     if constexpr (CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_ATOMIC)
         return percounter_calendar_gm_add(word, 0);
-    if constexpr (CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_LDDEV)
+    if constexpr (CALENDAR_COMPLETION_IN_GM)
         return percounter_gm_read(word);
     return percounter_soc_sram_read(word);
 }
@@ -296,9 +300,16 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
 ) {
     const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
     auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(command & ~CALENDAR_WAIT_TAG_MASK);
-    if (tag == CALENDAR_WAIT_NOTIFY)
+    if (tag == CALENDAR_WAIT_NOTIFY) {
+        if constexpr (CALENDAR_USE_HSCB) {
+            if ((target >> 32) != 0) {
+                percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, -1, target);
+                return CompletionPollState::FAILED;
+            }
+        }
         return (percounter_calendar_read(*counter) & CALENDAR_COUNT_MASK) >= target ? CompletionPollState::READY :
                                                                                       CompletionPollState::PENDING;
+    }
     const uint32_t task = static_cast<uint32_t>(target >> 32);
     const uint32_t bit_index = static_cast<uint8_t>(target >> 24);
     if (tag != CALENDAR_WAIT_DEFER || task >= cfg.task_count || bit_index < 24 || bit_index >= 32) {
@@ -317,8 +328,11 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
 
 inline __aicore__ bool percounter_calendar_wait_list(
     const LaneConfig &cfg, const __gm__ CalendarWait *waits, uint32_t count, uint64_t entry = 0,
-    uint64_t range_key = UINT64_MAX, uint32_t retry_cycles = 0
+    uint64_t range_key = UINT64_MAX, uint32_t retry_cycles = 0, bool range_exit = false
 ) {
+#if !defined(SIMPLER_PLATFORM_A6) || !defined(SIMPLER_A6_HSCB_COUNTERS)
+    (void)range_exit;
+#endif
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Fanin, entry);
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t command = waits[i].read_cmd;
@@ -327,6 +341,16 @@ inline __aicore__ bool percounter_calendar_wait_list(
         const uint64_t address = command & ~CALENDAR_WAIT_TAG_MASK;
         auto *notify = reinterpret_cast<__gm__ volatile uint32_t *>(address);
         if (tag == CALENDAR_WAIT_NOTIFY) {
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+            const auto group_plus_one = static_cast<uint32_t>(target >> 32);
+            if (group_plus_one != 0) {
+                if (!percounter_hscb_wait(
+                        cfg, address, group_plus_one - 1, static_cast<uint32_t>(target), entry, range_exit
+                    ))
+                    return false;
+                continue;
+            }
+#endif
             if (!percounter_calendar_wait(
                     cfg,
                     [&]() __aicore__ {
@@ -443,7 +467,7 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
     if (tag == CALENDAR_WAIT_FUSED_FANIN)
         return percounter_calendar_wait_fused_fanin(cfg, waits, address, target, begin, count, entry, retry_cycles);
     if (count > CALENDAR_FANIN_TASKS_PER_LANE || begin > target || count > target - begin ||
-        tag != CALENDAR_WAIT_NOTIFY) {
+        tag != CALENDAR_WAIT_NOTIFY || (CALENDAR_USE_HSCB && (target >> 32) != 0)) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
         return false;
     }
@@ -484,7 +508,7 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
 
 inline __aicore__ bool percounter_calendar_wait_range(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint32_t count,
-    uint64_t range_key = UINT64_MAX
+    uint64_t range_key = UINT64_MAX, bool range_exit = false
 ) {
     if (count == 0) return true;
     const auto *waits = percounter_calendar_table<CalendarWait>(image, bytes, offset, count);
@@ -492,7 +516,7 @@ inline __aicore__ bool percounter_calendar_wait_range(
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return false;
     }
-    if (!percounter_calendar_wait_list(cfg, waits, count, 0, range_key)) return false;
+    if (!percounter_calendar_wait_list(cfg, waits, count, 0, range_key, 0, range_exit)) return false;
     percounter_memory_barrier();
     return true;
 }
@@ -1164,6 +1188,13 @@ inline __aicore__ bool percounter_calendar_execute_range(
         bool deferred = false;
         const __gm__ volatile uint64_t &done_command = dispatch->done_add_cmd;
         const uint64_t done_add_cmd = done_command;
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+        const bool hscb_record = (done_add_cmd & CALENDAR_HSCB_RECORD_BIT) != 0;
+        if (hscb_record && (done_add_cmd >> 1) >= cfg.hscb_groups) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra->task_id, done_add_cmd);
+            return false;
+        }
+#endif
         const uint64_t entry = profile_tasks ? percounter_order_entry(extra->task_id, block, blocks) : 0;
         if constexpr (profile_compiled) {
             if (cfg.scalar != nullptr)
@@ -1227,7 +1258,14 @@ inline __aicore__ bool percounter_calendar_execute_range(
         bool credited = false;
         const auto publish_completion = [&]() __aicore__ {
             ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
-            percounter_calendar_add(done_add_cmd);
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+            if (hscb_record) {
+                percounter_hscb_record(cfg, static_cast<uint32_t>(done_add_cmd >> 1));
+            } else
+#endif
+            {
+                percounter_calendar_add(done_add_cmd);
+            }
             const uint64_t issued = percounter_task_event_clock(cfg);
             if (sink) percounter_calendar_add(extra->shell_add_cmd);
             percounter_record_task_event(
@@ -1304,7 +1342,9 @@ inline __aicore__ bool percounter_calendar_execute_range(
 
     {
         ProfileScope scope(cfg.scalar, ProfilePhase::RangeExit);
-        if (!percounter_calendar_wait_range(cfg, image, bytes, range.exit_wait_offset, range.exit_wait_count))
+        if (!percounter_calendar_wait_range(
+                cfg, image, bytes, range.exit_wait_offset, range.exit_wait_count, UINT64_MAX, true
+            ))
             return false;
         percounter_calendar_add(range.tail_add_cmd);
     }
@@ -1358,6 +1398,9 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+    if (!percounter_hscb_start(cfg, worker)) return;
+#endif
     for (uint32_t i = begin; i < end; ++i) {
         if (!percounter_calendar_execute_range(
                 cfg, image, bytes, ranges[i], sample_indices != nullptr ? sample_indices[i] : 0, i, worker

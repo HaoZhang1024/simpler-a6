@@ -101,6 +101,12 @@ a5_hbg_case(test_hbg_a6_calendar_handoff.cpp NO_OBJS
     INCLUDES ${A5_HBG_DIR}
     DEFINES __CPU_SIM SIMPLER_PLATFORM_A6=1)
 
+simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_hscb_handoff PRIVATE_WORKDIR
+    SOURCES test_hbg_a6_calendar_handoff.cpp
+    ARCH a5 RUNTIME host_build_graph TIMEOUT 20
+    INCLUDES ${A5_HBG_DIR}
+    DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_HSCB_COUNTERS=1)
+
 foreach(gm_load IN ITEMS 1 2)
     simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_gm_${gm_load} PRIVATE_WORKDIR
         SOURCES test_hbg_a6_calendar.cpp

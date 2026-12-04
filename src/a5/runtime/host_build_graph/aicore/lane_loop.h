@@ -68,6 +68,12 @@ struct LaneConfig {
     mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
     mutable bool peer_dmb_source_in_use{false};
     __gm__ volatile uint32_t *lifecycle_notify;
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+    mutable uint32_t hscb_groups{0};
+    mutable uint64_t hscb_timeout_cycles{0};
+    mutable uint64_t hscb_last_progress{0};
+    mutable uint64_t hscb_last_exit_poll{0};
+#endif
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
     uint64_t pmu_reg_base{0};

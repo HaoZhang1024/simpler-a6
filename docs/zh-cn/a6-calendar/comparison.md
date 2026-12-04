@@ -2,6 +2,21 @@
 
 12 月 2 日，A6 设备 0（Ascend960DT_966B7，54C+54V）在 `26cd74733` 上跑通 CntNotify 日历。六段 MIX 链的六路输出及 padding 全部通过，冻结 SWA 的 25 份参考每轮全部通过。这是只启用 SRAM DONE 的 A0 对照。正式 A 组还要在同一张 A6 上启用 A5 式的对端 DMB 提醒，再与 HSCB 比较。[黄区原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/c46a4feeabc64288e7d6478084927b893ba9d4e3/docs/zh-cn/a6-calendar/README.md#批次与环境)
 
+<a id="own-hscb"></a>
+
+## 本仓 A6 HSCB 日历
+
+目标是在同一张 A6 上测核间调度。先用六段 MIX 链验明前驱走 HSCB、后继收到通知且本轮正确退场，再测同排表的 AICore L0 和五处交接间隔。下表记录本仓版本，现场其他构建的时延仍归在各自批次。[黄区执行和回填](README.md#yellow-next)
+
+| 从前驱到退场 | 本版做法 | 可核对的证据 |
+| --- | --- | --- |
+| 业务 kernel 返回 | AIC、AIV 各有一个成员 kernel，每个成员写一条独占 cache line 的首个字并执行 `dsb(DSB_DDR)`。打包时分别声明 `on_return`，标记绑定到 kernel 的实际指令。Host 从当前 callable 取声明 | 自检比对注册 ID、指令字节、签名和两份声明。旧数字清单及带延迟完成的任务仍有 GM 路径。[成员 kernel](../../../tests/support/a6_calendar/full_wave_mix_member.cpp) · [实际注册入口](../../../src/common/platform/onboard/host/device_runner_base.cpp) |
+| Host 为每个核排表 | 六段共用 group 0。只要某个累计槽包含未声明同步完成的任务，或供分布式 fan-in 逐项查询，就给整槽分配 GM。HSCB 行清除会选到 GM 轮询的 `PACED_WAIT` | 两种后端分别编译 Host 测试。54 组 1C1V 的 HSCB 表里，434 个成员的执行位置与阈值一致、硬件等待行上的 paced 标志为零，worker 0 独占最终等待。[绑定代码](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [六段排表测试](../../../tests/ut/cpp/a5/runtime/host_build_graph/test_hbg_a6_calendar_handoff.cpp) |
+| AICore 之间传递完成 | 每次 launch 由 worker 0 在本次队列初始化组。前驱通过自己核的 HSCB 端口发 Record，后继向本组登记普通 Wait，并轮询**本核** SCB0 回执。等待中检查 EXIT、错误和超时 | 蓝区用 CANN 9.3.0 编译的 AICore ELF 含 `ST_HSCB.no_comp.b64` 和 `MOV Xn, IPC_SCB_0`。黄区每轮 L2 应出现五个 `hscb_wait_satisfied` 阈值。当前使用可超时的轮询，后续可单独测 WaitSpr。[核侧收发](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h) |
+| 最后一段通知 AICPU | worker 0 收到阈值 434 的硬件回执，再把 434 发布到本次运行分配的 GM 水位。AICPU 看见终点后进入原有发 EXIT、收 ACK 流程。每次启动重新清组和水位 | L2 写出 `hscb_terminal` 的实读值和 AICPU 的 `sinks_observed_cycles`。通过条件还包括 native-runner 正常返回与六份完整输出相符。[AICPU 监督](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h) · [L2 导出](../../../src/a5/runtime/host_build_graph/host/profiling.cpp) |
+
+本方旧 B 的回执止于 107/108 个退场确认。离线发现的首个潜在断点是 t2 的 54 个 AIV 等累计值 162；现场记录尚未给出停住的指令。这次分别记录前驱等待、终点实读和退出结果；失败时以当轮成功留下的最后一项为准。本仓新版的 A6 成功轮数及性能，按黄区的实际回填登记。[旧轮次分析](#own-wait-route)
+
 <a id="calendar-backends"></a>
 
 ## A5 日历及两种 A6 实现
@@ -135,7 +150,7 @@ AICPU 在正常完成或上游失败后都会发起退出，再逐 worker 收 AC
 
 按回执中的“前驱只发 HSCB Record”做离线可见性计算：若 paced-DEFER 仍读原计数，t0 和 t1 可产生 162 次贡献，最早缺数的是 t2 的 54 个 AIV。这说明仅修 peer 门控还可能漏掉一条软件等待路径。**t2 是该条件下的首个断点，现场没有 t2 停机 PC 或逐行执行记录。**
 
-候选在 barm 的 HSCB Host 模式跳过会生成 peer/paced 标志的选边步骤，保留原始依赖列表。用本仓 Host 源码以及回执给出的模式常量分别编译软件模式与硬件模式后，硬件模式 163 个软件轮询标志降为 0，软件模式逐行与原计划一致。434 个成员的放置、依赖描述符、DONE 命令、worker 0 唯一的终点等待和阈值 434 均一致。离线可见性模型推进到 434；这个检查未执行 HSCB 指令。[候选补丁](../../../tests/support/a6_calendar/barm-hscb-wait-list.patch)
+候选在 barm 的 HSCB Host 模式跳过会生成 peer/paced 标志的选边步骤，保留原始依赖列表。用本仓 Host 源码以及回执给出的模式常量分别编译软件模式与硬件模式后，硬件模式 163 个软件轮询标志降为 0，软件模式逐行与原计划一致。434 个成员的放置、依赖描述符、DONE 命令、worker 0 唯一的终点等待和阈值 434 均一致。离线可见性模型推进到 434；这个检查未执行 HSCB 指令。[候选补丁](https://github.com/HaoZhang1024/simpler-a6/blob/798594d69cf50d7a0243a332dcaf77e637018197/tests/support/a6_calendar/barm-hscb-wait-list.patch)
 
 **退场是另一条因果链。** 本仓由线程 0 做握手后初始化，运行时最后一个 AICPU 线程执行 `supervise()` 并发布 `shutdown_ready_`；其他线程看到它才发 EXIT 和回收 ACK。若现场沿用这段流程，且四条成功日志均属于该次执行，监督函数已经返回；只凭打印拓扑的线程号推断它还在监督循环里，与这段控制流不符。要区分提前发 EXIT 与 worker 0 自己卡住，最直接的代码证据是：barm 的 `percounter_task_published()` 具体凭什么判定 sink 完成、唯一的 range owner 何时发布它所读的值、`finish_shutdown_partition()` 在何处拿不到 ACK。若终点已被正确发布并观察到，单靠 t2 的等待选路无法解释最后的退场失败。[监督与退出顺序](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp#L359-L396) · [辅助线程等待](../../../src/a5/runtime/host_build_graph/aicpu/steps.cpp#L64-L80)
 

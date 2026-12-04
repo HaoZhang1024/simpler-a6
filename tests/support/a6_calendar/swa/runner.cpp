@@ -52,6 +52,14 @@ T read(std::istream &stream) {
     return value;
 }
 
+bool read_completion_on_return(std::istream &manifest) {
+    manifest >> std::ws;
+    // A legacy record's next field is a numeric function ID.
+    if (manifest.eof() || manifest.peek() != 'o') return false;
+    if (read<std::string>(manifest) != "on_return") throw std::runtime_error("Invalid kernel completion declaration");
+    return true;
+}
+
 // Host launch alignment only. Device dependencies and defer_wait remain owned
 // by the original kernels and production scheduler.
 // A timer sleep here becomes device-side peer wait for the earlier rank.
@@ -146,7 +154,7 @@ int run(int argc, char **argv) {
                 if (j) std::cout << ',';
                 std::cout << static_cast<int>(child.sig(j));
             }
-            std::cout << ']';
+            std::cout << "],\"completes_on_return\":" << (child.completes_on_return() ? "true" : "false");
             if (describe_layout) {
                 const auto offset =
                     reinterpret_cast<const uint8_t *>(&child) - binary.data() + CoreCallable::binary_data_offset();
@@ -176,11 +184,19 @@ int run(int argc, char **argv) {
             const auto directions = signature();
             std::string path;
             if (!(manifest >> std::quoted(path))) throw std::runtime_error("Missing cached kernel path");
+            const bool on_return = read_completion_on_return(manifest);
             const auto binary = read_binary(path);
             auto child =
                 make_callable<CORE_MAX_TENSOR_ARGS>(directions.data(), directions.size(), binary.data(), binary.size());
+            if (on_return) {
+                auto *kernel = reinterpret_cast<CoreCallable *>(child.data());
+                if (kernel->binary_size() == 0) throw std::runtime_error("Empty kernel with completion declaration");
+                kernel->declare_completion_on_return();
+            }
             children.push_back(std::move(child));
         }
+        if (!(manifest >> std::ws).eof() || manifest.bad())
+            throw std::runtime_error("Unexpected trailing fields in kernel assembly manifest");
         const auto orchestration = read_binary(argv[3]);
         const auto packed = make_chip_callable(
             entry_signature.data(), entry_signature.size(), "aicpu_orchestration_entry", orchestration.data(),

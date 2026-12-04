@@ -1,21 +1,35 @@
 # A6 日历调度 · 黄区交接
 
-## 最新回填区
-
-**本任务以我们自己的 barm `host_build_graph_hscb` 跑通为验收。** 当前 B 臂首轮没有完成；A0 读开写关已经通过六路输出和 padding。黄区本轮待执行项为 0，保留 `7606d6b1d`、两处现场改动和原环境。蓝区已准备仅改 Host 等待选路的候选，在 CPU 上核对了 434 行。barm 的 A6 放行、终点与退出仍待证实。[本方 run2 原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [自己的排表实验](comparison.md#own-wait-route)
-
-| 项目 | 本次状态 | 若现有材料中已记录，可补入此处 |
-| --- | --- | --- |
-| A · SRAM DONE 加对端提醒 | A0 读开写关已通过。正式 A 的 AIV 写端点仍待蓝区确认 | 平台支持的发送接口及访问方向 |
-| B · barm HBG-HSCB | 进程首轮、peer 行为零、wait 描述符的六个阈值正确。10.4 s 后同步失败，107/108 个 worker 有退场确认 | 同一次运行实际的队列身份、add 命令对应的槽，以及末端 434 的发布和 supervisor 首个执行结果。优先复用旧资料或源码片段 |
-
 <a id="yellow-next"></a>
 
-## 本轮处置
+## 黄区本轮执行
 
-- 现场的两处改动保留在原树。旧版 runner 配套的六段链清单使用其原生数字格式；010 的 runner 会把 `on_return` 写进 callable 的同步返回声明，010 须配套该版本生成的包。HSCB 构建单独关闭 peer hints，SRAM 读开写关仍沿用原配置。
-- 六段链 bundle、runner、两臂库和设备识别程序都已准备好。SRAM 的六路正确性来自 `run_full_wave`；本次 native-runner 冒烟因前一作业失败尚未执行。现场可直接保留两个结果各自的状态。
-- 蓝区先处理已在本仓生成表中定位的等待选路问题，再核对 barm 观察终点水位与发 EXIT 的顺序。候选只针对 barm 定义了 `PLATFORM_CALENDAR_HSCB_COUNTERS` 的 Host 构建，尚未在黄区实际构建树或 A6 上验证。本轮没有上卡或下载任务。[Host 候选](../../../tests/support/a6_calendar/barm-hscb-wait-list.patch)
+用本仓 `calendar-cntnotify` 的预编译包，在一张 54 AIC + 54 AIV 的 A6 上运行六段 MIX 链。它使用 `host_build_graph` 日历的 HSCB 后端。上次本方 B 首轮在约 10.4 秒后失败，108 个 worker 收到 107 个退场确认。这次用同一条链检查等待选路、终点和跨轮复用。A0 的六路结果已通过。[上次本方回执](https://github.com/HaoZhang1024/simpler-a6/blob/b658004acd9717c55cbc045cde3f997072e9078e/docs/zh-cn/a6-calendar/README.md#最新回填区) · [本版实现和证据](comparison.md#own-hscb)
+
+1. 从下载页取 `a6-hscb-smoke.pyz`，放在黄区可写的工作目录。包内已有 Host、AICPU、AICore、dispatcher、native-runner、六段链 callable、输入和六份参考输出。[下载本轮执行包](https://github.com/HaoZhang1024/simpler-a6/releases/tag/a6-hscb-six-stage-r1)
+2. 在已分配 Ascend960 的终端，沿用现场 CANN 9.3.0 和系统 Python 3.11。分卡入口提供 `TASK_DEVICE`。执行包会申请或复用 `/tmp/a6-device.lock`，识别实卡型号，在当前目录新建结果目录。
+
+   ```bash
+   python3 ./a6-hscb-smoke.pyz
+   ```
+
+3. 包在一个进程里连续跑两轮 L2，再开一个进程跑一轮 L2。每轮逐字节核对六路输出及 padding，查 434 个 kernel、五次阶段交接的实际组号和累计阈值，并读回终点 GM 水位。首个失败会结束这批测试，输出保留在现场。程序最后打印 `feedback.json` 的路径。
+
+## 最新回填区
+
+| 回填项 | 本轮结果 |
+| --- | --- |
+| 本方 B，A6 实卡 | 待执行。粘贴程序打印的 `a6_pass` 或 `failed`、设备型号及包的 `revision` |
+| 通过时 | 粘贴三轮的 `members`、`waits`、`terminal`、`aicpu_observed_sink`。每轮应为 54 / 108 / 54 / 108 / 2 / 108，group 0 的五个阈值为 54 / 162 / 216 / 324 / 326，最后 `target=observed=434` |
+| 失败时 | 粘贴 `error`、`runs` 中最后一轮的状态及 `log_lines`。若已有一轮 L2 通过，保留该轮结果。原始日志和泳道继续留在黄区 |
+
+这批确认我们自己的日历能否在 A6 完成并正常退出。拿到三轮实卡回填后，再在同卡、同排表下比较调度间隔及 L0。
+
+蓝区用固定版本 Simpler 和 `build/pto-isa`、AArch64 Linux 与 CANN 9.3.0 生成执行包。以下命令在仓库根目录的项目 Python 环境执行；生成过程会重新装配 callable，并用 native-runner 读取打包后的两个 kernel 核对指令与声明。
+
+```bash
+PYTHONPATH="$PWD/python:$PWD" python3 tests/support/a6_calendar/make_hscb_smoke.py build/a6-hscb-smoke.pyz
+```
 
 ## 已验证的现场版本
 
@@ -28,7 +42,7 @@
 
 AICPU 能读目标窗口和 AIC 能读自己的 IPC0，分别覆盖两个读端。HAL 给出的是指定目标进程的虚拟地址，本仓对寄存器窗指定 CP1。现有资料与实测支持“该 AIV 标量写路径在此环境不可用”；其他物理接口的能力仍需平台依据。HSCB 的核间通知已有实测。后续发送接口的确认与改动归蓝区。[HAL 地址约定](https://gitcode.com/cann/driver/blob/master/pkg_inc/ascend_hal_base.h) · [数据与对照范围](comparison.md#field-barm)
 
-## 复用环境与补丁
+## 历史批次的构建与环境
 
 - **现场工作目录。** 继续使用 barm 现有 checkout、CANN 9.3.0（1022）和已激活的 Simpler Python 3.11 环境。Python 包和本地 `_task_interface` 从 barm 取，解释器可以沿用已验证的 venv。现场已用 `build/pybind` 构建绑定。
 - **已有产物。** 现场 CntNotify 在 `build/lib/a6/onboard/host_build_graph`，barm 的 `--calendar-hscb` 产物目录名是 `host_build_graph-hscb`。工具可以直接接收包含三个 runtime 文件的目录；沿用原 runner 接受的 runtime 名，在本次输出目录临时对应到原库，原库继续留在现场构建位置。

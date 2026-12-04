@@ -52,6 +52,8 @@ const char *task_event_name(PercounterTaskEventKind kind) {
     switch (kind) {
     case PercounterTaskEventKind::RowBegin:
         return "row_begin";
+    case PercounterTaskEventKind::HscbWaitSatisfied:
+        return "hscb_wait_satisfied";
     case PercounterTaskEventKind::InputsReady:
         return "inputs_ready";
     case PercounterTaskEventKind::MixReleaseObserved:
@@ -172,6 +174,8 @@ bool export_profile(const ProfileOwner &owner) {
             if (event.previous_poll_delta != UINT32_MAX)
                 task_events << ",\"previous_poll_cycles\":" << (event.cycles - event.previous_poll_delta);
         }
+        if (event.kind == PercounterTaskEventKind::HscbWaitSatisfied)
+            task_events << ",\"group\":" << (event.detail >> 32) << ",\"threshold\":" << uint32_t(event.detail);
         if (event.kind == PercounterTaskEventKind::PeerWaitBegin) task_events << ",\"input_count\":" << event.detail;
         if (event.kind == PercounterTaskEventKind::PeerWriteBegin ||
             event.kind == PercounterTaskEventKind::PeerPublished ||
@@ -370,6 +374,28 @@ bool export_profile(const ProfileOwner &owner) {
     };
     emit_task_ids("folded_task_ids", owner.folded_task_indices);
     emit_task_ids("inline_completed_task_ids", owner.inline_completed_task_indices);
+    if constexpr (CALENDAR_USE_HSCB) {
+        const auto control = read_records<PercounterControl>(owner, layout.control_offset, 1).front();
+        const auto sinks = read_records<uint64_t>(owner, layout.sinks_offset, control.sink_count);
+        const auto base = reinterpret_cast<uint64_t>(owner.device);
+        task_events << ",\"hscb_group_count\":" << control.hscb_group_count << ",\"hscb_terminal\":[";
+        bool first = true;
+        for (const auto task : sinks) {
+            if (task >= layout.task_count) throw std::runtime_error("invalid HSCB sink task");
+            const auto offset = layout.counters_offset + task * sizeof(PercounterCounter);
+            const auto counter = read_records<PercounterCounter>(owner, offset, 1).front();
+            if (counter.hscb_group_plus_one == 0) continue;
+            const auto address = counter.completion_notify_address;
+            if (address < base || address % alignof(CalendarGmCounter) != 0)
+                throw std::runtime_error("invalid HSCB sink watermark address");
+            const auto observed = read_records<uint32_t>(owner, address - base, 1).front();
+            if (!first) task_events << ',';
+            first = false;
+            task_events << "{\"task_id\":" << task << ",\"group\":" << counter.hscb_group_plus_one - 1
+                        << ",\"target\":" << counter.completion_notify_target << ",\"observed\":" << observed << '}';
+        }
+        task_events << ']';
+    }
     task_events << '}';
     const auto aicpu =
         read_records<PercounterAicpuTiming>(owner, layout.aicpu_profile_offset, PLATFORM_MAX_AICPU_THREADS);

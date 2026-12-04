@@ -24,7 +24,7 @@ from .runtime_compiler import RuntimeCompiler
 logger = logging.getLogger(__name__)
 
 _GIT_COMMIT_FILE = ".git_commit"
-A6_COMPLETION_BACKENDS = ("cntnotify", "gm-lddev", "gm-atomic")
+A6_COMPLETION_BACKENDS = ("cntnotify", "gm-lddev", "gm-atomic", "hscb")
 _DEFAULT_PROFILING_CONFIG = {
     "SIMPLER_DFX": "1",
     "SIMPLER_ORCH_PROFILING": "0",

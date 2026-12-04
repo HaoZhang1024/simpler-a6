@@ -117,6 +117,20 @@ chip_callable_input_cache_proofs(const ChipCallable *callable, uint32_t length) 
     return proofs;
 }
 
+// Use the validated function domain and the same last-child rule as the dispatch tables.
+inline std::vector<uint8_t> chip_callable_synchronous_kernels(const ChipCallable *callable, uint32_t length) {
+    std::vector<uint8_t> declarations;
+    for (int32_t i = 0; i < callable->child_count(); ++i) {
+        const bool completes = callable->child(i).completes_on_return();
+        if (declarations.empty()) {
+            if (!completes) continue;
+            declarations.resize(length);
+        }
+        declarations[callable->child_func_id(i)] = completes;
+    }
+    return declarations;
+}
+
 /**
  * Fill the two func_id-indexed views of `callable` from `scratch`, a byte copy
  * of it whose children's resolved_addr_ already hold the address the dispatch
