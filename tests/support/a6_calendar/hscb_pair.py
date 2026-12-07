@@ -53,7 +53,7 @@ def capture_round(path, runtime):
             "hscb_samples": [dict(e) for e in (hscb[:2] + hscb[-2:] if len(hscb) > 4 else hscb)]}
 
 
-def l0_samples(rank, warmup, rounds):
+def wall_spans(rank, warmup, rounds):
     # This repository's parser can run as a standalone tool without installing the runtime.
     sys.path.insert(0, str(REPO / "simpler_setup/tools"))
     try:
@@ -70,10 +70,17 @@ def l0_samples(rank, warmup, rounds):
             continue
         if len(wall) != 1 or len(device) != 1 or not 0 < wall[0].dur <= device[0].dur:
             raise ValueError(f"Missing or inconsistent timing pair in {rank}, invocation {invocation.inv}")
-        samples.append({"inv": invocation.inv, "aicore_us": wall[0].dur / 1000, "device_us": device[0].dur / 1000})
+        samples.append((invocation, wall[0], device[0]))
     if len(samples) != warmup + rounds:
         raise ValueError(f"Expected {warmup + rounds} L0 timing pairs under {rank}, got {len(samples)}")
     return samples[warmup:]
+
+
+def l0_samples(rank, warmup, rounds):
+    return [
+        {"inv": invocation.inv, "aicore_us": core.dur / 1000, "device_us": device.dur / 1000}
+        for invocation, core, device in wall_spans(rank, warmup, rounds)
+    ]
 
 
 def compare(args, report, save):

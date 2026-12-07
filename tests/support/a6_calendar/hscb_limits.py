@@ -11,6 +11,7 @@
 
 import argparse
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -650,7 +651,16 @@ def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS):
     phase.mkdir(parents=True, exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix=f"attempt-{time.time_ns()}-", dir=phase))
     feedback = attempt / "feedback.json"
-    report = {"status": "checking", "pass": name, "warmup": warmup, "rounds": rounds}
+    report = {
+        "status": "checking",
+        "pass": name,
+        "warmup": warmup,
+        "rounds": rounds,
+        "log_environment": {
+            key: os.environ.get(key)
+            for key in ("ASCEND_GLOBAL_LOG_LEVEL", "ASCEND_MODULE_LOG_LEVEL", "ASCEND_SLOG_PRINT_TO_STDOUT")
+        },
+    }
     _write_json(feedback, report)
     try:
         report["build"] = _read_prepared(package)

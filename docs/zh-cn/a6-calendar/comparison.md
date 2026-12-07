@@ -2,6 +2,26 @@
 
 本轮指标是每个平台的实测 AICore 窗口与本平台调度模型之间的差值。A5 与 A6 的核数、MIX 配比和每个业务核的时长各自进入模型。A6 上某个 kernel 本身执行得快或慢，会直接改变它自己的零间隔参考。要评价调度，优先看同平台的差值，再用 L2 找到时间花在等后继、等核还是同一波各核起跑错开。[黄区本轮执行与回填](README.md)
 
+## 12 月 7 日 · 本仓 A6 实测
+
+黄区在 Ascend960DT_966B7 设备 0、54 AIC + 54 AIV、CANN 9.3.0（1022）上运行 `f377a7cd1`。七例共 21 趟，L0、L2、冷进程排表均完成，数值校验通过。六段链的 10 轮都观察到五个 HSCB 等待阈值和 434/434 终点。其余六例都观察到 HSCB 等待，图内各边按实际绑定执行。[本批原始回填及均值/P50](https://github.com/HaoZhang1024/simpler-a6/blob/3b07beb6a9010766ee51d7fc83622b3db01e3ff1/docs/zh-cn/a6-calendar/README.md)
+
+| 用例 | AICore L0 均值 µs | Device L0 均值 µs | 窗口外均值 µs | 窗口外占 Device |
+| ---- | ----------------: | ----------------: | ------------: | --------------: |
+| 六段 MIX 链 | 9.974 | 527.825 | 517.851 | 98.1% |
+| 均衡菱形 | 4.245 | 493.153 | 488.908 | 99.1% |
+| Engram | 126.475 | 569.804 | 443.329 | 77.8% |
+| SWA | 210.937 | 720.194 | 509.257 | 70.7% |
+| C2A full | 358.373 | 811.720 | 453.347 | 55.9% |
+| C1A reindex | 359.888 | 835.990 | 476.102 | 57.0% |
+| C1A reuse | 319.597 | 798.179 | 478.582 | 60.0% |
+
+窗口外取同一批正式轮的 `Device − AICore`。四成员菱形的核窗口只有 4.245 µs，645 成员 SWA 的核窗口是 210.937 µs，两者的窗口外用时分别为 488.908 和 509.257 µs。六段链单轮 Device 在约 428–588 µs 间波动。这组数据支持优先查每次调用共用的启动、退场和日志路径，精确的头尾分摊由同一轮时间戳确认。
+
+格点模型已给出六段链、菱形、Engram 的零间隔最优值 3.840、1.740、122.460 µs，固定 1 µs 排表分别为 8.840、3.740、127.140 µs。SWA、C2A full 和两种 C1A 的首次离线复算停在依赖边端点解析，七例的板上计时和数值校验仍可使用。新的离线分析会核对原始计划的 ALLOCATE、回放映射及运行时的内联完成记录，再重算这四例。[格点实现](../../../tests/support/a6_calendar/grid_bounds.py) · [黄区离线命令](README.md)
+
+同一六段链，冷进程 Host 候选的零间隔 / 1 µs 最小值为 5.651 / 10.651 µs，L0 相对后者低 6.36%。用五处固定交接的 L2 格点模型 8.840 µs，则高 12.83%。两项的输入分别来自冷进程训练和正式 L2 轮，百分比需连同模型名称一起引用。
+
 ## A5 七个用例的已发布结果
 
 下表取已合入 #3410 的完整七例，单位 µs。候选版本 `2c0936687`，对照版本 `4c67d11c1`。每例同卡按 A/B/B/A 运行，每段预热 2 轮、正式 5 轮，共 10 个候选 L0 样本。每例另有 5 轮候选 L2，用来复算模型。表中 35 个零间隔样本均在 100 ns 格点上证明最优。[七例原表与采样说明](https://github.com/hw-native-sys/simpler/pull/3410)
@@ -18,21 +38,44 @@
 
 以 SWA 为例，134.697 − 125.240 = 9.457 µs。表中百分比按 `100 × (L0 均值 / 固定 1 µs 模型均值 − 1)` 计算。C1A reindex 的负数表示它实际跑得比“每次交接固定花 1 µs”这个假设更快。假设成本改变，百分比也会改变。[格点测量方法](https://github.com/hw-native-sys/simpler/blob/292e3d1532fcf2ed67e111f80f289619375b7460/tests/fdwic/dsv41_scheduler/RESULTS.md)
 
-## 近期六段链 · 011 批次
+## 六段链 · A5、A6 011 与本仓 A6
 
-011 有更新的六段链数据，实验采用不同版本的业务成员和 runtime，按批次单列。A5 主线 `cb472b262` 与合并版 `a9974243f` 同卡交错测试，两者的零间隔模型均为 3.680 µs。下表 A5 取合并版，A6 取 011 已发表的 HSCB 版本 `ec1aefde9`。本仓重基后的 A6 是第三列，收到新回填再更新。[011 实测、轮数及计算脚本](https://github.com/mihudaner/simpler-a6/blob/920161d800b819f6861a4112c4fa5a5cd78d1661/tests/fdwic/a6_dsv41_scheduler/results/011-calendar-main-merge-hscb/README.zh-CN.md)
+A5 011 取同卡交错测量的合并版 `a9974243f`。A6 011 取 `ec1aefde9` 的实测。本仓取 `f377a7cd1`。两个 A6 批次都是设备 0、54C + 54V 的六段链，各预热 1 轮，L0、L2 各正式 10 轮。[011 原表和十轮逐边记录](https://github.com/mihudaner/simpler-a6/blob/920161d800b819f6861a4112c4fa5a5cd78d1661/tests/fdwic/a6_dsv41_scheduler/results/011-calendar-main-merge-hscb/README.zh-CN.md) · [本仓回填](https://github.com/HaoZhang1024/simpler-a6/blob/3b07beb6a9010766ee51d7fc83622b3db01e3ff1/docs/zh-cn/a6-calendar/README.md)
 
-| 指标，µs | A5 · 011 | A6 HSCB · 011 参考 | 本仓 A6 HSCB · 本轮 |
-| -------- | -------: | -----------------: | ------------------- |
-| 物理核，每轮成员数 | 32C + 64V，386 | 54C + 54V，434 | 54C + 54V，预期 434 |
-| AICore L0 均值 | 11.070 | 8.329 | 待测 |
-| Device L0 均值 | 60.539 | 148.470 | 待测 |
-| L2 业务核窗口均值 / P50 | 11.936 / 11.988 | 9.886 / 9.900 | 待测 |
-| 逐段零间隔 / 加五次 1 µs，均值 | 3.680 / 8.680 | 3.020 / 8.020 | 待测 |
-| 同一段内成员错峰之和，均值 | 4.685 | 4.088 | 待测 |
-| 五次段间空白之和，均值 | 3.283 | 2.521 | 待测 |
+| 指标，µs | A5 · 011 | A6 · 011 | 本仓 A6 |
+| -------- | -------: | -------: | ------: |
+| 核配置，每轮成员数 | 32C + 64V，386 | 54C + 54V，434 | 54C + 54V，434 |
+| AICore L0 均值 | 11.070 | 8.329 | 9.974 |
+| Device L0 均值 | 60.539 | 148.470 | 527.825 |
+| Device 减 AICore，均值 | 49.469 | 140.141 | 517.851 |
+| L2 业务核窗口均值 / P50 | 11.936 / 11.988 | 9.886 / 9.900 | 12.499 / 12.494 |
+| 逐段零间隔 / 加五次 1 µs，均值 | 3.680 / 8.680 | 3.020 / 8.020 | 3.840 / 8.840 |
+| 段内错峰之和，均值 | 4.685 | 4.088 | 3.775 |
+| 五次段间空白之和，均值 | 3.283 | 2.521 | 4.571 |
 
-011 的 A6 上，六段链的业务核窗口比 A5 短，Device 总时延更长。用 A6 自己的 L2 来拆，9.886 µs 由四部分组成：逐段零间隔 3.020、向下取整的余量约 0.257、段内错峰 4.088、五处段间空白 2.521 µs。新分支优先看这后两项，再结合每处交接的首个、P50、P95 后继定位。Device wall 另列，避免把生命周期和退出时间算进核间调度。[011 逐段算法](https://github.com/mihudaner/simpler-a6/blob/920161d800b819f6861a4112c4fa5a5cd78d1661/tests/fdwic/a6_dsv41_scheduler/results/011-calendar-main-merge-hscb/handoff.py)
+相对 A6 011，Device 增加 379.355 µs，其中核窗口增加 1.645 µs，窗口外增加 **377.710 µs，占增量的 99.6%**。Device 总量为 011 的 3.56 倍，窗口外为 3.70 倍。相对 A5 011，核窗口短 1.096 µs，窗口外却多 468.382 µs。此前本仓的 CntNotify 版本也出现过约 504 µs 的窗口外耗时。[早期同平台测量](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/comparison.md)
+
+### Device L0 先查哪里
+
+板端在 AICPU 进入 `aicpu_execute` 前开始记 RunWall，返回时结束，Host 合并各参与线程，取最早开始到最晚结束。外层入口门控先于这个计时，Host 图构建、排队和板外构建也各有边界。AICore 窗口从第一个业务核开始算到最后一个业务核返回，已包含中间的调度等待。两者各用自己的计数器算时长。[板端 RunWall 起止](../../../src/a5/platform/onboard/aicpu/kernel.cpp) · [Host 合并和换算](../../../src/common/platform/onboard/host/device_runner_base.cpp)
+
+目前能从代码核实的一项测试条件差异是日志阈值。011 的 native-runner 为 `TIMING`，本批 L0 为 `INFO`。在未设置 `ASCEND_GLOBAL_LOG_LEVEL` 时，Host 初始化分别向 CANN 请求 WARNING 和 INFO。AICPU 入口、初始化、监督和退场路径中存在 INFO 调用，其中一部分位于 RunWall 内。现场原批的有效模块日志开关、各段占多少微秒仍待验证。[011 runner](https://github.com/mihudaner/simpler-a6/blob/ec1aefde98c4371c6ba9b7aa16c57a4a73ddbefe/tests/fdwic/dsv41_scheduler/production/runner.cpp#L298) · [本批 runner](../../../tests/support/a6_calendar/swa/runner.cpp#L299) · [CANN 级别映射](../../../src/common/log/include/common/log_level.h) · [环境变量优先级](../../../src/common/log/host_log.cpp) · [AICPU 入口与退场](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp)
+
+两版还有一项与头尾直接相关的实现差异。011 从 GM 取本轮 START/EXIT 字，AICPU 发布后刷出对应 cache line。本仓为 START/EXIT 取得一个硬件 CntNotify 槽。二者的业务依赖均可走 HSCB。如果日志对照后窗口外差距仍大，就按 L2 分段核对 START 发布前的核握手，以及观察终点后的 EXIT/ACK。当前结果只量到了整体差值。[011 GM 生命周期槽](https://github.com/mihudaner/simpler-a6/blob/ec1aefde98c4371c6ba9b7aa16c57a4a73ddbefe/src/a5/runtime/host_build_graph/host/state.h#L489-L508) · [本仓生命周期槽](../../../src/a5/runtime/host_build_graph/host/state.h#L501) · [AICPU 启停](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp#L263)
+
+板端 Host 已支持发出非零的 `device_wall.<phase>`。本批回填观察到 L0 只有总窗口，HBG 日历另在 L2 保存 AICPU 发布 START、观察终点的绝对计数。因此先配对同轮的 L2 RunWall 与这两个 AICPU 打点，拆成「发布 START 之前」「发布 START 到观察终点」「观察终点之后」。L0 保留独立实测。这样可以先查看现有日志，再决定针对哪段做改动。[板端 Host 输出](../../../src/common/platform/onboard/host/c_api_shared.cpp#L1399) · [L2 生命周期字段](../../../src/a5/runtime/host_build_graph/host/profiling.cpp#L416) · [离线提取](../../../tests/support/a6_calendar/device_wall.py)
+
+### 核窗口内慢在哪些交接
+
+与 A6 011 相比，本仓 L2 核窗口多 2.613 µs。逐段零间隔多 0.820 µs，100 ns 取整余量约多 0.056 µs，段内错峰少 0.313 µs，五次段间空白合计多 2.050 µs。两份**源码**的 PTO-ISA pin 均为 `01439aa71`。011 的执行说明允许复用 010 的 callable，核实业务二进制是否相同需要该次实际加载的 callable 记录。等待实现也有差异，011 等硬件 WaitSpr，本仓检查本核 SCB0。单独量这项差异需要固定其余条件。[011 PTO-ISA pin](https://github.com/mihudaner/simpler-a6/blob/ec1aefde98c4371c6ba9b7aa16c57a4a73ddbefe/pto_isa.pin) · [本仓 pin](../../../pto_isa.pin) · [本仓 HSCB 等待](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h)
+
+| L2 段间空白，均值 µs | t0→t1 | t1→t2 | t2→t3 | t3→t4 | t4→t5 |
+| -------------------- | ----: | ----: | ----: | ----: | ----: |
+| A6 011，原表十轮重新取均值 | 0.567 | 0.547 | 0.422 | 0.593 | 0.394 |
+| 本仓 A6 | 1.127 | 1.219 | 0.523 | 1.247 | 0.454 |
+| 本仓减 011，按原精度 | +0.560 | +0.672 | +0.101 | +0.654 | +0.060 |
+
+t1→t2、t3→t4、t0→t1 三处合计约 1.89 µs，占新增段间空白的 92%。表中采用「前段最后一次业务核返回 → 后段最早入核」，原表另有从 runtime `finish_cycles` 到后继的首核/P50/P95；两种起点适合回答不同问题。[011 逐边测量定义](https://github.com/mihudaner/simpler-a6/blob/920161d800b819f6861a4112c4fa5a5cd78d1661/tests/fdwic/a6_dsv41_scheduler/results/011-calendar-main-merge-hscb/README.zh-CN.md)
 
 ## 三种模型各自回答什么
 

@@ -200,6 +200,23 @@ class HscbSuiteReportTest(unittest.TestCase):
             for i in range(5):
                 self.assertIn(f"| t{i}->t{i + 1} |", text)
 
+    def test_unresolved_endpoint_feedback_identifies_real_round_and_edge(self):
+        detail = grid_result(Path("swa"), 3)
+        detail["samples"][0].update(
+            run=2,
+            unattributed_dependencies={
+                "task_id_count": 1,
+                "task_ids": ["401"],
+                "incident_edge_count": 1,
+                "incident_edges": [{"pred": "401", "succ": "402", "source": "creator"}],
+            },
+        )
+        row = {"case": "swa", "grid": suite.summarize_grid(detail)}
+        self.assertIn(
+            "swa run 2: 1 unresolved task IDs, 1 incident edges. Sample: 401→402 (creator).",
+            suite.grid_lines([row])[-1],
+        )
+
     def test_solver_unavailable_keeps_the_fixed_model(self):
         detail = grid_result(Path("swa"), 3)
         detail.pop("zero_gap_lower_ticks_time_us")

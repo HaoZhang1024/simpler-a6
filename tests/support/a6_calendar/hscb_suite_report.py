@@ -179,6 +179,14 @@ def summarize_grid(detail):
         "zero_bounded_rounds": bounded,
         "zero_statuses": dict(Counter(row["status"] for row in zero)),
         "l0_mean_vs_fixed_1us_percent": detail.get("L0_signed_percent_of_mean_fixed_worker_1us"),
+        "unattributed_example": next(
+            (
+                {"run": row["run"], **row["unattributed_dependencies"]}
+                for row in rounds
+                if "unattributed_dependencies" in row
+            ),
+            None,
+        ),
     }
 
 
@@ -409,6 +417,17 @@ def grid_lines(cases):
             )
         else:
             lines.append(f"| {case['case']} | {MISSING} | {MISSING} | {MISSING} | {MISSING} | unavailable |")
+    for case in cases:
+        sample = case.get("grid", {}).get("unattributed_example")
+        if sample:
+            edges = ", ".join(f"{e['pred']}→{e['succ']} ({e['source']})" for e in sample["incident_edges"])
+            lines.extend(
+                [
+                    "",
+                    f"{case['case']} run {sample['run']}: {sample['task_id_count']} unresolved task IDs, "
+                    f"{sample['incident_edge_count']} incident edges. Sample: {edges}.",
+                ]
+            )
     return lines
 
 

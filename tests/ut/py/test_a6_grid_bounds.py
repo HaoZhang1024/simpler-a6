@@ -20,6 +20,7 @@ sys.path[:0] = [str(here), str(here.parents[1] / "support/a6_calendar")]
 try:
     import grid_bounds as grid
     import hscb_limits as limits
+    from model_cases import prepare as model_cases
     from test_a6_hscb_limits import write_pass
 finally:
     del sys.path[:2]
@@ -55,6 +56,57 @@ def shared_workers(sync):
             1: [unit(1, 0, 1, 10200, 10), unit(1, 1, 0, 10200, 10)],
         },
     }
+
+
+def frozen_round(folder, name, allocation_ids):
+    lock = model_cases.swa.read_json(model_cases.HERE / "sources.json")
+    _, source_tasks, converted, _, _ = model_cases.expected_case(name, lock, folder / "bundle")
+    # The archived source IDs are deliberately different from the runtime IDs.
+    runtime = {source: 100 + i for i, source in enumerate(sorted(set(source_tasks) | set(allocation_ids)))}
+    (folder / "source-task-map.txt").write_text(
+        "".join(f"{source} {task}\n" for source, task in runtime.items()), encoding="utf-8"
+    )
+    stages, timings, graph = [], [], []
+    for source, (blocks, kernels) in converted.items():
+        task = runtime[source]
+        graph.append({"task_id": str(task), "block_num": blocks, "kernel_ids": kernels})
+        active = [lane for lane, kernel in enumerate(kernels) if kernel >= 0]
+        if not active:
+            continue
+        stages.append({"source_task_id": source, "block_num": blocks, "kernel_ids": kernels, "sync_start": False})
+        for block in range(blocks):
+            start = task * 10_000 + 200 * (block // 54)
+            for lane in active:
+                worker = block % 54 + (54 if lane else 0)
+                timings.append([worker, task, 0, start, start + 100, 0, 1, block, blocks])
+    raw = {
+        "aicore_tasks": timings,
+        "metadata": {"core_types": ["aic"] * 54 + ["aiv"] * 54, "clock_freq_hz": 1_000_000_000},
+        "calendar_task_events": {"inline_completed_task_ids": [runtime[source] for source in allocation_ids]},
+    }
+    case = {
+        "case": name,
+        "source": {"tasks": len(source_tasks), "task_ids": list(source_tasks), "stages": stages},
+    }
+    path = folder / "chip_swimlane_records.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return path, case, graph, runtime
+
+
+FROZEN_ALLOCATIONS = {
+    "swa": [10, 11, 13, 14, 15, 21, 23, 25, 28, 29, 31, 32],
+    "c2a_full": [140, 141, 143, 144, 145, 152, 153, 161, 163, 164, 167, 170, 172, 175, 176, 178, 179],
+    "c1a_reindex": [1576, 1577, 1579, 1580, 1581, 1590, 1591, 1592, 1593, 1595, 1598, 1600, 1603, 1604, 1606, 1607],
+    "c1a_reuse": [1390, 1391, 1393, 1394, 1395, 1401, 1404, 1406, 1409, 1410, 1412, 1413],
+}
+
+
+def write_dependencies(folder, tasks, edges):
+    payload = {
+        "tasks": tasks,
+        "edges": [{"pred": str(pred), "succ": str(succ), "source": kind} for pred, succ, kind in edges],
+    }
+    (folder / "deps.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 class GridBoundsTest(unittest.TestCase):
@@ -131,6 +183,79 @@ class GridBoundsTest(unittest.TestCase):
         self.assertEqual(result["samples"][1]["fixed_worker_1us"]["ticks"], 56)
         self.assertNotIn("fixed_worker_1us_ticks_time_us", result)
         self.assertFalse(result["zero_gap_all_optimal"])
+
+    def test_frozen_cases_preserve_real_edges_and_resolve_edge_only_allocations(self):
+        for name, allocations in FROZEN_ALLOCATIONS.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                path, case, graph, runtime = frozen_round(folder, name, allocations)
+                allocation = allocations[0]
+                first = min(case["source"]["task_ids"])
+                last = max(case["source"]["task_ids"])
+                real_edges = [(runtime[first], runtime[last], "tensormap")]
+                if name == "c2a_full":
+                    dummy = runtime[166]
+                    real_edges.extend(((runtime[first], dummy, "explicit"), (dummy, runtime[last], "explicit")))
+                write_dependencies(folder, graph, [*real_edges, (runtime[allocation], runtime[last], "creator")])
+                problem = grid.read_problem(path, case)
+                self.assertEqual(problem["inline_allocations"], {runtime[allocation]: allocation})
+                self.assertEqual(problem["members"][runtime[allocation]], [])
+                self.assertTrue({(pred, succ) for pred, succ, _ in real_edges} <= set(problem["edges"]))
+                self.assertEqual(grid.fixed_worker_model(problem)["status"], "computed")
+                if name == "c2a_full":
+                    self.assertEqual(problem["members"][dummy], [])
+                    self.assertNotIn(dummy, problem["inline_allocations"])
+
+    def test_inline_allocation_has_no_device_handoff_but_dummy_keeps_it(self):
+        problem = {
+            "order": [0, 1],
+            "edges": [(0, 1)],
+            "cap": {"aiv": 1},
+            "sync": set(),
+            "members": {0: [], 1: [unit(1, 0, 0, 100, 2)]},
+        }
+        self.assertEqual(grid.fixed_worker_model(problem)["ticks"], 12)
+        self.assertEqual(grid.fixed_worker_model({**problem, "inline_allocations": {0: 10}})["ticks"], 2)
+
+    def test_unknown_source_id_and_invalid_allocation_edge_remain_unavailable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path, case, graph, runtime = frozen_round(folder, "swa", FROZEN_ALLOCATIONS["swa"])
+            for pred, succ, kind, unknown in (
+                (999, runtime[12], "creator", 999),
+                (runtime[8], runtime[10], "explicit", runtime[10]),
+                (runtime[10], runtime[12], "tensormap", runtime[10]),
+            ):
+                with self.subTest(pred=pred, succ=succ, kind=kind):
+                    write_dependencies(folder, graph, [(pred, succ, kind)])
+                    result = grid.analyze_round(path, case, 1)
+                    self.assertEqual(result["fixed_worker_1us"]["status"], "unavailable")
+                    self.assertEqual(result["zero_gap"]["status"], "unavailable")
+                    self.assertEqual(result["unattributed_dependencies"]["task_ids"], [str(unknown)])
+                    self.assertEqual(result["unattributed_dependencies"]["incident_edges"][0]["source"], kind)
+
+    def test_allocation_must_have_runtime_inline_completion_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path, case, graph, runtime = frozen_round(folder, "swa", FROZEN_ALLOCATIONS["swa"])
+            write_dependencies(folder, graph, [(runtime[10], runtime[12], "creator")])
+            raw = json.loads(path.read_text())
+            raw["calendar_task_events"]["inline_completed_task_ids"].remove(runtime[10])
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            result = grid.analyze_round(path, case, 1)
+        self.assertEqual(result["zero_gap"]["status"], "unavailable")
+        self.assertEqual(result["unattributed_dependencies"]["task_ids"], [str(runtime[10])])
+
+    def test_missing_source_map_keeps_a_diagnostic_for_edge_only_ids(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            path, case, graph, runtime = frozen_round(folder, "swa", FROZEN_ALLOCATIONS["swa"])
+            write_dependencies(folder, graph, [(runtime[10], runtime[12], "explicit")])
+            (folder / "source-task-map.txt").unlink()
+            result = grid.analyze_round(path, case, 1)
+        self.assertEqual(result["zero_gap"]["status"], "unavailable")
+        self.assertEqual(result["unattributed_dependencies"]["task_ids"], [str(runtime[10])])
+        self.assertEqual(result["unattributed_dependencies"]["incident_edges"][0]["source"], "explicit")
 
 
 if __name__ == "__main__":
