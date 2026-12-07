@@ -137,6 +137,33 @@ TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWaitWhenPeerHintsAreOff)
 #endif
 }
 
+TEST(A6CalendarTopology, KeepsCubeWorkerZeroForVectorOnlyHscbGroupInitialization) {
+    constexpr uint32_t clusters = 2;
+    TaskInput task{};
+    task.active_mask = 2;
+    task.core_type_index = 1;
+    task.block_num = 2;
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases({task}, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, clusters, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases.front(), plan, false}}, {}, 1, clusters, &image));
+
+    EXPECT_EQ(image.bootstrap_worker_limits(clusters, 0), 0x00040000U);
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+    HostTables<1> tables;
+    ASSERT_TRUE(tables.bind(image, {true}));
+    ASSERT_EQ(tables.control.hscb_group_count, 1U);
+    EXPECT_EQ(image.bootstrap_worker_limits(clusters, tables.control.hscb_group_count), 0x00040001U);
+#endif
+
+    RangeCalendarImage empty;
+    EXPECT_EQ(empty.bootstrap_worker_limits(clusters, 0), 0U);
+}
+
 #if defined(SIMPLER_A6_HSCB_COUNTERS)
 TEST(A6CalendarHscb, KeepsMixedCertificationAndPredicateSlotsOnGm) {
     constexpr uint32_t clusters = 2;

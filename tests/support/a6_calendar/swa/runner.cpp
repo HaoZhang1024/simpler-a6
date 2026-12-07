@@ -248,17 +248,18 @@ int run(int argc, char **argv) {
         std::cout << "preserved_original_kernels=" << children.size() << '\n';
         return 0;
     }
-    bool materialize = false;
+    bool materialize = false, ideal_replay = false;
     std::string runtime_name = "host_build_graph";
     if (argc < 10) {
         std::cerr << "usage: native-runner BUNDLE RUNTIME_LIB DEVICE RANK ROOTINFO OUTPUT LEVEL WARMUP ROUNDS "
-                     "[--materialize] [--runtime=host_build_graph|host_build_graph_hscb|percounter|"
+                     "[--materialize] [--ideal-replay] [--runtime=host_build_graph|host_build_graph_hscb|percounter|"
                      "percounter_hscb|tensormap_and_ringbuffer]\n";
         return 2;
     }
     for (int i = 10; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--materialize") materialize = true;
+        else if (option == "--ideal-replay") ideal_replay = true;
         else if (option == "--runtime=host_build_graph") runtime_name = "host_build_graph";
         else if (option == "--runtime=host_build_graph_hscb") runtime_name = "host_build_graph_hscb";
         else if (option == "--runtime=percounter") runtime_name = "percounter";
@@ -295,7 +296,7 @@ int run(int argc, char **argv) {
         throw std::runtime_error("Cannot initialize the native process logger");
     }
     HostLogger::get_instance().set_log_directory((output / "host").c_str());
-    HostLogger::get_instance().set_level(simpler::log::LogLevel::INFO);
+    HostLogger::get_instance().set_level(ideal_replay ? simpler::log::LogLevel::DEBUG : simpler::log::LogLevel::INFO);
     std::ifstream manifest(bundle / ("rank" + std::to_string(rank) + ".txt"));
     const auto input_format = read<std::string>(manifest);
     const bool native_moe = input_format == "DSV41_MOE_V1";
@@ -312,9 +313,8 @@ int run(int argc, char **argv) {
     ChipWorker worker;
     CallConfig config;
     // Capturing the EP2 forward and materializing its long prefixes can both exceed 2 GiB.
-    const bool ep2_forward =
-        (runtime_name == "host_build_graph" || runtime_name == "percounter") && (!sliced || materialize) &&
-        !native_moe && ranks == 2;
+    const bool ep2_forward = (runtime_name == "host_build_graph" || runtime_name == "percounter") &&
+                             (!sliced || materialize) && !native_moe && ranks == 2;
     const uint64_t heaps[] = {ep2_forward ? 4ULL << 30 : 2ULL << 30, 2ULL << 30, 1ULL << 30, 512ULL << 20};
     for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
         config.runtime_env.ring_task_window[i] = 262144;
@@ -553,6 +553,7 @@ int run(int argc, char **argv) {
            << ",\"isolated_case\":" << (sliced ? "true" : "false")
            << ",\"validated_against_fused_prefix\":" << (sliced && !analytical_snapshot ? "true" : "false")
            << ",\"warmup\":" << warmup << ",\"rounds\":" << rounds
+           << ",\"ideal_replay\":" << (ideal_replay ? "true" : "false")
            << ",\"snapshot_inputs\":" << (snapshot ? "true" : "false") << ",\"ranks\":" << ranks << ",\"execution\":\""
            << execution << "\""
            << ",\"numerical_validation\":" << (native_moe ? "false" : "true") << "}\n";

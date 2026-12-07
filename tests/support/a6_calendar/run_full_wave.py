@@ -250,7 +250,8 @@ def run_level(options):
     try:
         handle = worker.register(_build_callable())
         worker.init()
-        buffers = [worker.malloc(len(values) * values.itemsize) for values in initial]
+        memory = worker.device_memory()
+        buffers = [memory.malloc(len(values) * values.itemsize) for values in initial]
         args = TaskArgs()
         for i, (buffer, values) in enumerate(zip(buffers, initial)):
             access = TensorArgType.INPUT if i == 0 else TensorArgType.INOUT

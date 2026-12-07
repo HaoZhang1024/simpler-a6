@@ -718,21 +718,13 @@ inline int publish_calendar_state(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
     );
-    uint32_t aic_end = calendar.range_worker_end[0];
-    if constexpr (CALENDAR_USE_HSCB) {
-        // Worker 0 initializes the HSCB groups even on a vector-only calendar.
-        if (region_at<PercounterControl>(host_base, layout.control_offset)->hscb_group_count != 0)
-            aic_end = std::max(aic_end, uint32_t{1});
-    }
-    const bool has_idle_tail = aic_end < cluster_count ||
-                               calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
-    if (has_idle_tail && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
+    const auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+    const uint32_t worker_limits = calendar.bootstrap_worker_limits(cluster_count, control->hscb_group_count);
+    if (worker_limits != 0 && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
         !calendar.has_task_timing && std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
             return input.sample;
         })) {
-        // An all-empty calendar encodes zero and uses the full worker path.
-        runtime->dev.scheduler_bootstrap.calendar_worker_limits =
-            aic_end | (calendar.range_worker_end[1] << 16);
+        runtime->dev.scheduler_bootstrap.calendar_worker_limits = worker_limits;
     }
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
     runtime->add_pending_metadata(

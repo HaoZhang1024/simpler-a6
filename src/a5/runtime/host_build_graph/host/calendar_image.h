@@ -98,6 +98,16 @@ struct RangeCalendarImage {
     bool has_task_timing{false};
     std::array<uint32_t, 2> range_worker_end{};
 
+    uint32_t bootstrap_worker_limits(uint32_t clusters, uint32_t hscb_group_count) const {
+        uint32_t aic_end = range_worker_end[0];
+        const uint32_t aiv_end = range_worker_end[1];
+        // Worker 0 initializes HSCB groups even when only AIVs have ranges.
+        if (CALENDAR_USE_HSCB && hscb_group_count != 0 && aiv_end != 0) aic_end = std::max(aic_end, uint32_t{1});
+        // Zero leaves every worker on the full path.
+        if (aic_end >= clusters && aiv_end >= clusters * PLATFORM_CORES_PER_BLOCKDIM) return 0;
+        return aic_end | (aiv_end << 16);
+    }
+
     template <class T>
     uint32_t allocate(size_t count) {
         if (count == 0) return 0;
@@ -208,9 +218,9 @@ inline bool emit_template(
                 const bool summary = (flags & CALENDAR_EXEC_FANIN) != 0;
                 if (PLATFORM_AIV_CORES_PER_BLOCKDIM != 2 || lane == 0 || input.is_mix || input.sync_start ||
                     input.has_predicate || input.active_mask == 0 || row.local_join != CALENDAR_NO_JOIN ||
-                    (!summary && wait_count != 1) ||
-                    (summary && owner != i && wait_count != 0) || owner >= rows.size() ||
-                    waits.row_input_owners[owner] != owner || percounter_order_task_id(rows[owner].entry) != task)
+                    (!summary && wait_count != 1) || (summary && owner != i && wait_count != 0) ||
+                    owner >= rows.size() || waits.row_input_owners[owner] != owner ||
+                    percounter_order_task_id(rows[owner].entry) != task)
                     return false;
                 const uint32_t owner_worker = owner == i ? worker : (lane == 1 ? worker + 1 : worker - 1);
                 const uint32_t owner_begin = indices[owner_worker];
@@ -395,7 +405,8 @@ inline void plan_spmd_notifications(
         const auto &to = phase.tasks[task];
         if (from.block_num == 1 && from.subtask_count == 1 && to.block_num == 1 && to.subtask_count == 1) continue;
         producer_for[task] = source;
-        if (enable_peer_hints && to.active_mask == full_cluster_mask && static_cast<uint32_t>(to.block_num) == clusters) {
+        if (enable_peer_hints && to.active_mask == full_cluster_mask &&
+            static_cast<uint32_t>(to.block_num) == clusters) {
             const bool all_vectors = !from.is_mix && from.core_type_index == 1 &&
                                      static_cast<uint32_t>(from.block_num) == workers - clusters;
             const bool narrow_mix = from.is_mix && from.block_num == 1 && from.active_mask != full_cluster_mask &&

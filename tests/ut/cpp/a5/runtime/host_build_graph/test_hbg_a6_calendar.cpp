@@ -35,7 +35,7 @@ TEST(A6CalendarTopology, PlansHostStateForEveryClusterInTheFullWaveChain) {
     constexpr uint64_t blocks = 5 * clusters + 1;
     PercounterLayout layout{};
     ASSERT_TRUE(plan_layout(6, blocks, &layout, clusters, 4));
-    EXPECT_EQ(layout.upload_size - layout.mix_signal_ready_offset, clusters * sizeof(uint64_t));
+    EXPECT_TRUE(layout.requires_mix_init);
     EXPECT_TRUE(plan_layout(6, blocks, &layout, clusters, 4, {}, 0, 2, false, workers));
     EXPECT_FALSE(plan_layout(6, blocks, &layout, clusters + 1, 4));
     EXPECT_FALSE(plan_layout(6, blocks, &layout, clusters, 4, {}, 0, 2, false, workers + 1));
@@ -66,17 +66,16 @@ TEST(A6CalendarTopology, SelectsReturnHintsForOneVectorPerCube) {
         for (const bool hints : {false, true}) {
             SCOPED_TRACE(hints);
             RangeCalendarImage image;
-            ASSERT_TRUE(
-                build_range_calendar({{&phases.front(), plan, false}}, {}, tasks.size(), clusters, &image, nullptr, hints)
-            );
+            ASSERT_TRUE(build_range_calendar(
+                {{&phases.front(), plan, false}}, {}, tasks.size(), clusters, &image, nullptr, hints
+            ));
             const auto header = image.load<CalendarRangeHeader>(0);
             uint32_t notified = 0, paced = 0, senders = 0;
             for (uint32_t i = 0; i < header.range_count; ++i) {
                 const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
                 for (uint32_t j = 0; j < range.row_count; ++j) {
-                    const auto row = image.load<CalendarExecutionRow>(
-                        range.rows_offset + j * sizeof(CalendarExecutionRow)
-                    );
+                    const auto row =
+                        image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
                     const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
                     const auto task =
                         image.load<CalendarExecutionExtra>(range.binding_offset + dispatch.extra_offset).task_id;
@@ -247,10 +246,13 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
         }
     );
     alignas(64) uint32_t lifecycle = 2;
+    const auto cube_binding = percounter_prepare_lane_binding(control, 0, 1);
+    const auto vector_binding = percounter_prepare_lane_binding(control, 1, 1);
+    percounter_clear_mix_signal();
     std::thread vector([&] {
-        run_percounter_lane(control, 1, CoreType::AIV, &lifecycle);
+        run_percounter_lane(control, 1, CoreType::AIV, &lifecycle, vector_binding);
     });
-    run_percounter_lane(control, 0, CoreType::AIC, &lifecycle);
+    run_percounter_lane(control, 0, CoreType::AIC, &lifecycle, cube_binding);
     vector.join();
     simpler_sim_install_invocation_context_hooks(nullptr, nullptr);
     EXPECT_EQ(control->lane_error, 0U);

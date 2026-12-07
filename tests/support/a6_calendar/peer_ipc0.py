@@ -389,7 +389,7 @@ def _runner_libraries(libs, runtime, output):
         yield onboard
 
 
-def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, rounds):
+def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, rounds, ideal_replay=False):
     rank = folder / "rank0"
     logs = rank / "ascend"
     logs.mkdir(parents=True)
@@ -398,6 +398,8 @@ def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, 
     with _runner_libraries(libs, runtime, folder) as root, (folder / "console.log").open("w", encoding="utf-8") as log:
         command = [runner, bundle, root, str(device), "0", folder / "rootinfo", rank, str(level), str(warmup),
                    str(rounds), f"--runtime={runtime}"]
+        if ideal_replay:
+            command.append("--ideal-replay")
         subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
     verdict = read_json(rank / "result.json")
     console = (folder / "console.log").read_text(errors="replace").splitlines()
