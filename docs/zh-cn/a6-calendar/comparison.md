@@ -4,17 +4,19 @@
 
 ## 本仓 A6 七例验收表
 
-A6 设备 0，54C + 54V，时间单位 µs。PGO L0 取 AICore 正式轮均值；零间隙按 A6 实测业务核时长、依赖和核容量自由排布；1 µs 模型保留实际落核与核内顺序。末列为 `100 × (PGO L0 / 1 µs 模型 − 1)`。目前七例均有实测，三例已有完整模型，四例等待黄区对已保存的 L2 离线复算。[本批原始数据](https://github.com/HaoZhang1024/simpler-a6/blob/3b07beb6a9010766ee51d7fc83622b3db01e3ff1/docs/zh-cn/a6-calendar/README.md)
+A6 设备 0，54C + 54V，时间单位 µs。PGO L0 取 AICore 正式轮均值；零间隙按 A6 实测业务核时长、依赖和核容量自由排布；1 µs 模型保留实际落核与核内顺序。末列为 `100 × (PGO L0 / 1 µs 模型 − 1)`。七例均已完成。表中 L0 沿用同一批正式计时，模型取本批 L2 复算。[七例验收回填](https://github.com/HaoZhang1024/simpler-a6/blob/bf0722ab333e9fabfd1b576388f1593622ce69aa/docs/zh-cn/a6-calendar/README.md)
 
 | 固定切片 | PGO L0 实测 | 零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |
 | -------- | ----------: | -------------: | ------------: | -----------------: |
-| SWA | 210.937 | 待复算 | 待复算 | — |
-| C2A full | 358.373 | 待复算 | 待复算 | — |
-| C1A reindex | 359.888 | 待复算 | 待复算 | — |
-| C1A reuse | 319.597 | 待复算 | 待复算 | — |
+| SWA | 210.937 | 201.960 | 211.980 | −0.49% |
+| C2A full | 358.373 | 342.040 | 358.800 | −0.12% |
+| C1A reindex | 359.888 | 342.780 | 357.020 | +0.80% |
+| C1A reuse | 319.597 | 310.720 | 321.240 | −0.51% |
 | Engram | 126.475 | 122.460 | 127.140 | −0.52% |
 | 六段 MIX 链 | 9.974 | 3.840 | 8.840 | +12.83% |
 | 均衡 MPMD 菱形 | 4.245 | 1.740 | 3.740 | +13.51% |
+
+40 个 L2 正式样本中有 38 个在 100 ns 格点上证明最优。两项 C1A 各 4/5 轮最优。按五轮均值，reindex 的零间隙下界和可执行上界为 342.780–344.380 µs，reuse 为 310.720–310.880 µs。其余五例均逐轮证明最优。五个业务切片距固定 1 µs 模型为 −0.52% 到 +0.80%；六段链与菱形分别多 1.134 和 0.505 µs。模型差值衡量本机排表的额外时间，跨芯片比较还受成员成本和核数影响。
 
 ### A6 参考分支最新差异
 
@@ -22,14 +24,17 @@ A6 设备 0，54C + 54V，时间单位 µs。PGO L0 取 AICore 正式轮均值�
 
 | 六段链，均值 µs | 参考 A6 011 · CntNotify 启停 | 本仓 A6 | 本仓减参考 |
 | --------------- | ---------------------------: | ------: | ---------: |
-| PGO AICore L0 | 8.500 | 9.974 | +1.474 |
+| PGO AICore L0（七例原批） | 8.500 | 9.974 | +1.474 |
 | 零间隙 / 1 µs 模型 | 2.960 / 7.960 | 3.840 / 8.840 | +0.880 / +0.880 |
-| L0 高出 1 µs 模型 | 0.540（+6.78%） | 1.134（+12.83%） | +0.594 µs |
-| Device L0 | 78.228 | 527.825 | +449.597 |
-| Device 减 AICore | 69.728 | 517.851 | +448.123 |
+| L0 高出 1 µs 模型（七例原批） | 0.540（+6.78%） | 1.134（+12.83%） | +0.594 µs |
+| AICore L0（本仓 WARNING 对照批） | 8.500 | 9.812 | +1.312 |
+| Device L0（本仓 WARNING 对照批） | 78.228 | 64.900 | −13.328 |
+| Device 减 AICore（本仓 WARNING 对照批） | 69.728 | 55.087 | −14.641 |
 | L2 五次段间空白之和 | 2.735 | 4.571 | +1.836 |
 
-按当前回填，Device 增量的 99.7% 落在核窗口外。参考分支将启停从 GM 换到 CntNotify 后，Device 从 148.470 降到 78.228 µs；其 L2 的 READY 发布中位数从 43.165 降到 1.080 µs。两边当前都用 CntNotify，先复核本仓 10 轮 L0 端点，再用已有 L2 定位启动和退场。两批日志设置等条件仍有差别，以上差值按批次解释。
+最初比较的是本仓七例原批的 Device 527.825 µs 与参考的 78.228 µs。黄区复核了原批 1 轮预热和 10 个正式轮，Device、AICore 的起止计数逐轮都与日志 dur 相差至多 1 ns，正式轮端点均值为 527.8248、9.9741 µs。另用同卡、同 runner、同输入做 INFO / WARNING / WARNING / INFO 对照，四批窗口外均值分别为 545.078、54.129、56.046、472.697 µs，对应归档的 AICPU 入口 INFO 行数为 30、0、0、30（每批合计，含预热）。两臂各 10 正式轮，Device 均值 518.781 → 64.900 µs，核窗口 9.894 → 9.812 µs，窗口外 508.887 → 55.087 µs。CANN 全局日志等级使该链窗口外减少 453.800 µs（89.2%）。这项控制实验覆盖六段链；其余六例保留原批计时。
+
+WARNING 对照批 Device 比参考低 13.328 µs，核窗口仍高 1.312 µs。两份历史构建未在同轮交替切换，单项启停实现的效应仍需同配置对照。原批 L2 的六段链按 AICPU 时钟拆为 START 前 330.591 µs、发布 START 到观察终点 21.492 µs、观察终点后 368.053 µs。它描述开启采集时的分布，WARNING 对照批只有 L0。[端点、L2 分段与日志对照原表](https://github.com/HaoZhang1024/simpler-a6/blob/bf0722ab333e9fabfd1b576388f1593622ce69aa/docs/zh-cn/a6-calendar/README.md)
 
 核窗口内，比较相同定义的 L2 单边间隔 P50，本仓相对参考的 t0→t1 为 1.170 对 0.5085 µs，t1→t2 为 1.179 对 0.5625 µs，t3→t4 为 1.180 对 0.7130 µs。三处各多约 0.662、0.617、0.467 µs。各边 P50 各自计算，五边总量使用上表的逐轮间隔之和的均值。
 
@@ -51,7 +56,7 @@ A6 设备 0，54C + 54V，时间单位 µs。PGO L0 取 AICore 正式轮均值�
 
 窗口外取同一批正式轮的 `Device − AICore`。四成员菱形的核窗口只有 4.245 µs，645 成员 SWA 的核窗口是 210.937 µs，两者的窗口外用时分别为 488.908 和 509.257 µs。六段链单轮 Device 在约 428–588 µs 间波动。这组数据支持优先查每次调用共用的启动、退场和日志路径，精确的头尾分摊由同一轮时间戳确认。
 
-格点模型已给出六段链、菱形、Engram 的零间隔最优值 3.840、1.740、122.460 µs，固定 1 µs 排表分别为 8.840、3.740、127.140 µs。SWA、C2A full 和两种 C1A 的首次离线复算停在依赖边端点解析，七例的板上计时和数值校验仍可使用。新的离线分析会核对原始计划的 ALLOCATE、回放映射及运行时的内联完成记录，再重算这四例。[格点实现](../../../tests/support/a6_calendar/grid_bounds.py) · [黄区离线命令](README.md)
+七例的格点结果及两项 C1A 的上下界见[验收表](#本仓-a6-七例验收表)。
 
 同一六段链，冷进程 Host 候选的零间隔 / 1 µs 最小值为 5.651 / 10.651 µs，L0 相对后者低 6.36%。用五处固定交接的 L2 格点模型 8.840 µs，则高 12.83%。两项的输入分别来自冷进程训练和正式 L2 轮，百分比需连同模型名称一起引用。
 
@@ -92,7 +97,7 @@ A5 011 取同卡交错测量的合并版 `a9974243f`。A6 011 取 `ec1aefde9` �
 
 板端在 AICPU 进入 `aicpu_execute` 前开始记 RunWall，返回时结束，Host 合并各参与线程，取最早开始到最晚结束。外层入口门控先于这个计时，Host 图构建、排队和板外构建也各有边界。AICore 窗口从第一个业务核开始算到最后一个业务核返回，已包含中间的调度等待。两者各用自己的计数器算时长。[板端 RunWall 起止](../../../src/a5/platform/onboard/aicpu/kernel.cpp) · [Host 合并和换算](../../../src/common/platform/onboard/host/device_runner_base.cpp)
 
-目前能从代码核实的一项测试条件差异是日志阈值。011 的 native-runner 为 `TIMING`，本批 L0 为 `INFO`。在未设置 `ASCEND_GLOBAL_LOG_LEVEL` 时，Host 初始化分别向 CANN 请求 WARNING 和 INFO。AICPU 入口、初始化、监督和退场路径中存在 INFO 调用，其中一部分位于 RunWall 内。现场原批的有效模块日志开关、各段占多少微秒仍待验证。[011 runner](https://github.com/mihudaner/simpler-a6/blob/ec1aefde98c4371c6ba9b7aa16c57a4a73ddbefe/tests/fdwic/dsv41_scheduler/production/runner.cpp#L298) · [本批 runner](../../../tests/support/a6_calendar/swa/runner.cpp#L299) · [CANN 级别映射](../../../src/common/log/include/common/log_level.h) · [环境变量优先级](../../../src/common/log/host_log.cpp) · [AICPU 入口与退场](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp)
+目前能从代码核实的一项测试条件差异是日志阈值。011 的 native-runner 为 `TIMING`，本批 L0 为 `INFO`。在未设置 `ASCEND_GLOBAL_LOG_LEVEL` 时，Host 初始化分别向 CANN 请求 WARNING 和 INFO。AICPU 入口、初始化、监督和退场路径中存在 INFO 调用，其中一部分位于 RunWall 内。六段链的日志对照和 L2 生命周期分段已回填，见上方同卡实验。[011 runner](https://github.com/mihudaner/simpler-a6/blob/ec1aefde98c4371c6ba9b7aa16c57a4a73ddbefe/tests/fdwic/dsv41_scheduler/production/runner.cpp#L298) · [本批 runner](../../../tests/support/a6_calendar/swa/runner.cpp#L299) · [CANN 级别映射](../../../src/common/log/include/common/log_level.h) · [环境变量优先级](../../../src/common/log/host_log.cpp) · [AICPU 入口与退场](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp)
 
 此处历史 GM 批次与本仓还有一项启停差异。旧版 011 从 GM 取本轮 START/EXIT 字，AICPU 发布后刷出对应 cache line。本仓为 START/EXIT 取得一个硬件 CntNotify 槽。二者的业务依赖均可走 HSCB。如果日志对照后窗口外差距仍大，就按 L2 分段核对 START 发布前的核握手，以及观察终点后的 EXIT/ACK。当前结果只量到了整体差值。[011 GM 生命周期槽](https://github.com/mihudaner/simpler-a6/blob/ec1aefde98c4371c6ba9b7aa16c57a4a73ddbefe/src/a5/runtime/host_build_graph/host/state.h#L489-L508) · [本仓生命周期槽](../../../src/a5/runtime/host_build_graph/host/state.h#L501) · [AICPU 启停](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp#L263)
 
