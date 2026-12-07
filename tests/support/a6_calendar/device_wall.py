@@ -11,6 +11,7 @@
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -23,7 +24,109 @@ import hscb_limits as limits
 from field_hscb import CASES
 from hscb_pair import wall_spans
 from hscb_suite_report import save_json, write_report
-from run_full_wave import DEVICE_WALL, HERE
+from run_full_wave import AICORE_WALL, DEVICE_WALL, HERE
+
+
+def endpoint_pairs(logs, device_id):
+    metrics = {DEVICE_WALL: "dev", AICORE_WALL: "aicore"}
+    pairs = {}
+    for log in logs:
+        with log.open(encoding="utf-8", errors="replace") as stream:
+            for number, line in enumerate(stream, 1):
+                if "[STRACE]" not in line or not any(f"name={name} " in line for name in metrics):
+                    continue
+                items = re.findall(r"\b([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)", line)
+                fields = dict(items)
+                where = f"{log.name} line {number}"
+                prefix = metrics[fields["name"]]
+                required = {
+                    "pid",
+                    "inv",
+                    "name",
+                    "ts",
+                    "clk",
+                    "dur",
+                    *(f"{prefix}_{k}" for k in ("start_cycle", "end_cycle", "cnt_hz")),
+                }
+                required.add("dev_id" if prefix == "dev" else "clock_source")
+                for field in required:
+                    if sum(key == field for key, _ in items) != 1:
+                        raise ValueError(f"{where}: missing/duplicate {field}")
+                pid, inv = int(fields["pid"]), int(fields["inv"])
+                key = (pid, inv)
+                row = pairs.setdefault(key, {})
+                start, end, hz = (int(fields[f"{prefix}_{k}"]) for k in ("start_cycle", "end_cycle", "cnt_hz"))
+                if (
+                    prefix in row
+                    or min(pid, inv, start, hz) <= 0
+                    or end <= start
+                    or fields["ts"] != "0"
+                    or fields["clk"] != "dev"
+                ):
+                    raise ValueError(f"{where}: invalid or duplicate {prefix} endpoints for {key}")
+                if prefix == "dev" and (int(fields["dev_id"]) != device_id or hz != 1_000_000_000):
+                    raise ValueError(f"{where}: unexpected device or RunWall frequency")
+                if prefix == "aicore" and fields.get("clock_source") != "aicore":
+                    raise ValueError(f"{where}: unexpected kernel clock")
+                row[prefix] = ((end - start) * 1_000_000_000 // hz, int(fields["dur"]))
+    return pairs
+
+
+def audit_endpoints(root):
+    """Verify the original chain receipt with the 011 endpoint arithmetic."""
+    lines = ["# A6 六段链 L0 端点复算", ""]
+    passed = False
+    try:
+        folder, info = limits._completed_passes(root / limits.FULL_WAVE)["l0"]
+        case = info["build"]["case"]
+        device = info["board"]["device"]
+        if (case["case"], device, info["warmup"], info["rounds"]) != (limits.FULL_WAVE, 0, 1, 10):
+            raise ValueError("Expected device 0, the original six-stage chain and 1 + 10 L0 rounds")
+        limits._verify_numeric(folder, device, 0, 1, 10, case)
+        lines.append(f"原始回执 `{folder.parent.relative_to(root).as_posix()}/feedback.json`。")
+        pairs = endpoint_pairs(sorted((folder / "rank0/host").glob("host.*.log")), device)
+        if len({pid for pid, _ in pairs}) != 1 or sorted(inv for _, inv in pairs) != list(range(1, 12)):
+            raise ValueError(f"Expected one PID with inv=1..11, got {sorted(pairs)}")
+        lines.extend(
+            [
+                "",
+                "| PID / inv | Device 复算 ns | Device 日志 ns | AICore 复算 ns | AICore 日志 ns | 校验 |",
+                "| --- | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        formal = []
+        passed = True
+        for (pid, inv), row in sorted(pairs.items()):
+            if set(row) != {"dev", "aicore"}:
+                raise ValueError(f"Missing paired endpoints for pid={pid}, inv={inv}")
+            dev, dev_log = row["dev"]
+            core, core_log = row["aicore"]
+            ok = abs(dev - dev_log) <= 1 and abs(core - core_log) <= 1 and core <= dev + 1
+            passed &= ok
+            if inv > 1:
+                formal.append((dev, core, dev_log, core_log))
+            label = "预热" if inv == 1 else str(inv - 1)
+            lines.append(
+                f"| {pid} / {inv} ({label}) | {dev} | {dev_log} | {core} | {core_log} | {'PASS' if ok else 'FAIL'} |"
+            )
+        d, c, dl, cl = (mean(col) / 1000 for col in zip(*formal))
+        # The original receipt published the mean logged durations rounded to three decimal places in us.
+        matched = abs(dl - 527.825) <= 0.00050001 and abs(cl - 9.974) <= 0.00050001
+        lines.extend(
+            [
+                "",
+                f"10 轮端点均值：Device {d:.4f} µs，AICore {c:.4f} µs，差值 {d - c:.4f} µs。",
+                f"日志均值：Device {dl:.4f} µs，AICore {cl:.4f} µs。"
+                f"与原回填的三位小数{'相符' if matched else '有差异'}。",
+            ]
+        )
+        passed &= matched
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        passed = False
+        lines.extend(["", f"检查中断：{exc}"])
+    lines.insert(2, f"结果：{'PASS' if passed else 'FAIL'}")
+    write_report(root / "l0-endpoints.md", "\n".join(lines) + "\n")
+    return passed
 
 
 def cpu_segments(device, trace, device_id):
@@ -280,10 +383,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("saved").add_argument("results", type=Path)
+    sub.add_parser("endpoints").add_argument("results", type=Path)
     ab = sub.add_parser("compare-logs")
     ab.add_argument("batch", type=Path)
     ab.add_argument("--device", type=int, required=True)
     args = parser.parse_args()
+    if args.action == "endpoints":
+        path = args.results.resolve(strict=True)
+        complete = audit_endpoints(path)
+        print(path / "l0-endpoints.md")
+        return int(not complete)
     if args.action == "saved":
         path = args.results.resolve(strict=True)
         complete = saved(path)

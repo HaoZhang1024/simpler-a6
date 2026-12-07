@@ -179,6 +179,11 @@ class HscbSuiteReportTest(unittest.TestCase):
                 self.assertEqual(suite.main([directory, "--solver-seconds", "0.25"]), 0)
             self.assertEqual(analysis.call_count, 7)
             self.assertEqual(grid.call_count, 7)
+            table = (root / "a6-calendar-table.md").read_text(encoding="utf-8")
+            rows = [line.split("|")[1:-1] for line in table.splitlines() if line.startswith("|")][2:]
+            self.assertEqual([r[0].strip() for r in rows], list(suite.CASES))
+            self.assertTrue(all(len(r) == 5 for r in rows))
+            self.assertIn("可执行上界", table)
             self.assertTrue(all(call.args[1] == 0.25 for call in grid.call_args_list))
             summary = (root / "summary.json").read_text(encoding="utf-8")
             details = json.loads(summary)

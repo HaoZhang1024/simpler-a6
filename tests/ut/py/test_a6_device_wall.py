@@ -56,6 +56,40 @@ def test_saved_matches_l2_thread_markers_without_cross_core_clock_subtraction(tm
     assert report[case]["l0"][0]["outside_us"] == 79
 
 
+@pytest.mark.parametrize("fault", ["none", "duration", "duplicate", "missing", "receipt"])
+def test_chain_l0_endpoint_receipt(tmp_path, fault):
+    case = wall.limits.FULL_WAVE
+    native = write_pass(tmp_path / case, "l0")
+    feedback = native.parent / "feedback.json"
+    info = json.loads(feedback.read_text())
+    info["board"]["device"] = 0
+    feedback.write_text(json.dumps(info))
+    verdict = native / "rank0/result.json"
+    data = json.loads(verdict.read_text())
+    data["device"] = 0
+    verdict.write_text(json.dumps(data))
+    lines = []
+    for inv in range(1, 12):
+        head = f"[STRACE] pid=22 inv={inv} clk=dev ts=0"
+        dev = 30000 if inv == 1 else 527825 + (fault == "receipt")
+        lines.append(
+            f"{head} name={wall.DEVICE_WALL} dev_id=0 dur={dev} dev_cnt_hz=1000000000 "
+            f"dev_start_cycle=99 dev_end_cycle={99 + dev}"
+        )
+        if fault == "missing" and inv == 4:
+            continue
+        lines.append(
+            f"{head} name={wall.AICORE_WALL} dur={9974 + 2 * (fault == 'duration' and inv == 4)} "
+            f"clock_source=aicore aicore_cnt_hz=500000000 aicore_start_cycle={2**55} "
+            f"aicore_end_cycle={2**55 + 4987}"
+        )
+        if fault == "duplicate" and inv == 4:
+            lines.append(lines[-1])
+    (native / "rank0/host/host.123.log").write_text("\n".join(lines))
+    assert wall.audit_endpoints(tmp_path) == (fault == "none")
+    assert ("PASS" if fault == "none" else "FAIL") in (tmp_path / "l0-endpoints.md").read_text(encoding="utf-8")
+
+
 def test_rejects_mismatched_clock_and_unordered_lifecycle():
     dev = SimpleNamespace(
         attrs="dev_id=0 dev_start_cycle=100 dev_end_cycle=140 dev_cnt_hz=1000000000", dur=40, is_device=True

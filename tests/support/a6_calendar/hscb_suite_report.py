@@ -431,6 +431,40 @@ def grid_lines(cases):
     return lines
 
 
+def calendar_table(cases):
+    lines = [
+        "# A6 HSCB 日历调度七例",
+        "",
+        "单位 µs，采用正式轮均值。",
+        "",
+        "| 固定切片 | PGO L0 实测 | 零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    notes = []
+    for row in cases:
+        name, grid = row["case"], row.get("grid", {})
+        actual = row.get("l0_us", {}).get("aicore_us")
+        verified = row.get("hscb_proof_status") in ("verified_chain", "waits_observed")
+        lower, fixed = grid.get("zero_lower"), grid.get("fixed_1us")
+
+        def cell(stat):
+            return f"{stat['mean']:.3f}" if stat else MISSING
+
+        ratio = 100 * (actual["mean"] / fixed["mean"] - 1) if actual and fixed and fixed["mean"] > 0 else None
+        lines.append(
+            f"| {name} | {cell(actual) if verified else MISSING} | {cell(lower)} | {cell(fixed)} | "
+            f"{percent(ratio) if verified else MISSING} |"
+        )
+        if grid.get("status") == "bounded":
+            notes.append(
+                f"- {name} 的零间隙列取已证明下界，可执行上界均值为 {cell(grid['zero_feasible'])} µs，"
+                f"已证明最优 {grid['zero_optimal_rounds']}/{grid['rounds']} 轮。"
+            )
+        if not (verified and actual and lower and fixed):
+            notes.append(f"- {name} 尚有缺项，见同目录 summary.md 的逐例状态。")
+    return "\n".join(lines + (["", *notes] if notes else [])) + "\n"
+
+
 def report(root, seconds):
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("Solver seconds must be positive and finite")
@@ -441,6 +475,7 @@ def report(root, seconds):
         "cases": cases,
     }
     save_json(root / "summary.json", summary)
+    write_report(root / "a6-calendar-table.md", calendar_table(summary["cases"]))
     write_report(root / "summary.md", markdown(summary))
     return summary
 
