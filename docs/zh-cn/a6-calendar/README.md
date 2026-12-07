@@ -1,5 +1,97 @@
 # A6 日历调度 · 黄区交接
+- 日期：2026-12-07（本 agent）
+- 背景：六段链通知机制双臂配对（HSCB vs CntNotify/SRAM，见 `gap-stats-l2-ea73b5e22.md`）完成后，确认 A6 上是否存在可用的 core-to-core 寄存器通知通路（即 A5 的 peer-DMB 能力在 A6 是否保留），并核实代码中禁用守卫的出处。
+- 结论速览：**A6 上 core-to-core 寄存器通知只有 HSCB GroupSync（SCB 短寄存器 + 0x21C 端口）一条已验证通路**；A5 式直写对端核 IPC/DMB 寄存器不可用（软件禁用 + 实测崩溃，根因在蓝区）；IPC0/IPC4 只承担 AICPU↔AICore 任务通道。
 
+## 决策（2026-12-07）
+
+1. **DMB（peer 直写对端寄存器）基线验证不再进行**；
+2. 通知机制**只走 HSCB**；
+3. 相关测试 case 由**蓝区补齐**（建议清单见第五节，含 12/3 崩溃根因在内的待证项）。
+
+对现有工作的影响：hscb_pair 双臂实验已完成存档；后续通知机制演进只在 HSCB 上迭代，多轮 reset/epoch、跨 launch late waiter 等 HSCB 待证项由蓝区 case 覆盖后再正式接入。
+
+## 一、寄存器映射（A6 黄区平台）
+
+| 逻辑名                | A5 (DAV_3510) | A6 (DAV_9201)                                                | 方向/用途                                                    |
+| --------------------- | ------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| DMB / DATA_MAIN_BASE  | SPR 0xD0      | **IPC0 @ 0x5500**                                            | AICPU→AICore：任务门铃/分发 token（高 32 位 doorbell + 低 32 位 token），AICore 侧只读 |
+| COND                  | SPR 0x5108    | **IPC4 @ 0x5520**                                            | AICore→AICPU：FIN/ACK 回执                                   |
+| SCB0..15（短寄存器）  | —             | SCB @（SPR 窗口）                                            | 本核读写；GroupSync 的 wait 完成落点（scb0）                 |
+| HSCB record/wait 端口 | —             | AIC 0x21C000008/0x21C000000 + get_only_coreid()*0x20000；AIV 基址 +0x100000 | 写**自己的** record（硬件转发）；wait **自己的**端口 + WaitSpr(0,1) 阻塞 |
+
+关键事实：
+
+- PyPTO `aicore_constants.h` DAV_9201 命名空间：`GetRegMainBase(DAV_9201) → REG_IPC_REG_0(0x5500)`、`GetRegCond(DAV_9201) → REG_IPC_REG_4(0x5520)` —— A6 上 DMB/COND 的角色由 IPC 寄存器顶替，旧 SPR 地址（DAV_9201 里仍保留 0xD0/0x5108 常量但 getter 不再路由过去）。
+- DAV_9201 拓扑常量：MAX_CORE=70、AICORE_PER_DIE=35、MAX_AICORE_NUM=140、MAX_AICPU_NUM=11、SUB_CORE_PER_AICORE=2、AIV_NUM_PER_AI_CORE=1。
+- AICore 侧对 DATA_MAIN_BASE(IPC0) 只读：SPR 写端口拒绝自写（`inner_kernel.h:89-130` 注释：高半字是 AICPU 写的 early-dispatch doorbell）。
+- CANN 9.3.0 intrinsic 家族（stub_fun.h:7138-7161 / 7329-7344）：`get/set_ipc_reg_0..7` + `get/set_ipc_scb_0..15` —— **只有"读/写自己核"的接口，不存在"写指定 core"的接口**。
+
+## 二、`#if` 守卫出处（不是本轮加的）
+
+`calendar_loop.h` 三处 `#if !defined(__DAV_CUBE__) && !defined(SIMPLER_PLATFORM_A6)`（L794/838/1252，守护 `percounter_write_peer_dmb` / `percounter_send_peer_notifications` 等 peer-DMB 写路径）git blame 全部指向：
+
+```
+9d044ebbb1 (HaoZhang1024 2026-12-01) Add: run the HBG calendar with CntNotify on A6
+```
+
+即 A6 移植时在 A5 上游原有的 `!__DAV_CUBE__`（A5 上只允许 AIV 写 peer DMB）之上追加 `!SIMPLER_PLATFORM_A6`，把 peer-DMB 通路整体关闭；同一提交也让 supervisor.h 的 `percounter_bind_peer_endpoints` 在 A6 直接 return false（A5 上该函数把 endpoint.address 绑到对端核的 DATA_MAIN_BASE 寄存器页）。
+
+A5 peer-DMB 机制（供对照）：producer（仅 AIV）经 host 预绑的 `peer_endpoints[worker].address`（=对端核 DATA_MAIN_BASE）做 GM 原子写 / MTE3 向量拷贝；上游史：a723ae8f(#3304 AIV peer DMB notifications)、f0c094d4(#3327 DMB as kernel return hint)、00c96289(#3410 omit redundant DMB broadcasts)。
+
+12/3 的 A 臂实验曾临时绕过这些守卫（LOG 7.44–7.46），实测崩溃后已还原；当前树上这些文件干净（未提交改动仅 3 个工具文件）。
+
+## 三、三条通路的能力矩阵
+
+### 1. AICPU↔AICore（IPC 寄存器）：✅ 可用，生产在用
+
+- IPC0（0x5500）：AICPU 侧 64 位 MMIO 写（`inner_platform_regs.cpp`）→ AICore 侧 `get_ipc_reg_0()` 读；PyPTO tilefwk `aicore_entry.h:116` 读任务状态、`:368` 清零。
+- IPC4（0x5520）：AICore 侧 `set_ipc_reg_4(idx|AICORE_FIN_MASK)` 回 FIN（`aicore_entry.h:205/214`）→ AICPU 侧读。
+- 更早旁证：a2a3 `scheduler.h:965-967`，AICPU 把 64 位 (tk<<32)|tk 写入受闸 AICore 的 DATA_MAIN_BASE 放行。
+- 我们所有跑通的运行（lifecycle init/exit、任务分发、完成握手）都依赖这条通路；同事仓 A6 协议史：e44a81e5（IPC0 放行 + IPC4 退出确认）、e4b7e994（IPC0/IPC4 64 位编码 + GM HELLO/GOODBYE）。
+
+### 2. AICore→AICore 直写对端寄存器（A5 peer-DMB 方式）：❌ 不可用
+
+- 软件层：9d044ebbb `#if` 禁用三处 + `percounter_bind_peer_endpoints` A6 return false。
+- 硬件层：12/3 vwrite 实验（LOG 7.46）——AIV 标量原子写对端 DATA_MAIN_BASE 窗口 → EZ9999、core 0、21s 看门狗、507018→507015 强制复位；写关对照 diag5/6 verified。根因（端点 vs 写法 vs 硬件禁止）已交蓝区。
+- intrinsic 层：CANN 无"写指定 core"接口；IPC1-3/5-7 全代码库无使用、无跨 AICore 证据。
+
+### 3. AICore→AICore 经 HSCB：✅ 官方路径，已验证
+
+- 机制：写自己的 record 端口，payload 含 acsqId/notifyIdx（notifyIdx = groupID + 77824 + 160*acsqId），硬件转发；对端 wait 自己端口（订阅/武装，非阻塞）+ `WaitSpr(0,1)` 本地阻塞；完成落 SCB0，`set_ipc_scb_0(0)` 复位。
+- 同事验证矩阵（a6-hscb.md，623 行全文已存 `Temp\opencode\a6-hscb-colleague.md`）：C→C、V→V、C→V、V→C 1→1 全 pass；C 54-block / V 54-block barrier pass；mixed 54C+54V expect=108 pass；pre-arm 可用。
+- 语义要点：**Wait（clearFlag=0）支持 late waiter**（record 先到也可过）；**WaitClr 要求至少一笔 record 在其后到达**，否则 507046；多轮 reset/epoch 未证；跨 launch late waiter 此前用 WaitClr 测的 507046 结论无效，需用 Wait 重测。
+- 身份/地址：C/V 由编译目标（`__DAV_CUBE__`/`__DAV_VEC__`）决定，地址步进用 `get_only_coreid()`（不能用 `get_coreid()>=64` 猜，会角色错位）。
+- 我们 hscb 臂（114bb0942 "route the A6 calendar through HSCB"）即此机制，板上跑通并完成双臂配对与泳道分析。
+
+## 四、gitcode 可达性
+
+- 官方 `AscendC::GroupSync<scb_id>` 实现在 gitcode `cann/asc-devkit` `impl/basic_api/dav_9201/kernel_operator_group_sync_impl_arch_9201.h`（公共头 `include/basic_api/kernel_operator_group_sync_intf.h`）；**本地 CANN 9.3.0 没有这套**，只有旧 `kernel_operator_sync_impl.h` 的 MakeBarrier（BASE_ADDR=0x400000，A6 上实测 507015/507046 全失败，勿再用其常量）。
+- 当前环境 gitcode.com 与 github.com 均被代理拦截：curl 全 000；requests + requests-negotiate-sspi（ENV_INFO 记载、`clone_repos.py` 使用的通路）现也 407 Tunnel Authentication Required——该通路已失效，本次未能直接抓取官方头。
+- 同事已从官方头文件提取全部常量并上板验证（第三节的地址/payload 即来自该提取），证据效力足够；工程正式接入时应改用新版 CANN/asc-devkit 的公共 `GroupSync<scb_id>` 接口，不长期依赖内部 impl 头或手工复刻。
+
+## 五、遗留给蓝区的测试 case 清单（建议）
+
+1. **12/3 崩溃根因**：AIV/AIC 标量与向量写对端 IPC 窗口（DATA_MAIN_BASE）——端点地址错误 vs 写法（atomic/MTE3/GM store）vs 硬件禁止跨核写，三者定位。
+2. **IPC1-3/5-7 的连接对象与方向**（是否预留 AICore↔AICore 通道，还是全部 AICPU↔AICore）。
+3. **SCB0..15 短寄存器完整语义**（GroupSync 仅用 scb0，其余 15 个用途与生命周期）。
+4. **HSCB GroupSync 多轮 reset/epoch**：同 launch 两轮已过；>10 轮、轮次边界显式 reset、独立 late consumer 未证。
+5. **跨 launch/stream late waiter 用 Wait（clearFlag=0）重测**（此前 507046 结论基于 WaitClr，无效）。
+6. **AICPU 向任意 AICore IPC 寄存器写的通用性**（当前仅 lifecycle/分发/退出路径验证过）。
+
+## 六、证据文件索引
+
+- 本仓（$WT = /npu/machine/z00880344/a6-swa-port/src/a6-hscb-repo @ ea73b5e22）：
+  - `src/a5/platform/include/common/platform_config.h:491-497`（A6 偏移 0x5500/0x5520 及方向注释）
+  - `src/a5/platform/onboard/aicore/inner_kernel.h:89-130`（read_dmb_high32→get_ipc_reg_0；SPR 写端口拒绝自写）
+  - `src/a5/runtime/host_build_graph/aicore/calendar_loop.h:794/838/1252`（peer-DMB 守卫，blame 9d044ebbb）
+  - `src/a5/runtime/host_build_graph/aicpu/supervisor.h:112-148`（peer endpoint 绑定，A6 return false）
+  - `src/a5/platform/onboard/aicpu/inner_platform_regs.cpp`（AICPU 64 位 MMIO）；`aicore_lifecycle.cpp:278/290/316`
+  - `src/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler.h:965-967`（a2a3 DMB 闸门写）
+- PyPTO（只读）：`/npu/l00938747/pypto/framework/src/interface/machine/device/tilefwk/aicore_constants.h`（DAV_9201 寄存器表）、`同目录 aicore_entry.h:116/205/214/368/369`（IPC0/IPC4 用法）
+- CANN 9.3.0：`stub_fun.h:7138-7161/7329-7344`（get/set_ipc_reg_0..7、get/set_ipc_scb_0..15）
+- 同事仓（只读）：`/npu/w00949861/pypto/simpler` @920161d8（commits a723ae8f/f0c094d4/00c96289/e44a81e5/e4b7e994）；未跟踪 `tests/fdwic/a6_dsv41_scheduler/doc/a6-hscb.md`（本地拷贝 `Temp\opencode\a6-hscb-colleague.md`）
+- 本项目：`A6-PORT-LOG.md` §7.44–7.46（A 臂失败定论）；`bluezone-1203/gap-stats-l2-ea73b5e22.md`（hscb 臂实证与双臂数据）
 ## 12 月 4 日已完成
 
 本仓 `114bb0942` 的 HSCB 六段日历已在 Ascend960DT_966B7 设备 0 跑通。黄区用 x86_64 本机包完成同进程两轮、新进程一轮。每轮六路输出和 padding 均通过，434 个成员全部执行，AICPU 三次均观察到末段完成值 434。原始四个 runtime 文件的摘要、三轮排表签名和间隔保存在本次回执中。[现场回填](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md) · [本仓 L2 对比](comparison.md#own-hscb)
