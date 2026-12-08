@@ -1,86 +1,8 @@
 # A6 HSCB 日历调度 · 黄区交接
-## 1. 测量条件
 
-- 实测提交 **019cbf428**（port the validated A6 HSCB calendar to current main；运行时基于官方主线 d99a2dcfa），PTO-ISA pin **b226bae3f**（pto-isa PR #474，Linx CPU 模拟器合并）。分支头 aa4014343 仅改 README，未参与构建。
-- worktree：`/npu/machine/z00880344/a6-swa-port/src/simpler-a6-hscb-rebase-20261208`（detached @019cbf428，本地含 2 个未提交构建补丁，见 §2）
-- 设备 0（Ascend960DT_966B7，54 AIC + 54 AIV），CANN 9.3.0（1022），**全程 WARNING 日志等级**（`ASCEND_GLOBAL_LOG_LEVEL=2`，已随 feedback.json 记录）
-- 协议：六段链 L0/L2 各预热 1 + 正式 10 轮；其余六例预热 2，L0 正式 10 轮、L2 正式 5 轮；冷 PGO 每例独立进程 2 轮。OR-Tools 9.15.6755 离线求解（30 s/轮）。
-- **21/21 趟完成**。唯一异常：c2a_full/l2 首趟 `cntnotify_probe 0 --identify` 30 s 超时（瞬态，重试成功；失败趟 feedback.json 保留于 attempt-1796720896306282003）。
+12 月 8 日黄区已完成七例、21 趟采集。数据对应 `019cbf428` 加黄区现场两处构建补丁。蓝区交付 `ff4f1003c` 已处理这两处，使用现有 CANN、Python 和 PTO-ISA 缓存通过脱卡组包。下面保留正式交付的复跑命令。[本轮七例与 A5 对比](comparison.md#重基后-a6-七例验收) · [黄区逐项回执](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
 
-## 2. 构建状态与移植缺口（请蓝区修复）
-
-七例 prepared 全过，但 019cbf428 落在主线 #3442（架构异步通信后端重构）之上有两处漏改，导致 CPU 构建失败；本地已按最小方式补丁（未提交，完整 diff 见 `port-fix.patch`）：
-
-1. **`simpler_setup/runtime_builder.py` `_resolve_target_dirs`**：host_build_graph **aicore** 目标的 pto-isa include 条件只写了 a5。重基后 a6 aicore 同样编译 urma 头链（`lane_loop.h → async_completion.h → backend/urma/urma_completion.h → pto/comm/async/urma/urma_types.hpp`），缺 `${PTO_ISA_ROOT}/include` 导致 AICORE 构建退出码 2。修复：条件 `self._arch == "a5"` → `self._arch in ("a5", "a6")`。
-2. **`tests/support/a6_calendar/swa/CMakeLists.txt`**：native-runner 的 4 个 ccu 源仍指向 `${COMMON}/platform_comm/ccu/`（#3442 已移至 `src/a5/platform/shared/host/ccu/`），且 include 列表缺 `src/a5/platform/include`（`comm/ccu/*.h` 新位置）。修复：改 4 个源路径 + 补 include 根。
-
-旁证：`platform_embeds_pto_isa` 已含 a6、host 侧 PTO_ISA_ROOT 传递与消费均正常——仅上述两处漏改。UT 为 mock 构建未覆盖真机路径，建议补一条 a6 onboard 真构建用例。
-
-## 3. 七例五列正式表（a6-calendar-table.md，µs，正式轮均值）
-
-| 固定切片            | PGO L0 实测 |                                      零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |
-| ------------------- | ----------: | --------------------------------------------------: | ------------: | -----------------: |
-| swa                 |     208.773 |                                             200.680 |       210.340 |             −0.74% |
-| c2a_full            |     355.058 |                                             339.840 |       356.300 |             −0.35% |
-| c1a_reindex         |     356.305 | 342.360（已证明下界；可执行上界 342.860，最优 1/5） |       355.380 |             +0.26% |
-| c1a_reuse           |     318.922 |                                             309.300 |       319.780 |             −0.27% |
-| engram              |     129.540 |                                             123.080 |       128.740 |             +0.62% |
-| full_wave_mix_chain |       9.065 |                                               3.640 |         8.640 |             +4.92% |
-| mpmd_diamond        |       3.993 |                                               1.600 |         3.600 |            +10.91% |
-
-格点：swa/c2a_full/c1a_reuse/engram 5/5 最优，链 10/10，菱形 5/5；c1a_reindex bounded 1/5。
-
-对比前版基线（f377a7cd1，2026-12-07 INFO 批）：四大业务图 + engram 均在批间波动带内（−3.6～+3.1 µs），链 +12.83%→**+4.92%**、菱形 +13.51%→**+10.91%** 明显收窄。
-
-## 4. L0/L2 计时（summary.md，均值 / P50）
-
-| 用例                |         L0 AICore |         L0 Device |         L2 核窗口 | HSCB 证据                  |
-| ------------------- | ----------------: | ----------------: | ----------------: | -------------------------- |
-| swa                 | 208.773 / 208.453 | 261.209 / 260.506 | 213.112 / 212.618 | waits observed             |
-| c2a_full            | 355.058 / 355.072 | 407.785 / 407.216 | 360.801 / 360.590 | waits observed             |
-| c1a_reindex         | 356.305 / 356.310 | 407.869 / 407.635 | 359.952 / 359.718 | waits observed             |
-| c1a_reuse           | 318.922 / 319.036 | 370.497 / 370.286 | 324.327 / 324.345 | waits observed             |
-| engram              | 129.540 / 130.424 | 180.733 / 180.513 | 128.981 / 127.993 | waits observed             |
-| full_wave_mix_chain |     9.065 / 8.994 |   63.237 / 63.109 |   12.658 / 12.601 | verified chain 434/434 ×10 |
-| mpmd_diamond        |     3.993 / 3.974 |   52.728 / 52.094 |     4.013 / 3.834 | waits observed             |
-
-窗口外（Device−AICore 均值）48.7–54.2 µs，与 12-07 WARNING 补采的 ~50 µs 一致（日志开销已修正口径）。Device 横向：链 63.24 仍优于 011 参考实现 78.23。
-
-## 5. 冷 Host 排表候选（同批，与 L0 均值比）
-
-| 用例 / 排表 key                |            零间隔胜者 | 1 µs 胜者 |           L0 差距 |
-| ------------------------------ | --------------------: | --------: | ----------------: |
-| swa / 0e7aed875                | 217.060（wait_aware） |   227.060 |   −3.82% / −8.05% |
-| c2a_full / a72386ce4           |               389.837 |   401.837 |  −8.92% / −11.64% |
-| c1a_reindex / 7283efe7         |               375.636 |   386.636 |   −5.15% / −7.84% |
-| c1a_reuse / db134efa           |               325.922 |   335.711 |   −2.15% / −5.00% |
-| engram / 8a47d585              |               152.392 |   156.392 | −15.00% / −17.17% |
-| full_wave_mix_chain / 515e90ff |         5.435（cold） |    10.435 | +66.79% / −13.13% |
-| mpmd_diamond / ee2b369a        |         4.810（cold） |     6.810 | −16.99% / −41.37% |
-
-## 6. 六段链分解（对比前版与 011）
-
-| 指标         | 本批 019cbf428（WARN） | 前版 f377a7cd1（WARN 补采） | 011 参考 cfcedc28f |
-| ------------ | ---------------------: | --------------------------: | -----------------: |
-| L2 窗口      |        12.658 / 12.601 |             12.183 / 12.014 |      9.886 / 9.900 |
-| AICore L0    |          9.065 / 8.994 |               9.873 / 9.730 |              8.500 |
-| Device L0    |        63.237 / 63.109 |             64.252 / 64.085 |             78.228 |
-| 零间隙模型   |          3.640 / 3.600 |               3.740 / 3.700 |              3.020 |
-| 段间空白合计 |      **3.548 / 3.529** |               4.046 / 4.030 |              2.521 |
-| 段内错峰     |      **5.183 / 5.128** |               4.087 / 4.009 |              4.088 |
-| 量化余项     |          0.287 / 0.298 |               0.310 / 0.312 |              ~0.26 |
-
-- 逐边空白（均值/P50）：t0→t1 0.916/0.925、t1→t2 0.938/0.905、t2→t3 0.428/0.425、t3→t4 0.841/0.750、t4→t5 0.423/0.421（前版 0.951/1.034/0.465/1.148/0.448）——**五边全面收窄**，t3→t4 −0.31 µs 最大。
-- 对 011 的 +2.77 µs 分解：核变重 +0.62（PTO-ISA b226bae3f 重编）+ 段间空白 **+1.03**（前版 +1.53，显著收窄）+ 段内错峰 **+1.10**（前版 ±0.00，本批恶化）+ 量化 +0.03。
-- 错峰上升与"本批仅 1 种实际落核形状"相关：重基后运行时落核/排表变化把改善从段间空白转移到了段内错峰，净窗口与前版持平（12.66 vs 12.18，批间波动内）。**HSCB 交接本身（空白）已是 011 以来最好水平。**
-- HSCB 验证：五个阈值 54/162/216/324/326、终点 434/434、正常返回，10/10 轮通过。
-
-## 7. 归档
-
-- 本地：`bluezone-1203/hscb-suite-rebase-20261208/`（a6-calendar-table.md、summary.md、summary.json、rebase-summary.md、port-fix.patch）
-- 服务器：worktree `src/simpler-a6-hscb-rebase-20261208`（含未提交补丁，勿清理）；batch `build/hscb-rebase-20261208`（prepared/ + results/ 21 趟原始数据）
-- 前版基线：`hscb-suite-20261207/`（f377a7cd1 批 + WARNING 补采）
-本轮目标是在重基并补齐编译适配的 **`ff4f1003c`** 上交付七个固定切片的完整性能表。运行时基于官方主线 `d99a2dcfa`，PTO-ISA pin 为 `b226bae3f`。12 月 7 日的七例数据保留为前一版基线。[12 月 7 日七例验收表](comparison.md#本仓-a6-七例验收表)
+复跑采用下载版 **`ff4f1003c`**，覆盖同一套七个固定切片。运行时基于官方主线 `d99a2dcfa`，PTO-ISA pin 为 `b226bae3f`。12 月 7 日的七例数据保留为前一版基线。[12 月 7 日七例验收表](comparison.md#本仓-a6-七例验收表)
 
 | 顺序 | 执行项 | 产出 |
 | ---- | ------ | ---- |
