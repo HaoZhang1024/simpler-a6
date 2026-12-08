@@ -19,8 +19,21 @@ from types import SimpleNamespace
 import pytest
 from simpler._binding_revision import BindingNeedsBuild, check_binding_revision
 
+from simpler_setup import pto_isa
 from simpler_setup.a6_calendar_manifest import record_build, verified_build
-from simpler_setup.runtime_builder import _runtime_source_stamp
+from simpler_setup.runtime_builder import RuntimeBuilder, RuntimeCompiler, _runtime_source_stamp
+
+
+@pytest.mark.parametrize("target", ["aicore", "aicpu"])
+def test_a6_hbg_device_targets_include_pinned_pto_isa(tmp_path, monkeypatch, target):
+    config_dir = tmp_path / "host_build_graph"
+    pto = tmp_path / "pto-isa"
+    monkeypatch.setattr(pto_isa, "ensure_pto_isa_root", lambda: str(pto))
+    monkeypatch.setattr(RuntimeCompiler, "get_instance", lambda platform: object())
+    layout = {target: {"include_dirs": ["runtime"], "source_dirs": [target]}}
+    includes, sources = RuntimeBuilder("a6")._resolve_target_dirs(config_dir, layout, target)
+    assert includes == [str(config_dir / "runtime"), str(pto / "include")]
+    assert sources == [str(config_dir / target)]
 
 
 def commit(root):

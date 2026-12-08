@@ -11,6 +11,7 @@ project(dsv41_native_runner LANGUAGES CXX)
 get_filename_component(SIMPLER_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 add_compile_definitions(SIMPLER_PLATFORM_A6=1)
 set(COMMON "${SIMPLER_ROOT}/src/common")
+set(A5_PLATFORM "${SIMPLER_ROOT}/src/a5/platform")
 add_executable(native-runner
     runner.cpp
     ${COMMON}/worker/chip_worker.cpp
@@ -18,10 +19,10 @@ add_executable(native-runner
     ${COMMON}/worker/runtime_module.cpp
     ${COMMON}/worker/chip_run_lane.cpp
     ${COMMON}/worker/device_fault_monitor_host.cpp
-    ${COMMON}/platform_comm/ccu/ccu_native_module.cpp
-    ${COMMON}/platform_comm/ccu/ccu_run_lifecycle.cpp
-    ${COMMON}/platform_comm/ccu/ccu_domain_owner.cpp
-    ${COMMON}/platform_comm/ccu/ccu_domain_registration.cpp
+    ${A5_PLATFORM}/shared/host/ccu/ccu_native_module.cpp
+    ${A5_PLATFORM}/shared/host/ccu/ccu_run_lifecycle.cpp
+    ${A5_PLATFORM}/shared/host/ccu/ccu_domain_owner.cpp
+    ${A5_PLATFORM}/shared/host/ccu/ccu_domain_registration.cpp
     ${COMMON}/log/host_log.cpp
     ${COMMON}/log/unified_log_host.cpp
     ${COMMON}/task_interface/assert_compat.cpp
@@ -39,6 +40,7 @@ target_include_directories(native-runner PRIVATE
     ${COMMON}/platform/include/common
     ${COMMON}/platform/include/host
     ${COMMON}/log/include
+    ${A5_PLATFORM}/include
 )
 target_link_libraries(native-runner PRIVATE ${CMAKE_DL_LIBS} pthread rt)
 

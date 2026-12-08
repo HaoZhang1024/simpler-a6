@@ -308,9 +308,9 @@ class RuntimeBuilder:
         source_dirs = [str((config_dir / p).resolve()) for p in cfg["source_dirs"]]
         tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
         if tmr_uses_pto or (
-            self._arch == "a5"
+            self._arch in ("a5", "a6")
             and config_dir.name == "host_build_graph"
-            and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
+            and (target == "aicore" or (target == "aicpu" and self._variant == "onboard"))
         ):
             from .pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
@@ -464,7 +464,9 @@ class RuntimeBuilder:
         if a6_completion_counters != "cntnotify":
             root = a6_completion_build_root(a6_completion_counters)
             if not (
-                a6_calendar and build and self._LIB_DIR.resolve() == root / "lib"
+                a6_calendar
+                and build
+                and self._LIB_DIR.resolve() == root / "lib"
                 and self._CACHE_DIR.resolve() == root / "cache"
             ):
                 raise ValueError("A6 GM comparison requires isolated cache and library directories")
