@@ -1,6 +1,6 @@
 # A6 HSCB 日历调度 · 黄区交接
 
-本轮目标是在重基后的 **`019cbf428`** 上交付七个固定切片的完整性能表。运行时基于官方主线 `d99a2dcfa`，PTO-ISA pin 为 `b226bae3f`。12 月 7 日的七例数据保留为前一版基线。[12 月 7 日七例验收表](comparison.md#本仓-a6-七例验收表)
+本轮目标是在重基并补齐编译适配的 **`ff4f1003c`** 上交付七个固定切片的完整性能表。运行时基于官方主线 `d99a2dcfa`，PTO-ISA pin 为 `b226bae3f`。12 月 7 日的七例数据保留为前一版基线。[12 月 7 日七例验收表](comparison.md#本仓-a6-七例验收表)
 
 | 顺序 | 执行项 | 产出 |
 | ---- | ------ | ---- |
@@ -10,29 +10,56 @@
 
 七例为 SWA、C2A full、C1A reindex、C1A reuse、Engram、六段 MIX 链和均衡 MPMD 菱形。采集入口先跑六段链，再跑菱形及五个业务用例。
 
-## 1. 准备七例
+## 1. 复用原环境并准备七例
 
-如果已经在 `019cbf428` 上运行，留在同一 checkout 和批次目录，直接执行下面的 `prepare`。入口会复用已核验的 runtime 包和六段链 prepared，并补齐其余六例。新部署用下列命令在旧目录旁下载实测提交。
+在黄区**上一轮已经能跑的 Simpler 目录和终端**执行。沿用该终端的 CANN 9.3.0、Python/venv、CMake、Ninja 和 OR-Tools。新目录只拉 Simpler 交付提交，脚本从该 checkout 导入 Simpler 工具。已确认七例的冻结任务、设备 C++、边界输入和参考输出与旧验收版一致，备齐的文件随仓库下载。蓝区已在原有 CANN 9.3.0 和 venv 下编出运行库、native-runner 和七例。
 
-~~~bash
-git init simpler-a6-hscb-rebase-20261208
-cd simpler-a6-hscb-rebase-20261208
-git fetch --depth 1 https://github.com/HaoZhang1024/simpler-a6.git 019cbf428d026240051f040417d2ccc305297200
-git switch --detach FETCH_HEAD
-~~~
-
-加载黄区现有的 CANN 9.3.0 和 Python 环境，再运行：
+下面的命令会优先用当前 checkout 的 PTO-ISA 本地 Git 对象。已有其他本地镜像时，可把 `A6_PTO_CACHE` 指向它。缓存内没有新 pin 时，准备入口按交付 pin 下载对应 PTO-ISA。安装环境和原批数据保留在原位置。
 
 ~~~bash
-git rev-parse --short=12 HEAD
+a6_old=$(git rev-parse --show-toplevel) || exit 1
+a6_rev=ff4f1003c5272df0bd3f983448d5c2c2c141888a
+a6_checkout="$(dirname "$a6_old")/simpler-a6-hscb-dec08-fixed"
+
+if [ "$(git -C "$a6_old" rev-parse HEAD)" = "$a6_rev" ]; then
+  a6_checkout="$a6_old"
+else
+  if [ ! -e "$a6_checkout" ]; then
+    git init -q "$a6_checkout" || exit 1
+  fi
+  if [ "$(git -C "$a6_checkout" rev-parse --show-toplevel 2>/dev/null)" = "$a6_checkout" ] &&
+     ! git -C "$a6_checkout" rev-parse --verify HEAD >/dev/null 2>&1; then
+    git -C "$a6_checkout" fetch --no-tags --depth 1 \
+      https://github.com/HaoZhang1024/simpler-a6.git "$a6_rev" || exit 1
+    git -C "$a6_checkout" switch --detach FETCH_HEAD || exit 1
+  fi
+fi
+
+cd "$a6_checkout" || exit 1
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" != "$a6_checkout" ] ||
+   [ "$(git rev-parse HEAD 2>/dev/null)" != "$a6_rev" ]; then
+  printf 'Expected A6 checkout %s in %s\n' "$a6_rev" "$a6_checkout" >&2
+  exit 1
+fi
+
 export PYTHONPATH="$PWD/python:$PWD"
-export batch="$PWD/build/hscb-rebase-20261208"
-mkdir -p "$batch/tmp"
+export batch="$PWD/build/hscb-limits-dec08-fixed"
+mkdir -p "$batch/tmp" || exit 1
 export TMPDIR="$batch/tmp"
+a6_pto_pin=$(cat pto_isa.pin)
+a6_pto_cache="${A6_PTO_CACHE:-$a6_old/build/pto-isa}"
+if [ ! -e build/pto-isa ] && git -C "$a6_pto_cache" cat-file -e "$a6_pto_pin^{commit}" 2>/dev/null; then
+  a6_isa_tmp=$(mktemp -d "$TMPDIR/pto-isa.XXXXXX") || exit 1
+  git init -q "$a6_isa_tmp" || exit 1
+  git -C "$a6_isa_tmp" fetch --no-tags --depth 1 "$a6_pto_cache" "$a6_pto_pin" || exit 1
+  git -C "$a6_isa_tmp" switch --detach FETCH_HEAD || exit 1
+  mv "$a6_isa_tmp" build/pto-isa || exit 1
+fi
+
 python3 tests/support/a6_calendar/field_hscb.py prepare "$batch" --jobs 8
 ~~~
 
-用本仓的 `pto_isa.pin`。已有 PTO-ISA 镜像时可提前检出该提交到 `build/pto-isa`，保留 Git 元数据。准备成功会打印七行 `prepared`。
+准备成功应打印七行 `prepared`。本轮主线改了日历布局并更新 PTO-ISA，四份运行时产物和目标 callable 由入口在现有工具链下重建。重复执行同一批次时，复用本次已准备好的包。当前交付已同步主线的 A6 设备 include 和 native-runner 平台源码位置。
 
 ## 2. 同卡完成七例
 
