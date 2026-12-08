@@ -226,8 +226,8 @@ def test_importing_simpler_installs_no_forwarding_handler():
     """The extension must stay off the import path of the logging surface.
 
     `import simpler` has to keep working when `_task_interface` is missing or
-    stale — the build-stamp guard raises on every source-tree move until a
-    rebuild — so the handler is installed where the threshold is seeded, not here.
+    stale — the build-stamp guard can reject an incompatible extension — so
+    the handler is installed where the threshold is seeded, not here.
     """
     code = (
         "import simpler, logging; "

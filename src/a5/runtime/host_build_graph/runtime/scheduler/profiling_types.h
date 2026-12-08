@@ -178,6 +178,7 @@ enum class PercounterTaskEventKind : uint32_t {
     RangeEnterBegin,
     GraphReadyObserved,
     RangeEntered,
+    HscbWaitSatisfied,
 };
 
 struct PercounterTaskEvent {

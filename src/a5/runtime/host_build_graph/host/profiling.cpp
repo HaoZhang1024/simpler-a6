@@ -52,6 +52,8 @@ const char *task_event_name(PercounterTaskEventKind kind) {
     switch (kind) {
     case PercounterTaskEventKind::RowBegin:
         return "row_begin";
+    case PercounterTaskEventKind::HscbWaitSatisfied:
+        return "hscb_wait_satisfied";
     case PercounterTaskEventKind::InputsReady:
         return "inputs_ready";
     case PercounterTaskEventKind::MixReleaseObserved:
@@ -134,6 +136,8 @@ bool export_profile(const ProfileOwner &owner) {
             task_events << ",\"dispatch_cycles\":" << timing->dispatch << ",\"kernel_start_cycles\":" << timing->start
                         << ",\"finish_cycles\":" << timing->finish;
         }
+        if (event.kind == PercounterTaskEventKind::HscbWaitSatisfied)
+            task_events << ",\"group\":" << (event.detail >> 32) << ",\"threshold\":" << uint32_t(event.detail);
         if (event.kind == PercounterTaskEventKind::CompletionIssue) task_events << ",\"contribution\":" << event.detail;
         if (event.kind == PercounterTaskEventKind::DeferRegistered || source_worker != SIZE_MAX)
             task_events << ",\"deferred_group\":" << event.detail;
@@ -245,7 +249,12 @@ bool export_profile(const ProfileOwner &owner) {
         });
         if (!first_stream) streams << ',';
         first_stream = false;
-        streams << "{\"platform\":\"a5\",\"producer\":\"aicore\",\"scheduler_id\":" << worker
+#if defined(SIMPLER_PLATFORM_A6)
+        constexpr const char *platform = "a6";
+#else
+        constexpr const char *platform = "a5";
+#endif
+        streams << "{\"platform\":\"" << platform << "\",\"producer\":\"aicore\",\"scheduler_id\":" << worker
                 << ",\"worker_id\":" << worker << ",\"core_type\":\"" << (header.core_type == 0 ? "aic" : "aiv")
                 << "\",\"physical_core_id\":" << header.physical_core_id
                 << ",\"cluster_index\":" << header.cluster_index << ",\"cluster_lane\":" << header.cluster_lane
@@ -322,6 +331,28 @@ bool export_profile(const ProfileOwner &owner) {
     };
     emit_task_ids("folded_task_ids", owner.folded_task_indices);
     emit_task_ids("inline_completed_task_ids", owner.inline_completed_task_indices);
+    if constexpr (CALENDAR_USE_HSCB) {
+        const auto control = read_records<PercounterControl>(owner, layout.control_offset, 1).front();
+        const auto sinks = read_records<uint64_t>(owner, layout.sinks_offset, control.sink_count);
+        const auto base = reinterpret_cast<uint64_t>(owner.device);
+        task_events << ",\"hscb_group_count\":" << control.hscb_group_count << ",\"hscb_terminal\":[";
+        bool first = true;
+        for (const auto task : sinks) {
+            if (task >= layout.task_count) throw std::runtime_error("invalid HSCB sink task");
+            const auto offset = layout.counters_offset + task * sizeof(PercounterCounter);
+            const auto counter = read_records<PercounterCounter>(owner, offset, 1).front();
+            if (counter.hscb_group_plus_one == 0) continue;
+            const auto address = counter.completion_notify_address;
+            if (address < base || address % alignof(CalendarGmCounter) != 0)
+                throw std::runtime_error("invalid HSCB sink watermark address");
+            const auto observed = read_records<uint32_t>(owner, address - base, 1).front();
+            if (!first) task_events << ',';
+            first = false;
+            task_events << "{\"task_id\":" << task << ",\"group\":" << counter.hscb_group_plus_one - 1
+                        << ",\"target\":" << counter.completion_notify_target << ",\"observed\":" << observed << '}';
+        }
+        task_events << ']';
+    }
     task_events << '}';
     const auto aicpu =
         read_records<PercounterAicpuTiming>(owner, layout.aicpu_profile_offset, PLATFORM_MAX_AICPU_THREADS);

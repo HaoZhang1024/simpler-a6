@@ -18,18 +18,31 @@ from pathlib import Path
 from typing import Optional
 
 from .environment import PROJECT_ROOT
-from .platform_info import TARGETS, load_build_config, parse_platform
+from .platform_info import TARGETS, discover_runtimes, load_build_config, parse_platform, runtime_source_arch
 from .runtime_compiler import RuntimeCompiler
 
 logger = logging.getLogger(__name__)
 
 _GIT_COMMIT_FILE = ".git_commit"
+A6_COMPLETION_BACKENDS = ("cntnotify", "gm-lddev", "gm-atomic", "hscb")
 _DEFAULT_PROFILING_CONFIG = {
     "SIMPLER_DFX": "1",
     "SIMPLER_ORCH_PROFILING": "0",
     "SIMPLER_SCHED_PROFILING": "0",
     "SIMPLER_TENSORMAP_PROFILING": "0",
 }
+
+
+def a6_completion_build_root(backend: str) -> Path:
+    """Separate A6 benchmark variants from the runtime loaded by default."""
+    if backend not in A6_COMPLETION_BACKENDS:
+        raise ValueError(f"unknown A6 completion counter backend: {backend}")
+    root = PROJECT_ROOT / "build"
+    if backend != "cntnotify":
+        root = root / "a6-comparison" / backend
+    if root.resolve() != root:
+        raise ValueError(f"A6 comparison must use a local build root: {root}")
+    return root
 
 
 def platform_embeds_pto_isa(platform: str) -> bool:
@@ -41,7 +54,7 @@ def platform_embeds_pto_isa(platform: str) -> bool:
     arch, variant = parse_platform(platform)
     if variant != "onboard":
         return False
-    return arch in {"a2a3", "a5"}
+    return arch in {"a2a3", "a5", "a6"}
 
 
 def _runtime_source_inputs(repo_root: Path) -> dict:
@@ -265,15 +278,11 @@ class RuntimeBuilder:
         runtime_root = PROJECT_ROOT
         self.runtime_root = runtime_root
 
-        self.runtime_dir = runtime_root / "src" / self._arch / "runtime"
-
-        # Discover available runtime implementations
-        self._runtimes = {}
-        if self.runtime_dir.is_dir():
-            for entry in sorted(self.runtime_dir.iterdir()):
-                config_path = entry / "build_config.py"
-                if entry.is_dir() and config_path.is_file():
-                    self._runtimes[entry.name] = config_path
+        self.runtime_dir = runtime_root / "src" / runtime_source_arch(self._arch) / "runtime"
+        self._runtimes = {
+            name: self.runtime_dir / name / "build_config.py"
+            for name in discover_runtimes(self._arch, root=runtime_root)
+        }
 
         # Create platform-configured compiler
         self._runtime_compiler = RuntimeCompiler.get_instance(platform=platform)
@@ -422,6 +431,7 @@ class RuntimeBuilder:
         *,
         build_shared: bool = True,
         profiling_config: Optional[dict[str, str]] = None,
+        a6_completion_counters: str = "cntnotify",
     ) -> RuntimeBinaries:
         """Return paths to compiled runtime binaries.
 
@@ -450,6 +460,14 @@ class RuntimeBuilder:
         self._validate_runtime(name)
 
         arch, variant = self._arch, self._variant
+        a6_calendar = arch == "a6" and variant == "onboard" and name == "host_build_graph"
+        if a6_completion_counters != "cntnotify":
+            root = a6_completion_build_root(a6_completion_counters)
+            if not (
+                a6_calendar and build and self._LIB_DIR.resolve() == root / "lib"
+                and self._CACHE_DIR.resolve() == root / "cache"
+            ):
+                raise ValueError("A6 GM comparison requires isolated cache and library directories")
         output_dir = self._LIB_DIR / arch / variant / name
         # Per-arch shared destination for libsimpler_aicpu_dispatcher.so. The
         # dispatcher has no runtime-specific code, so all runtimes on a given
@@ -482,6 +500,9 @@ class RuntimeBuilder:
         def _compile_target(target: str) -> Path:
             include_dirs, source_dirs = self._resolve_target_dirs(config_dir, build_config, target)
             defines = dict(effective_profiling_config or {})
+            if a6_calendar:
+                defines["SIMPLER_A6_COMPLETION_COUNTERS"] = a6_completion_counters
+                defines["SIMPLER_RUNTIME_NAME"] = name
             # Pin-resolved checkout path for CMake include dirs (#1403). Needed by
             # host (SDMA workspace manager) and by aicore (the SDMA warmup kernel's
             # vector-only target). Prefer the path already resolved on the
@@ -544,7 +565,8 @@ class RuntimeBuilder:
             aicore_path = fut_aicore.result()
             sim_context_path = fut_sim_ctx.result() if fut_sim_ctx else None
 
-        self._place_compile_commands(name)
+        if a6_completion_counters == "cntnotify":
+            self._place_compile_commands(name)
         if self._requires_pto_isa_metadata_validation():
             from . import pto_isa  # noqa: PLC0415
 

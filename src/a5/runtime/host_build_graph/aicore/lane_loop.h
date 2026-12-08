@@ -71,6 +71,12 @@ struct LaneConfig {
     mutable __gm__ ChipSwimlaneAicoreTaskRecord *pending_stream_record{nullptr};
     uint32_t barrier_count{0};
     __gm__ volatile uint32_t *lifecycle_notify;
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+    mutable uint32_t hscb_groups{0};
+    mutable uint64_t hscb_timeout_cycles{0};
+    mutable uint64_t hscb_last_progress{0};
+    mutable uint64_t hscb_last_exit_poll{0};
+#endif
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
     uint64_t pmu_reg_base{0};
@@ -359,7 +365,7 @@ inline __aicore__ bool percounter_run_task(
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
     }
-#if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
+#if defined(__CCE_AICORE__) && defined(__DAV_VEC__) && !defined(SIMPLER_PLATFORM_A6)
     // Apply the A5 vector-core defaults directly before entering the callable.
     constexpr uint64_t pmu_enable = 1ULL;
     constexpr uint64_t fp_saturation = 1ULL << 48;
@@ -537,7 +543,11 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     cfg.bind_ssbuf(percounter_ssbuf_region(platform_ssbuf_hardware_base_address()));
     auto *context = cfg.lane_context;
     context->global.sub_block_id = cfg.cluster_lane == 2 ? 1 : 0;
+#if defined(SIMPLER_PLATFORM_A6)
+    context->global.async_present = 0;
+#else
     context->global.async_present = 1;
+#endif
     context->global.async_image_address = reinterpret_cast<uint64_t>(control);
     context->global.async_image_bytes = binding.image_bytes;
     context->global.async_run_epoch = binding.run_epoch;

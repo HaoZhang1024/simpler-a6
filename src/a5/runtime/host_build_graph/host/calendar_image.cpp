@@ -42,7 +42,7 @@ bool first_mix_row_waits_for_cube(
     const auto &follower = plan.rows[first];
     const auto join = follower.local_join;
     if (join == CALENDAR_NO_JOIN || join >= plan.joins.size() || plan.joins[join].leader_lane != 0) return false;
-    const auto cube = (worker - clusters) / 2;
+    const auto cube = calendar_detail::worker_cluster(clusters, worker);
     if (plan.indices[cube] == plan.indices[cube + 1]) return false;
     const auto &leader = plan.rows[plan.indices[cube]];
     const auto &task = phase.tasks[percounter_order_task_id(follower.entry)];
@@ -117,11 +117,12 @@ bool build_range_calendar(
         total_tasks += static_cast<uint32_t>(tasks);
     }
     image.completion.tasks.resize(total_tasks);
+    if constexpr (CALENDAR_USE_HSCB) image.hscb_executable.resize(total_tasks);
     CompletionChains chains(image.completion);
     const uint32_t patch_offset = graphs.invocation_count == 0 ? 0 : image.allocate<CalendarDispatchPatch>(total_tasks);
     if (graphs.invocation_count != 0 && patch_offset == 0) return false;
 
-    const uint32_t workers = clusters * 3;
+    const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     std::vector<std::vector<RangeRecord>> ranges(workers);
     std::map<const CalendarPlan *, RangeCalendarTemplate> templates;
     uint32_t sequence_base = 0;
@@ -221,6 +222,10 @@ bool build_range_calendar(
         for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
             const uint32_t global = physical_task(task, phase, body_base);
             const auto &task_input = phase.tasks[task];
+            if constexpr (CALENDAR_USE_HSCB) {
+                image.hscb_executable[global] = graph == nullptr && task_input.active_mask != 0 &&
+                                                !task_input.has_predicate && !task_input.may_defer;
+            }
             if (task_input.sync_start) {
                 const uint32_t domain = task_input.is_mix ? 2 : task_input.core_type_index;
                 image.sync_widths[domain] =
@@ -238,8 +243,9 @@ bool build_range_calendar(
                          static_cast<uint32_t>(producers.size())}
                     );
                 }
-                const auto kind = group != UINT32_MAX ? RangeCalendarImage::WaitKind::FUSED_PRODUCER :
-                                                        RangeCalendarImage::WaitKind::COMPLETION;
+                auto kind = RangeCalendarImage::WaitKind::COMPLETION;
+                if (group != UINT32_MAX) kind = RangeCalendarImage::WaitKind::FUSED_PRODUCER;
+                else if (fanin) kind = RangeCalendarImage::WaitKind::FANIN_PRODUCER;
                 for (size_t i = 0; i < producers.size(); ++i) {
                     const int32_t producer = producers[i];
                     if (producer < 0 || static_cast<uint32_t>(producer) >= task) return false;
@@ -300,7 +306,7 @@ bool build_range_calendar(
             image.extras.push_back({extra_offset, global, shell});
             CalendarDispatchPatch patch{};
             if (task_input.has_predicate) patch.predicate_extra_offset = extra_offset;
-            for (uint32_t role = 0; role < 3; ++role) {
+            for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
                 const uint32_t index = role_bindings[role];
                 if (index == UINT32_MAX) continue;
                 const auto offset = static_cast<uint32_t>(bindings + index * sizeof(CalendarDispatch));

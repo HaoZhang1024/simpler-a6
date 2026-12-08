@@ -37,6 +37,34 @@
 
 namespace simpler::percounter {
 
+inline constexpr uint64_t CALENDAR_COUNTER_CNTNOTIFY = 0;
+inline constexpr uint64_t CALENDAR_COUNTER_GM_LDDEV = 1;
+inline constexpr uint64_t CALENDAR_COUNTER_GM_ATOMIC = 2;
+inline constexpr uint64_t CALENDAR_COUNTER_HSCB = 3;
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+#if !defined(SIMPLER_PLATFORM_A6) || defined(SIMPLER_A6_GM_COUNTER_LOAD)
+#error "HSCB requires a single A6 calendar completion backend"
+#endif
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = CALENDAR_COUNTER_HSCB;
+#elif defined(SIMPLER_A6_GM_COUNTER_LOAD)
+#if !defined(SIMPLER_PLATFORM_A6)
+#error "GM completion counters require A6"
+#endif
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = SIMPLER_A6_GM_COUNTER_LOAD;
+static_assert(
+    CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_LDDEV || CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_GM_ATOMIC
+);
+#else
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = CALENDAR_COUNTER_CNTNOTIFY;
+#endif
+inline constexpr bool CALENDAR_COMPLETION_IN_GM = CALENDAR_COUNTER_MODE != CALENDAR_COUNTER_CNTNOTIFY;
+inline constexpr bool CALENDAR_USE_HSCB = CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_HSCB;
+
+struct alignas(64) CalendarGmCounter {
+    uint32_t value;
+};
+static_assert(sizeof(CalendarGmCounter) == 64);
+
 struct PercounterMixSignal {
     volatile uint32_t arrive[PLATFORM_CORES_PER_BLOCKDIM];
     volatile uint32_t release[PLATFORM_CORES_PER_BLOCKDIM];
@@ -69,6 +97,7 @@ struct alignas(128) PercounterCounter {
     uint64_t calendar_barrier_defer_pending;
     uint64_t calendar_barrier_sim_arrived;
     uint64_t calendar_barrier_sim_entered;
+    uint32_t hscb_group_plus_one;  // Zero selects the ordinary completion counter.
 };
 static_assert(sizeof(PercounterCounter) == 128);
 
@@ -228,6 +257,7 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error_task;
     uint64_t lane_error_detail;
     UrmaRunBindings urma;
+    uint64_t completion_counter_mode;
 
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.
@@ -235,6 +265,9 @@ struct alignas(128) PercounterControl {
     uint64_t async_settled;
     uint64_t aicpu_profile_offset;
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
+    uint32_t hscb_group_count;
+    uint32_t hscb_groups_ready;  // Worker 0 publishes the initialized queue ID plus one.
+    uint64_t hscb_progress_cycle;
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
 };

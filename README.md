@@ -1,5 +1,7 @@
 # simpler — Simple Runtime
 
+[A6 CntNotify calendar: build, workloads and hardware handoff](docs/zh-cn/a6-calendar/README.md)
+
 **Make writing runtime simpler.**
 
 Modular runtime for building and executing task dependency graphs on Ascend devices with coordinated AICPU and AICore execution. Three independently compiled programs (Host `.so`, AICPU `.so`, AICore `.o`) work together through clearly defined APIs.

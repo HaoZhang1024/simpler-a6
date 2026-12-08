@@ -10,6 +10,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -57,16 +58,22 @@ def test_clone_lands_on_pinned_commit(tmp_path, monkeypatch):
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
         calls.append(args)
+        if args[0] == "clone":
+            (Path(args[-1]) / "include").mkdir(parents=True)
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa._clone(target, PIN_A, verbose=False)
+    source = calls[0][-1]
+    assert Path(source).parent.parent == target.parent
     assert calls == [
-        ["clone", "--no-checkout", "https://github.com/hw-native-sys/pto-isa.git", str(target)],
+        ["clone", "https://github.com/hw-native-sys/pto-isa.git", source],
         ["checkout", "--detach", "--force", PIN_A],
+        ["--no-optional-locks", "status", "--porcelain"],
     ]
+    assert list(target.parent.iterdir()) == [target]
 
 
 def test_clone_falls_back_to_gitcode_after_three_github_pin_failures(tmp_path, monkeypatch):
@@ -79,12 +86,14 @@ def test_clone_falls_back_to_gitcode_after_three_github_pin_failures(tmp_path, m
     monkeypatch.setattr(pto_isa.time, "sleep", sleeps.append)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args[:2] == ["clone", "--no-checkout"]
-        clone_remotes.append(args[2])
+        assert args[0] == "clone"
+        clone_remotes.append(args[-2])
+        (Path(args[-1]) / "include").mkdir(parents=True)
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
     monkeypatch.setattr(pto_isa, "_land_on_commit", lambda *args, **kwargs: next(land_results))
+    monkeypatch.setattr(pto_isa, "_is_pristine_at_commit", lambda *args, **kwargs: True)
 
     assert pto_isa._clone(target, PIN_A, verbose=False)
     assert clone_remotes == [
@@ -104,14 +113,17 @@ def test_clone_falls_back_to_gitcode_after_three_github_clone_failures(tmp_path,
     monkeypatch.setattr(pto_isa.time, "sleep", lambda _seconds: None)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args[:2] == ["clone", "--no-checkout"]
-        remote = args[2]
+        assert args[0] == "clone"
+        remote = args[-2]
         clone_remotes.append(remote)
         returncode = 1 if remote == "https://github.com/hw-native-sys/pto-isa.git" else 0
+        if returncode == 0:
+            (Path(args[-1]) / "include").mkdir(parents=True)
         return subprocess.CompletedProcess(["git", *args], returncode=returncode, stdout="", stderr="unavailable")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
     monkeypatch.setattr(pto_isa, "_land_on_commit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(pto_isa, "_is_pristine_at_commit", lambda *args, **kwargs: True)
 
     assert pto_isa._clone(target, PIN_A, verbose=False)
     assert clone_remotes == [
@@ -120,6 +132,48 @@ def test_clone_falls_back_to_gitcode_after_three_github_clone_failures(tmp_path,
         "https://github.com/hw-native-sys/pto-isa.git",
         "https://gitcode.com/luohuan40/pto-isa.git",
     ]
+
+
+def test_staged_clone_failure_preserves_existing_checkout(tmp_path, monkeypatch):
+    target = tmp_path / "pto-isa"
+    (target / ".git").mkdir(parents=True)
+    local = target / "local.txt"
+    local.write_text("existing local change")
+    monkeypatch.setattr(pto_isa, "_is_git_available", lambda: True)
+    monkeypatch.setattr(pto_isa.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        pto_isa,
+        "_run_git",
+        lambda *args, **kwargs: subprocess.CompletedProcess(["git"], 1, stdout="", stderr="unavailable"),
+    )
+
+    assert not pto_isa._clone(target, PIN_A, verbose=False)
+    assert local.read_text() == "existing local change"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_publish_preserves_previous_checkout(tmp_path):
+    target, candidate = tmp_path / "pto-isa", tmp_path / "fresh"
+    (target / ".git").mkdir(parents=True)
+    (target / "local.txt").write_text("existing local change")
+    (candidate / "include").mkdir(parents=True)
+
+    pto_isa._publish_clone(candidate, target)
+
+    assert (target / "include").is_dir()
+    [saved] = tmp_path.glob("pto-isa.saved-*/local.txt")
+    assert saved.read_text() == "existing local change"
+
+
+def test_clone_refuses_linked_worktree(tmp_path, monkeypatch):
+    target = tmp_path / "pto-isa"
+    target.mkdir()
+    (target / ".git").write_text("gitdir: /a/different/repository")
+    monkeypatch.setattr(pto_isa, "_is_git_available", lambda: True)
+    monkeypatch.setattr(pto_isa, "_run_git", lambda *args, **kwargs: pytest.fail("unexpected clone"))
+
+    assert not pto_isa._clone(target, PIN_A, verbose=False)
+    assert (target / ".git").read_text() == "gitdir: /a/different/repository"
 
 
 def test_ensure_pto_isa_root_reuses_pristine_checkout(tmp_path, monkeypatch):
@@ -135,7 +189,7 @@ def test_ensure_pto_isa_root_reuses_pristine_checkout(tmp_path, monkeypatch):
         "_is_pristine_at_commit",
         lambda path, commit, verbose=False: checked.append((path, commit)) or True,
     )
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa.ensure_pto_isa_root(verbose=True) == str(clone_path.resolve())
     assert checked == [(clone_path, PIN_A)]  # reused as-is, no checkout, no clone
@@ -157,7 +211,7 @@ def test_ensure_pto_isa_root_clones_when_missing(tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(pto_isa, "_clone", fake_clone)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa.ensure_pto_isa_root() == str(clone_path.resolve())
     assert events == [("clone", clone_path, PIN_A)]
@@ -181,7 +235,7 @@ def test_ensure_pto_isa_root_reclones_when_not_pristine(tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(pto_isa, "_clone", fake_clone)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa.ensure_pto_isa_root() == str(clone_path.resolve())
     # A dirty/wrong-revision cache is re-cloned fresh, never checked out in place.
@@ -195,7 +249,7 @@ def test_ensure_pto_isa_root_rejects_when_reclone_lands_wrong_commit(tmp_path, m
     monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: PIN_A)
     monkeypatch.setattr(pto_isa, "get_pto_isa_clone_path", lambda: clone_path)
     monkeypatch.setattr(pto_isa, "_is_pristine_at_commit", lambda path, commit, verbose=False: False)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_B)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_B)
     monkeypatch.setattr(pto_isa, "_clone", lambda path, commit, verbose=False: True)
 
     with pytest.raises(OSError, match="PTO-ISA not available"):
@@ -203,10 +257,10 @@ def test_ensure_pto_isa_root_rejects_when_reclone_lands_wrong_commit(tmp_path, m
 
 
 def test_is_pristine_at_commit_true_when_clean_and_at_pin(tmp_path, monkeypatch):
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
-        assert args == ["status", "--porcelain"]
+        assert args == ["--no-optional-locks", "status", "--porcelain"]
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
@@ -214,7 +268,7 @@ def test_is_pristine_at_commit_true_when_clean_and_at_pin(tmp_path, monkeypatch)
 
 
 def test_is_pristine_at_commit_false_when_dirty(tmp_path, monkeypatch):
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     def fake_run_git(args, cwd=None, timeout=30, check=False):
         return subprocess.CompletedProcess(
@@ -226,10 +280,81 @@ def test_is_pristine_at_commit_false_when_dirty(tmp_path, monkeypatch):
 
 
 def test_is_pristine_at_commit_false_when_wrong_head(tmp_path, monkeypatch):
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_B)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_B)
     monkeypatch.setattr(pto_isa, "_run_git", lambda *a, **k: pytest.fail("status must not run for a wrong HEAD"))
 
     assert not pto_isa._is_pristine_at_commit(tmp_path, PIN_A, verbose=False)
+
+
+@pytest.mark.parametrize(("operation", "first_timeout"), [("rev-parse", 5), ("status", 30)])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_cache_verification_timeout_never_triggers_clone(tmp_path, monkeypatch, operation, first_timeout, recovers):
+    checkout = tmp_path / "pto-isa"
+    (checkout / "include").mkdir(parents=True)
+    header = checkout / "include" / "pinned.h"
+    header.write_text("cached")
+    timeouts, sleeps = [], []
+
+    monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_clone_path", lambda: checkout)
+    monkeypatch.setattr(pto_isa.time, "sleep", sleeps.append)
+    monkeypatch.setattr(pto_isa, "_clone", lambda *args, **kwargs: pytest.fail("verification triggered a clone"))
+
+    def fake_run_git(args, cwd=None, timeout=30, check=False):
+        assert cwd == checkout
+        if operation in args:
+            timeouts.append(timeout)
+            if len(timeouts) == 1 or not recovers:
+                raise subprocess.TimeoutExpired(["git", *args], timeout)
+        stdout = PIN_A if args[0] == "rev-parse" else ""
+        return subprocess.CompletedProcess(["git", *args], 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
+    if recovers:
+        assert pto_isa.ensure_pto_isa_root() == str(checkout.resolve())
+    else:
+        with pytest.raises(OSError, match=rf"verification unavailable: git .*{operation}.*Existing checkouts"):
+            pto_isa.ensure_pto_isa_root()
+
+    assert header.read_text() == "cached"
+    assert timeouts == [first_timeout, first_timeout * 2]
+    assert sleeps == [pto_isa._CHECK_RETRY_BACKOFF_S]
+
+
+def test_staged_verification_timeout_does_not_retry_clone_or_publish(tmp_path, monkeypatch, caplog):
+    target = tmp_path / "pto-isa"
+    (target / ".git").mkdir(parents=True)
+    local = target / "local.txt"
+    local.write_text("keep existing checkout")
+    calls, sleeps = [], []
+    monkeypatch.setattr(pto_isa, "_is_git_available", lambda: True)
+    monkeypatch.setattr(pto_isa.time, "sleep", sleeps.append)
+
+    def fake_run_git(args, cwd=None, timeout=30, check=False):
+        if args[0] == "clone":
+            calls.append(args[-2])
+            (Path(args[-1]) / "include").mkdir(parents=True)
+        if "status" in args:
+            raise subprocess.TimeoutExpired(["git", *args], timeout)
+        stdout = PIN_A if args[0] == "rev-parse" else ""
+        return subprocess.CompletedProcess(["git", *args], 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
+    with pytest.raises(OSError, match="PTO-ISA verification unavailable: git --no-optional-locks status"):
+        pto_isa._clone(target, PIN_A, verbose=True)
+    assert calls == [pto_isa._PTO_ISA_GITHUB_HTTPS]
+    assert sleeps == [pto_isa._CHECK_RETRY_BACKOFF_S]
+    assert "clone operation timed out" not in caplog.text
+    assert local.read_text() == "keep existing checkout"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_head_query_retains_best_effort_contract(tmp_path, monkeypatch):
+    def timed_out(args, cwd=None, timeout=30, check=False):
+        raise subprocess.TimeoutExpired(["git", *args], timeout)
+
+    monkeypatch.setattr(pto_isa, "_run_git", timed_out)
+    assert pto_isa.get_pto_isa_head(str(tmp_path)) == ""
 
 
 def test_land_on_commit_fetches_when_commit_is_missing(tmp_path, monkeypatch):
@@ -242,7 +367,7 @@ def test_land_on_commit_fetches_when_commit_is_missing(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa._land_on_commit(tmp_path, PIN_A, verbose=False)
     assert calls == [
@@ -264,7 +389,7 @@ def test_land_on_commit_falls_back_when_exact_fetch_is_unsupported(tmp_path, mon
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa._land_on_commit(tmp_path, PIN_A, verbose=False)
     assert calls == [
@@ -287,7 +412,7 @@ def test_land_on_commit_retries_dubious_ownership_with_safe_directory(tmp_path, 
         return subprocess.CompletedProcess(["git", *args], returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(pto_isa, "_run_git", fake_run_git)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     assert pto_isa._land_on_commit(tmp_path, PIN_A, verbose=False)
     assert calls == [
@@ -298,7 +423,7 @@ def test_land_on_commit_retries_dubious_ownership_with_safe_directory(tmp_path, 
 
 def test_write_pto_isa_build_metadata_records_pin_and_actual_head(tmp_path, monkeypatch):
     monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: PIN_A)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     pto_isa.write_pto_isa_build_metadata(tmp_path, str(tmp_path / "pto-isa"), [RUNTIME_A])
 
@@ -327,7 +452,7 @@ def test_write_pto_isa_build_metadata_preserves_other_runtime_entries(tmp_path, 
         + "\n"
     )
     monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: PIN_A)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_A)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_A)
 
     pto_isa.write_pto_isa_build_metadata(tmp_path, str(tmp_path / "pto-isa"), [RUNTIME_B])
 
@@ -338,7 +463,7 @@ def test_write_pto_isa_build_metadata_preserves_other_runtime_entries(tmp_path, 
 
 def test_write_pto_isa_build_metadata_rejects_mismatch(tmp_path, monkeypatch):
     monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: PIN_A)
-    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root: PIN_B)
+    monkeypatch.setattr(pto_isa, "get_pto_isa_head", lambda root, **kwargs: PIN_B)
 
     with pytest.raises(RuntimeError, match="PTO-ISA checkout mismatch"):
         pto_isa.write_pto_isa_build_metadata(tmp_path, str(tmp_path / "pto-isa"), [RUNTIME_A])

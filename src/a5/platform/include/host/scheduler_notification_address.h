@@ -10,10 +10,12 @@
  */
 #pragma once
 
-#include <cstdint>
+#include "common/soc_sram_addresses.h"
 
-// A complete, aligned SoC SRAM SET/read slot exposes the A5 atomic ADD alias.
-// Return zero when the supplied address has no verified ADD alias.
+// Calendar bindings must use an aligned SoC SRAM SET/read mapping.
 inline constexpr uint64_t a5_soc_sram_add_address(uint64_t set_address) {
-    return set_address != 0 && (set_address & UINT64_C(0x1f)) == 0 ? set_address + UINT64_C(0x08) : 0;
+    if (set_address == 0 || set_address % SOC_SRAM_SET_ALIGNMENT != 0 ||
+        set_address > UINT64_MAX - SOC_SRAM_ADD_OFFSET)
+        return 0;
+    return set_address + SOC_SRAM_ADD_OFFSET;
 }

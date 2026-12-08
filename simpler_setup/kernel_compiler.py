@@ -208,7 +208,7 @@ class KernelCompiler:
         # Map platform to architecture directory
         if platform in ("a2a3", "a2a3sim"):
             self.platform_dir = self.project_root / "src" / "a2a3" / "platform"
-        elif platform in ("a5", "a5sim"):
+        elif platform in ("a5", "a5sim", "a6"):
             self.platform_dir = self.project_root / "src" / "a5" / "platform"
         elif platform == "wsesim":
             self.platform_dir = self.project_root / "src" / "wse" / "platform"
@@ -216,7 +216,7 @@ class KernelCompiler:
             raise ValueError(f"Unknown platform: {platform}")
 
         # Create toolchain objects based on platform
-        if platform in ("a2a3", "a5"):
+        if platform in ("a2a3", "a5", "a6"):
             env_manager.ensure("ASCEND_HOME_PATH")
             self.ccec = CCECToolchain(platform)
             self.aarch64 = Aarch64GxxToolchain()
@@ -309,7 +309,7 @@ class KernelCompiler:
         # Map platform to runtime architecture
         if self.platform in ("a2a3", "a2a3sim"):
             arch = "a2a3"
-        elif self.platform in ("a5", "a5sim"):
+        elif self.platform in ("a5", "a5sim", "a6"):
             arch = "a5"  # Phase 2: A5 uses A5 runtime
         elif self.platform == "wsesim":
             arch = "wse"
@@ -339,8 +339,8 @@ class KernelCompiler:
         Also carries ``src/common/platform/include`` so kernel-facing runtime
         headers (e.g. ``intrinsic.h``) can pull shared platform headers like
         ``common/dma_workspace.h`` regardless of what the call site passes.
-        a2a3 and a5, including their simulators, also receive
-        ``src/<arch>/platform/include``.
+        Ascend targets also receive their platform headers. A5 and A6 share
+        the A5 runtime headers.
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
         include_dirs = platform_dirs + [
@@ -348,9 +348,10 @@ class KernelCompiler:
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
-            arch = self.platform.removesuffix("sim")
-            include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
+        if self.platform != "wsesim":
+            include_dirs.append(str(self.platform_dir / "include"))
+        if self.platform in ("a5", "a5sim", "a6"):
+            include_dirs.append(str(self.platform_dir.parent / "runtime"))
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:
@@ -396,7 +397,7 @@ class KernelCompiler:
         # Map platform to runtime architecture
         if self.platform in ("a2a3", "a2a3sim"):
             arch = "a2a3"
-        elif self.platform in ("a5", "a5sim"):
+        elif self.platform in ("a5", "a5sim", "a6"):
             arch = "a5"  # Phase 2: A5 uses A5 runtime
         elif self.platform == "wsesim":
             arch = "wse"
@@ -478,7 +479,10 @@ class KernelCompiler:
         raise ValueError(f"Unknown runtime_name: {runtime_name!r}")
 
     def _orchestration_compile_flags(self, toolchain: Union[GxxToolchain, Aarch64GxxToolchain]) -> list[str]:
-        return [*toolchain.get_compile_flags(), *self._sanitizer_flags(toolchain)]
+        flags = [*toolchain.get_compile_flags(), *self._sanitizer_flags(toolchain)]
+        if self.platform == "a6":
+            flags.append("-DSIMPLER_PLATFORM_A6=1")
+        return flags
 
     @staticmethod
     def _orchestration_link_flags(toolchain: Union[GxxToolchain, Aarch64GxxToolchain]) -> list[str]:
@@ -793,6 +797,7 @@ class KernelCompiler:
                 "a2a3": ToolchainType.CCEC,
                 "a2a3sim": ToolchainType.HOST_GXX_15,
                 "a5": ToolchainType.CCEC,  # Phase 1: A5 uses same as A2A3
+                "a6": ToolchainType.CCEC,
                 "a5sim": ToolchainType.HOST_GXX_15,  # Phase 1: A5sim uses same as A2A3sim
                 "wsesim": ToolchainType.HOST_GXX_15,
             },

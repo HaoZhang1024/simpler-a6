@@ -96,4 +96,28 @@ a5_hbg_case(test_urma_requests_cube.cpp NO_OBJS TIMEOUT 20
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM __DAV_CUBE__)
 
+a5_hbg_case(test_hbg_a6_calendar.cpp NO_OBJS TIMEOUT 20
+    SOURCES ${A5_HBG_CALENDAR_SOURCES}
+    INCLUDES ${A5_HBG_DIR}/aicore ${A5_HBG_DIR}/host ${SIMPLER_SRC}/a5/platform/sim/aicore
+    DEFINES __CPU_SIM SIMPLER_PLATFORM_A6=1)
+
+a5_hbg_case(test_hbg_a6_calendar_handoff.cpp NO_OBJS
+    SOURCES ${A5_HBG_CALENDAR_SOURCES}
+    INCLUDES ${A5_HBG_DIR}
+    DEFINES __CPU_SIM SIMPLER_PLATFORM_A6=1)
+
+simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_hscb_handoff PRIVATE_WORKDIR
+    SOURCES test_hbg_a6_calendar_handoff.cpp ${A5_HBG_CALENDAR_SOURCES}
+    ARCH a5 RUNTIME host_build_graph TIMEOUT 20
+    INCLUDES ${A5_HBG_DIR}
+    DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_HSCB_COUNTERS=1)
+
+foreach(gm_load IN ITEMS 1 2)
+    simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_gm_${gm_load} PRIVATE_WORKDIR
+        SOURCES test_hbg_a6_calendar.cpp ${A5_HBG_CALENDAR_SOURCES}
+        ARCH a5 RUNTIME host_build_graph TIMEOUT 20
+        INCLUDES ${A5_HBG_DIR}/aicore ${A5_HBG_DIR}/host ${SIMPLER_SRC}/a5/platform/sim/aicore
+        DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_GM_COUNTER_LOAD=${gm_load})
+endforeach()
+
 simpler_ut_glob_cases(a5_hbg_case)

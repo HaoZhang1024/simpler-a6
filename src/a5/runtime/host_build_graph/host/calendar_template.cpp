@@ -103,7 +103,12 @@ bool emit_template(
         result.indexes = plan.indices;
         result.rows = plan.rows;
         result.joins = plan.joins;
-        if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
+        if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2) {
+            if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
+        } else {
+            // A6 uses local MIX joins and the planned completion waits.
+            result.barrier_waits = plan.waits;
+        }
         if (!schedule.empty()) {
             image.barrier_count = static_cast<uint32_t>(schedule.size());
             image.barrier_kinds_offset = image.append_table(schedule);
@@ -129,7 +134,7 @@ bool emit_template(
             result.binding_count += result.binding_count % 2;
         result.binding_indexes[task].fill(UINT32_MAX);
         const auto mask = phase.tasks[task].active_mask;
-        for (uint32_t role = 0; role < 3; ++role) {
+        for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
             if ((mask & (1U << role)) || (mask == 0 && role == 1))
                 result.binding_indexes[task][role] = result.binding_count++;
         }
@@ -164,6 +169,7 @@ bool emit_template(
             if (task >= phase.tasks.size()) return false;
             const auto &input = phase.tasks[task];
             const uint32_t role = calendar_logical_role(input.active_mask, lane);
+            if (role >= PLATFORM_CORES_PER_BLOCKDIM) return false;
             const uint32_t binding = result.binding_indexes[task][role];
             if (binding == UINT32_MAX || waits.task_fanins[task].size() > UINT16_MAX) return false;
             const uint32_t offset = result.rows_offset + i * sizeof(CalendarExecutionRow);

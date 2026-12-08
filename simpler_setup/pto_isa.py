@@ -14,11 +14,12 @@
 1. Read the required commit from ``pto_isa.pin``.
 2. If a managed checkout already exists **clean and at exactly the pin**, use it
    as-is — it already *is* the pinned ISA, so no checkout and no network.
-3. Otherwise (missing, wrong revision, or dirty) obtain the pin fresh: clone
-   over HTTPS (``--no-checkout`` so the default branch is never materialized)
-   and force-check-out the pin. GitHub is attempted three times; if it cannot
-   provide the complete pinned checkout, fall back to the GitCode mirror.
-4. Verify HEAD exactly matches the pin before returning.
+3. Acquire a fresh candidate in a temporary sibling directory when needed.
+   Try a full GitHub clone, an exact-pin fetch where needed, and the fallback
+   GitCode mirror. A retry can skip the default branch checkout on filesystems
+   with case-colliding names.
+4. Verify HEAD, working tree cleanliness, and the include directory before
+   publishing. Preserve an old ordinary clone without changing its contents.
 
 Two deliberate choices:
 
@@ -32,8 +33,7 @@ Two deliberate choices:
   carries case-duplicate doc paths (``docs/isa/TADDDEQRELU.md`` vs
   ``TAddDeqRelu.md``) that collide on a case-insensitive filesystem (macOS CI),
   leaving even a fresh working tree "modified"; a plain checkout then aborts.
-  ``--no-checkout`` (never materialize the default branch) plus a forced
-  checkout of the pin sidesteps that entirely.
+  A forced checkout is confined to the freshly acquired candidate.
 
 Lock file under build/ serializes concurrent clones from parallel processes.
 """
@@ -42,9 +42,10 @@ import fcntl
 import json
 import logging
 import re
-import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
@@ -56,6 +57,7 @@ from .environment import PROJECT_ROOT
 # transient failures before falling back to the GitCode mirror.
 _CLONE_ATTEMPTS = 3
 _CLONE_RETRY_BACKOFF_S = 2
+_CHECK_RETRY_BACKOFF_S = 2
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +85,14 @@ def read_pto_isa_pin(pin_path: Optional[Path] = None) -> str:
     return value.lower()
 
 
-def get_pto_isa_head(pto_isa_root: str) -> str:
-    """Return the full git HEAD SHA for a PTO-ISA checkout, or empty if unknown."""
+def get_pto_isa_head(pto_isa_root: str, *, retry_timeout: bool = False) -> str:
+    """Return the checkout HEAD. A caller verifying the cache can require a timeout error."""
     try:
-        result = _run_git_resilient(["rev-parse", "HEAD"], cwd=Path(pto_isa_root), timeout=5)
+        run_git = _check_checkout_git if retry_timeout else _run_git_resilient
+        result = run_git(["rev-parse", "HEAD"], cwd=Path(pto_isa_root), timeout=5)
         return result.stdout.strip().lower() if result.returncode == 0 else ""
+    except _CheckoutVerificationTimeout:
+        raise
     except Exception:  # noqa: BLE001
         return ""
 
@@ -295,21 +300,54 @@ def _run_git_resilient(
     return result
 
 
-def _remove_clone(target: Path, verbose: bool) -> None:
-    """Unconditionally remove `target` so a fresh pinned clone can replace it.
+class _CheckoutVerificationTimeout(OSError):
+    """A local Git check exhausted its retry without establishing checkout state."""
 
-    This removes even a *valid* clone when it is at the wrong (or a dirty)
-    revision, and also clears partial clones between source attempts. Handles a
-    directory, a plain file, or a (possibly broken) symlink.
-    """
-    if not (target.exists() or target.is_symlink()):
-        return
-    if verbose:
-        logger.info(f"Removing pto-isa checkout at {target} to re-clone at the pinned commit")
-    if target.is_dir() and not target.is_symlink():
-        shutil.rmtree(target, ignore_errors=True)
-    else:
-        target.unlink(missing_ok=True)
+
+def _check_checkout_git(args: list, cwd: Path, timeout: int, verbose: bool = False) -> subprocess.CompletedProcess:
+    command = "git " + " ".join(args)
+    try:
+        return _run_git_resilient(args, cwd=cwd, timeout=timeout, verbose=verbose)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"PTO-ISA verification: {command} timed out in {cwd}; retrying after {_CHECK_RETRY_BACKOFF_S}s")
+        time.sleep(_CHECK_RETRY_BACKOFF_S)
+    retry_timeout = timeout * 2
+    try:
+        return _run_git_resilient(args, cwd=cwd, timeout=retry_timeout, verbose=verbose)
+    except subprocess.TimeoutExpired as error:
+        raise _CheckoutVerificationTimeout(
+            f"PTO-ISA verification unavailable: {command} timed out in {cwd} after {timeout}s and "
+            f"{retry_timeout}s attempts. Existing checkouts stay in place. Retry when storage responds."
+        ) from error
+
+
+def _replaceable_checkout(target: Path) -> bool:
+    if target.is_symlink():
+        return False
+    if not target.exists():
+        return True
+    metadata = target / ".git"
+    if metadata.is_symlink() or not metadata.is_dir():
+        return False
+    worktrees = metadata / "worktrees"
+    return not worktrees.is_dir() or not any(worktrees.iterdir())
+
+
+def _publish_clone(candidate: Path, target: Path) -> None:
+    if not _replaceable_checkout(target):
+        raise OSError(f"Cannot replace linked worktree or unmanaged PTO-ISA path {target}")
+    saved = None
+    if target.exists():
+        saved = target.with_name(f"{target.name}.saved-{uuid.uuid4().hex}")
+        target.rename(saved)
+    try:
+        candidate.rename(target)
+    except OSError:
+        if saved is not None and not (target.exists() or target.is_symlink()):
+            saved.rename(target)
+        raise
+    if saved is not None:
+        logger.warning(f"Preserved previous PTO-ISA checkout at {saved}")
 
 
 def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
@@ -333,7 +371,7 @@ def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
         )
         if result.returncode != 0:
             if verbose:
-                logger.info(f"pto-isa commit {commit} missing locally, fetching the exact pin from origin...")
+                logger.info(f"PTO-ISA checkout of {commit} failed, fetching the exact pin from origin")
             fetch_result = _run_git_resilient(
                 ["fetch", "--no-tags", "origin", commit],
                 cwd=clone_path,
@@ -347,11 +385,13 @@ def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
             _run_git_resilient(
                 ["checkout", "--detach", "--force", commit], cwd=clone_path, timeout=30, check=True, verbose=verbose
             )
-        actual = get_pto_isa_head(str(clone_path))
+        actual = get_pto_isa_head(str(clone_path), retry_timeout=True)
         if actual != commit:
             logger.warning(f"pto-isa checkout verification failed: expected {commit}, got {actual or '<unknown>'}")
             return False
         return True
+    except _CheckoutVerificationTimeout:
+        raise
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         logger.warning(f"Failed to check out pto-isa commit {commit}: {e.stderr if hasattr(e, 'stderr') else e}")
         return False
@@ -370,13 +410,14 @@ def _is_pristine_at_commit(clone_path: Path, commit: str, verbose: bool) -> bool
     fresh clone rather than checking out over the existing tree, so the build is
     never fed a checkout that was patched over local modifications.
     """
-    if get_pto_isa_head(str(clone_path)) != commit:
+    if get_pto_isa_head(str(clone_path), retry_timeout=True) != commit:
         return False
     try:
-        result = _run_git_resilient(["status", "--porcelain"], cwd=clone_path, timeout=30, verbose=verbose)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        logger.warning(f"Failed to check pto-isa checkout cleanliness: {e.stderr if hasattr(e, 'stderr') else e}")
-        return False
+        result = _check_checkout_git(
+            ["--no-optional-locks", "status", "--porcelain"], cwd=clone_path, timeout=30, verbose=verbose
+        )
+    except _CheckoutVerificationTimeout:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Unexpected error checking pto-isa checkout cleanliness: {e}")
         return False
@@ -388,26 +429,26 @@ def _clone_from_remote(target: Path, commit: str, remote: str, attempts: int, ve
     for attempt in range(1, attempts + 1):
         if attempt > 1:
             time.sleep(_CLONE_RETRY_BACKOFF_S * (attempt - 1))
-        _remove_clone(target, verbose)
-        logger.info(
-            f"Cloning pto-isa from {remote} to {target} at {commit} "
-            f"(attempt {attempt}/{attempts}, may take up to a minute)..."
-        )
-
-        failure = ""
         try:
-            # --no-checkout: never materialize the default branch. Its working
-            # tree carries case-colliding docs/isa/TADDDEQRELU* paths; only lay
-            # down the pinned commit's tree in _land_on_commit.
-            result = _run_git(["clone", "--no-checkout", remote, str(target)], timeout=300)
-            if result.returncode != 0:
-                failure = result.stderr.strip() or f"git clone exited with status {result.returncode}"
-            elif _land_on_commit(target, commit, verbose=verbose):
-                if verbose:
-                    logger.info(f"pto-isa cloned from {remote} at {commit}: {target}")
-                return True
-            else:
-                failure = f"clone succeeded but commit {commit} could not be checked out"
+            with tempfile.TemporaryDirectory(prefix="pto-isa.stage-", dir=target.parent) as staging:
+                candidate = Path(staging) / "checkout"
+                options = [] if attempt == 1 else ["--no-checkout"]
+                mode = "full checkout" if not options else "no default checkout"
+                logger.info(f"Cloning PTO-ISA {commit} from {remote} ({mode}, attempt {attempt}/{attempts})")
+                result = _run_git(["clone", *options, remote, str(candidate)], timeout=300)
+                if result.returncode != 0:
+                    failure = result.stderr.strip() or f"git clone exited with status {result.returncode}"
+                elif (
+                    _land_on_commit(candidate, commit, verbose=verbose)
+                    and _is_cloned(candidate)
+                    and _is_pristine_at_commit(candidate, commit, verbose=verbose)
+                ):
+                    _publish_clone(candidate, target)
+                    return True
+                else:
+                    failure = f"clone did not produce a clean checkout of {commit} with include/"
+        except _CheckoutVerificationTimeout:
+            raise
         except subprocess.TimeoutExpired:
             failure = "clone operation timed out"
         except Exception as e:  # noqa: BLE001
@@ -415,21 +456,15 @@ def _clone_from_remote(target: Path, commit: str, remote: str, attempts: int, ve
 
         if verbose:
             logger.warning(f"pto-isa acquisition from {remote} attempt {attempt}/{attempts} failed:\n{failure}")
-        # A successful clone that could not land on the pin is still unusable;
-        # remove it just like a partial clone before retrying or changing source.
-        _remove_clone(target, verbose)
-
     return False
 
 
 def _clone(target: Path, commit: str, verbose: bool) -> bool:
     """Fresh-clone PTO-ISA to `target` over HTTPS and land it on `commit`.
 
-    Any existing checkout at `target` is removed first, so this always yields a
-    clean tree at exactly `commit` — the sync can never be blocked by local
-    modifications in a preexisting (cached/preset) managed checkout. GitHub is
-    tried three times for the complete clone-and-pin operation before GitCode is
-    used as a fallback source.
+    Acquire and validate a staged candidate before replacing an ordinary clone.
+    GitHub is tried three times for the complete clone-and-pin operation before
+    GitCode is used as a fallback source.
     """
     if not _is_git_available():
         if verbose:
@@ -438,6 +473,9 @@ def _clone(target: Path, commit: str, verbose: bool) -> bool:
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
+        if not _replaceable_checkout(target):
+            logger.warning(f"Leaving linked worktree or unmanaged PTO-ISA path untouched: {target}")
+            return False
     except OSError as e:
         if verbose:
             logger.warning(f"Failed to create clone parent dir: {e}")
@@ -458,17 +496,23 @@ def _clone(target: Path, commit: str, verbose: bool) -> bool:
             f"falling back to {_PTO_ISA_GITCODE_HTTPS}"
         )
         return _clone_from_remote(target, commit, _PTO_ISA_GITCODE_HTTPS, attempts=1, verbose=verbose)
+    except _CheckoutVerificationTimeout:
+        raise
     except Exception as e:  # noqa: BLE001
         if verbose:
             logger.warning(f"Failed to clone pto-isa: {e}")
-        _remove_clone(target, verbose)
         return False
 
 
 def ensure_pto_isa_root(verbose: bool = False) -> str:
     """Resolve the pinned managed PTO-ISA checkout. Return absolute path."""
+    pin_path = PROJECT_ROOT / PTO_ISA_PIN_FILE
     required_commit = read_pto_isa_pin()
     clone_path = get_pto_isa_clone_path()
+    if clone_path.parent.is_symlink():
+        if _is_cloned(clone_path) and _is_pristine_at_commit(clone_path, required_commit, verbose=verbose):
+            return str(clone_path.resolve())
+        raise OSError(f"Leaving external PTO-ISA build directory untouched: {clone_path.parent}")
     lock_path = clone_path.parent / ".pto-isa.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -479,9 +523,10 @@ def ensure_pto_isa_root(verbose: bool = False) -> str:
     if resolved is None:
         raise OSError(
             f"PTO-ISA not available.\n"
-            f"  The managed checkout must live at {clone_path} and match {PROJECT_ROOT / PTO_ISA_PIN_FILE}.\n"
+            f"  The managed checkout must live at {clone_path} and match {pin_path}.\n"
             f"  If auto-clone failed, manually run:\n"
             f"    git clone {_PTO_ISA_GITHUB_HTTPS} {clone_path}\n"
+            f"    git -C {clone_path} checkout --detach {required_commit}\n"
             f"  Or use the fallback mirror:\n"
             f"    git clone {_PTO_ISA_GITCODE_HTTPS} {clone_path}"
         )
@@ -504,7 +549,7 @@ def _ensure_locked(clone_path: Path, required_commit: str, verbose: bool) -> Opt
     if not _clone(clone_path, required_commit, verbose=verbose):
         # A parallel process holding a separate lock may have prepared the
         # checkout concurrently; accept its result only if it landed on the pin.
-        if not (_is_cloned(clone_path) and get_pto_isa_head(str(clone_path)) == required_commit):
+        if not (_is_cloned(clone_path) and _is_pristine_at_commit(clone_path, required_commit, verbose=verbose)):
             return None
         if verbose:
             logger.info("pto-isa prepared at the pin by another process")
@@ -514,7 +559,7 @@ def _ensure_locked(clone_path: Path, required_commit: str, verbose: bool) -> Opt
             logger.warning(f"pto-isa path exists but missing include directory: {clone_path / 'include'}")
         return None
 
-    actual_commit = get_pto_isa_head(str(clone_path))
+    actual_commit = get_pto_isa_head(str(clone_path), retry_timeout=True)
     if actual_commit != required_commit:
         if verbose:
             logger.warning(f"pto-isa HEAD mismatch: expected {required_commit}, got {actual_commit or '<unknown>'}")

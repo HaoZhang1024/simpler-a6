@@ -35,7 +35,16 @@ struct RangeCalendarInput {
 };
 
 struct RangeCalendarImage {
-    enum class WaitKind { COMPLETION, BARRIER_DEFER, PHASE_END, MATERIALIZED, FANIN, FUSED_FANIN, FUSED_PRODUCER };
+    enum class WaitKind {
+        COMPLETION,
+        BARRIER_DEFER,
+        PHASE_END,
+        MATERIALIZED,
+        FANIN,
+        FANIN_PRODUCER,
+        FUSED_FANIN,
+        FUSED_PRODUCER,
+    };
 
     struct WaitPatch {
         uint32_t offset;
@@ -86,6 +95,7 @@ struct RangeCalendarImage {
     std::vector<uint32_t> graph_shells;
     std::vector<FusedFanin> fused_fanins;
     std::vector<bool> barrier_only_completion;
+    std::vector<bool> hscb_executable;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
     CalendarCompletionPlan completion;
@@ -95,6 +105,15 @@ struct RangeCalendarImage {
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
     std::array<uint32_t, 2> range_worker_end{};
+
+    uint32_t bootstrap_worker_limits(uint32_t clusters, uint32_t hscb_group_count) const {
+        uint32_t aic_end = range_worker_end[0];
+        const uint32_t aiv_end = range_worker_end[1];
+        // Worker 0 initializes HSCB groups even when only AIVs have ranges.
+        if (CALENDAR_USE_HSCB && hscb_group_count != 0 && aiv_end != 0 && aic_end == 0) aic_end = 1;
+        if (aic_end >= clusters && aiv_end >= clusters * PLATFORM_CORES_PER_BLOCKDIM) return 0;
+        return aic_end | (aiv_end << 16);
+    }
 
     template <class T>
     uint32_t allocate(size_t count) {
@@ -140,7 +159,7 @@ bool build_range_calendar(
 
 bool bind_range_calendar(
     RangeCalendarImage &image, uint64_t base, const PercounterLayout &layout, void *host,
-    const std::vector<uint64_t> &notifications
+    const std::vector<uint64_t> &notifications, const std::vector<bool> &completes_on_return = {}
 );
 
 CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task);

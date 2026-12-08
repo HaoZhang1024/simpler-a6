@@ -1,0 +1,962 @@
+{
+  "exported_entry_signature": [
+    1,
+    1,
+    1,
+    1,
+    3,
+    3,
+    3,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    3,
+    3,
+    1,
+    1,
+    3,
+    3,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    3,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "model": "hw-native-sys/pypto-lib dev/hbg@4cb74422616359b3f95c598b1f9cdd31cf4e4173 aicpu_orchestration_entry",
+  "revisions": {
+    "77955e9a1eb9ab13c975b319e9444d13c92cf978": "https://github.com/mihudaner/simpler",
+    "292e3d1532fcf2ed67e111f80f289619375b7460": "https://github.com/hw-native-sys/simpler"
+  },
+  "cases": {
+    "c1a_reindex": {
+      "table": "dsv41_scheduler/workloads/pypto_lib_latest/c1a_reindex/tasks.tsv",
+      "fixture": "a6_dsv41_scheduler/fixtures/006/c1a_reindex/fixture.json",
+      "archive": "a6_dsv41_scheduler/fixtures/006/c1a_reindex/c1a_reindex.tar.xz"
+    },
+    "c1a_reuse": {
+      "table": "dsv41_scheduler/workloads/pypto_lib_latest/c1a_reuse/tasks.tsv",
+      "fixture": "a6_dsv41_scheduler/fixtures/006/c1a_reuse/fixture.json",
+      "archive": "a6_dsv41_scheduler/fixtures/006/c1a_reuse/c1a_reuse.tar.xz"
+    },
+    "engram": {
+      "table": "dsv41_scheduler/workloads/pypto_lib_latest/engram/tasks.tsv",
+      "fixture": "a6_dsv41_scheduler/fixtures/006/engram/fixture.json",
+      "archive": "a6_dsv41_scheduler/fixtures/006/engram/engram.tar.xz"
+    },
+    "c2a_full": {
+      "table": "dsv41_scheduler/workloads/pypto_lib_latest/c2a_full/tasks.tsv",
+      "fixture": "a6_dsv41_scheduler/fixtures/007/c2a_full/fixture.json",
+      "archive": "a6_dsv41_scheduler/fixtures/007/c2a_full/c2a_full.tar.xz"
+    }
+  },
+  "kernels": {
+    "_engram_quantize": {
+      "func_id": 3,
+      "signature": [
+        1,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/engram.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_engram_project": {
+      "func_id": 4,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/engram.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_engram_gate_native": {
+      "func_id": 5,
+      "signature": [
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/engram.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "hc_collapse_norm": {
+      "func_id": 6,
+      "signature": [
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "a6_dsv41_scheduler/kernels/hc_collapse_norm.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "zero_bf16_padding": {
+      "func_id": 7,
+      "signature": [
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/zero_bf16_padding.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "qkv_quant": {
+      "func_id": 8,
+      "signature": [
+        1,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "a6_dsv41_scheduler/kernels/qkv_quant.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "_proj_q_a": {
+      "func_id": 9,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_q_a.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "q_norm_quant": {
+      "func_id": 10,
+      "signature": [
+        1,
+        1,
+        3,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/q_norm_quant.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_proj_q_b_aic": {
+      "func_id": 11,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3,
+        1,
+        1
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_q_b.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_proj_q_b_aiv": {
+      "func_id": 12,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3,
+        1,
+        1
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_q_b.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_proj_kv": {
+      "func_id": 13,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_kv.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "norm_rope_publish": {
+      "func_id": 14,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "a6_dsv41_scheduler/kernels/norm_rope_publish.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "sparse_gather_reset": {
+      "func_id": 15,
+      "signature": [
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/sparse_gather_reset.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_gather_sparse_vf_rows_aic": {
+      "func_id": 16,
+      "signature": [
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_gather_sparse_vf_rows_aiv": {
+      "func_id": 17,
+      "signature": [
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "hc_rms": {
+      "func_id": 18,
+      "signature": [
+        3,
+        1
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/hc_rms.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "hc_linear": {
+      "func_id": 19,
+      "signature": [
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/hc_linear.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "mhc_sinkhorn": {
+      "func_id": 20,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "a6_dsv41_scheduler/kernels/mhc_sinkhorn.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "_quant_o_vf": {
+      "func_id": 21,
+      "signature": [
+        1,
+        1,
+        1,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_quant_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_o_proj_a_aic": {
+      "func_id": 22,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_proj_a.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_o_proj_a_aiv": {
+      "func_id": 23,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_proj_a.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_o_proj_b_hc_post_aic": {
+      "func_id": 24,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_proj_b_hc_post.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_o_proj_b_hc_post_aiv": {
+      "func_id": 25,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_proj_b_hc_post.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "proj_cmp": {
+      "func_id": 26,
+      "signature": [
+        3,
+        3,
+        1,
+        1,
+        1
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_cmp.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "c2a_four_slot_requests": {
+      "func_id": 27,
+      "signature": [
+        3,
+        3,
+        3,
+        1,
+        1,
+        1,
+        1
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/c2a_four_slot_requests.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_c2a_compress__2": {
+      "func_id": 28,
+      "signature": [
+        1,
+        1,
+        3,
+        1,
+        1,
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "a6_dsv41_scheduler/kernels/_c2a_compress__2.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "proj_idx_k": {
+      "func_id": 29,
+      "signature": [
+        3,
+        1,
+        1
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_idx_k.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "idx_k_norm_rope_publish": {
+      "func_id": 30,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "a6_dsv41_scheduler/kernels/idx_k_norm_rope_publish.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "_idx_q_aic": {
+      "func_id": 31,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/idx_q.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_idx_q_aiv": {
+      "func_id": 32,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/idx_q.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "proj_idx_w": {
+      "func_id": 33,
+      "signature": [
+        3,
+        1,
+        1
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_idx_w.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "reduce_idx_w": {
+      "func_id": 34,
+      "signature": [
+        3,
+        1
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/reduce_idx_w.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "idx_plan_paged_runs": {
+      "func_id": 35,
+      "signature": [
+        1,
+        3,
+        1
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/idx_plan_paged_runs.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_idx_score_topk_aic": {
+      "func_id": 36,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        1,
+        3,
+        3,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_score_topk.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_idx_score_topk_aiv": {
+      "func_id": 37,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        1,
+        3,
+        3,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_score_topk.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_gather_sparse_vf_rows__2_aic": {
+      "func_id": 38,
+      "signature": [
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_gather_sparse_vf_rows__2_aiv": {
+      "func_id": 39,
+      "signature": [
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_gather_sparse_vf_rows__3_aic": {
+      "func_id": 75,
+      "signature": [
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_gather_sparse_vf_rows__3_aiv": {
+      "func_id": 76,
+      "signature": [
+        3,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp",
+      "source_contract": "Synchronous exported kernel or audited shared A5/A6 source"
+    },
+    "_idx_pool_score_topk_aic": {
+      "func_id": 77,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        1,
+        3,
+        3,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aic",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_pool_score_topk.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    },
+    "_idx_pool_score_topk_aiv": {
+      "func_id": 78,
+      "signature": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        3,
+        1,
+        3,
+        3,
+        1,
+        1,
+        3
+      ],
+      "core_type": "aiv",
+      "source": "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_pool_score_topk.cpp",
+      "source_contract": "A6 C++ replacement for synchronous exported kernel"
+    }
+  },
+  "files": {
+    "a6_dsv41_scheduler/fixtures/006/c1a_reindex/c1a_reindex.tar.xz": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/006/c1a_reindex/c1a_reindex.tar.xz",
+      "sha256": "48269048465526590f10eb6ba375cb5949d5f4f1cb3ebf01d2db45c8db860b94"
+    },
+    "a6_dsv41_scheduler/fixtures/006/c1a_reindex/fixture.json": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/006/c1a_reindex/fixture.json",
+      "sha256": "a02b21e7bf3409dc1bf7dccf9cdfa0e8dcc808d1f61e31c9fa1bd0c3d377c87e"
+    },
+    "a6_dsv41_scheduler/fixtures/006/c1a_reuse/c1a_reuse.tar.xz": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/006/c1a_reuse/c1a_reuse.tar.xz",
+      "sha256": "a7c4831a9589e154a7e454100c4c57a2723160aa87ee3bb3857cf1d93a4d2709"
+    },
+    "a6_dsv41_scheduler/fixtures/006/c1a_reuse/fixture.json": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/006/c1a_reuse/fixture.json",
+      "sha256": "f05fb435ac9d233072937fa9c1a1af30e23f64b23b294583bd334d2b52648662"
+    },
+    "a6_dsv41_scheduler/fixtures/006/engram/engram.tar.xz": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/006/engram/engram.tar.xz",
+      "sha256": "101eb1c6cf4039d9ada50ba8ee2cd6d9b2febda3fa77ca82d95ef1843643d39f"
+    },
+    "a6_dsv41_scheduler/fixtures/006/engram/fixture.json": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/006/engram/fixture.json",
+      "sha256": "1794b1c14f0bbb6964dc37efbeb21a45a94ab11ddf8701727b64e328cd872806"
+    },
+    "a6_dsv41_scheduler/fixtures/007/c2a_full/c2a_full.tar.xz": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/007/c2a_full/c2a_full.tar.xz",
+      "sha256": "1f154c38b49fc6df4c23ac29faefc4c76922b3ceda0d53b4e8b095393f81f9f9"
+    },
+    "a6_dsv41_scheduler/fixtures/007/c2a_full/fixture.json": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/fixtures/007/c2a_full/fixture.json",
+      "sha256": "932420b5c32699a0513e71b9a319d8d3558862c0873cc1d5ce2074b3f95b789f"
+    },
+    "a6_dsv41_scheduler/kernels/_c2a_compress__2.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/kernels/_c2a_compress__2.cpp",
+      "sha256": "7df5cdcc3990e16e368546146aa6fc663d579092a9f2b7a487b2502dbdb07e15"
+    },
+    "a6_dsv41_scheduler/kernels/hc_collapse_norm.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/cpp/hc_collapse_norm.cpp",
+      "sha256": "9cf6f91f5eb86461daa43371f6274583af9d58d1c8bcf2ded7bed1099d21909b"
+    },
+    "a6_dsv41_scheduler/kernels/idx_k_norm_rope_publish.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/a6_dsv41_scheduler/kernels/idx_k_norm_rope_publish.cpp",
+      "sha256": "ec3a3eabe6abbb0f30c59a079be645129a29be41e4e2e8e55f5a8da95a6fc9d5"
+    },
+    "a6_dsv41_scheduler/kernels/mhc_sinkhorn.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/cpp/mhc_sinkhorn.cpp",
+      "sha256": "900e66f07c96f54d0a898b4eafb54e23da75c9ebb3923449fe6a402337b39342"
+    },
+    "a6_dsv41_scheduler/kernels/norm_rope_publish.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/cpp/norm_rope_publish.cpp",
+      "sha256": "1b0aa7df883f97454c5e0e3763131271eb2124c4b5fa82488b584aa4b5728cff"
+    },
+    "a6_dsv41_scheduler/kernels/qkv_quant.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/cpp/qkv_quant.cpp",
+      "sha256": "12bbbd92693759f29bbc35673030ab4e5e10f2c6792600b5ad1ad641327ee4af"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/hc_linear.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/aic/hc_linear.cpp",
+      "sha256": "4d77f3648c8f9a12d7d60705c0f96b533dc8766d8450c474d2674e48df5814d9"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_cmp.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_cmp.cpp",
+      "sha256": "e51b1aa9a0cb8c9e6b7ddd2da112a9d50f4f3c4f42286a2e9252e79295977321"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_idx_k.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_idx_k.cpp",
+      "sha256": "e53079b4ae28149fe3e22e6948212150f50846f0dc82bc4ed40d84997b2b53f7"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_idx_w.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aic/proj_idx_w.cpp",
+      "sha256": "034405062d56bb084675f04729ca8349de5c4a3e52d7335b66d2b2a9ea0a77b8"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/_c2a_compress__2.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/_c2a_compress__2.cpp",
+      "sha256": "08147a03552898ea28fcf9f887c3f5ff7e7c67f3eab13de5dcf2526acfbd6c26"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/c2a_four_slot_requests.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/c2a_four_slot_requests.cpp",
+      "sha256": "34a1f3d7675a20b262fcf16bd9813cd2036281190ab53bf4bef9320ebf00b9ef"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/hc_rms.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/aiv/hc_rms.cpp",
+      "sha256": "2e194a140d1212e1a9af9a0a7547d83b71354c152e7d94f38c48877443e62cb2"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/idx_k_norm_rope_publish.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/idx_k_norm_rope_publish.cpp",
+      "sha256": "869c7dc51049a9e86e5b76b905051998ff5c24c1ff3af72a96d5c7633edfc4b2"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/idx_plan_paged_runs.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/idx_plan_paged_runs.cpp",
+      "sha256": "64c4becbef26694b1f53c73b5ce81bb6bca464501f93cc791649b93c4366d34c"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/reduce_idx_w.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/reduce_idx_w.cpp",
+      "sha256": "49345bfb4dd5f51e868547ad3c35b6f1adc6d57a1845f4a435e70f21c9676f37"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/sparse_gather_reset.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/sparse_gather_reset.cpp",
+      "sha256": "052812d18b0054a575d26f47e5395a6cb37869714fdc9803993cdbab2bb7f9cb"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/aiv/zero_bf16_padding.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/aiv/zero_bf16_padding.cpp",
+      "sha256": "011f543d810e1a0f6efc820dab832fe542c903be7ad902b83d95f5407367f709"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/engram.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/engram.cpp",
+      "sha256": "743104d1df673596668aa3d6f6e9df74e172d549e53712efb1b5cd099a760f55"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/idx_q.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/idx_q.cpp",
+      "sha256": "86b6e4051d0abf05e337b03c71468204668602c4f560d0e2242bd6e47cadd10b"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_pool_score_topk.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_pool_score_topk.cpp",
+      "sha256": "ccd94c7f6a859697478bcb466954d07d6fcad38801e8606ee5532685b7fde78c"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_score_topk.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/index_score_topk.cpp",
+      "sha256": "c4250a690ea763e5c0fea8231c918590a564d54243c57de03a2f612e675735cb"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/mx_quant.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/mx_quant.hpp",
+      "sha256": "4d677546d7b913f8af028fa53961a7aec68f1be3541329745045fb5af24d1074"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/mxfp8_projection.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/mxfp8_projection.hpp",
+      "sha256": "6fbb36c9f690eefb66e13ae850fe47d9869230573b239f54c142397eadba3baf"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_proj_a.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/o_proj_a.cpp",
+      "sha256": "32a992d6acbab024b41ed837b26131ea9a6472acc9dfa27bfe21cfc469da0bc1"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_proj_b_hc_post.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/o_proj_b_hc_post.cpp",
+      "sha256": "ce3cab3e6b399615784b63e1ba80bc3fa87b8db8e2529506af7d1740f261b96e"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_quant_vf.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/o_quant_vf.cpp",
+      "sha256": "42df4bc2388e8fdef795dd424caaf8f1baa9ae01541376c9f8640dc0f9c459f3"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/o_quant_vf.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/o_quant_vf.hpp",
+      "sha256": "de9ef900bdffa60291d043f4a92437d87168fff21caf758f631718bd5b4e01dc"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_kv.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/proj_kv.cpp",
+      "sha256": "46f80d86af1cd8a1de4b67df8ae78f45df9eaa914b4a3c7c86fb72910ccefce3"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_q_a.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/proj_q_a.cpp",
+      "sha256": "deacaec85a27b0a5a2fc2ba07f42d85d8dc922ef8a866114d8e84ca604b411b1"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/proj_q_b.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/proj_q_b.cpp",
+      "sha256": "9a2edc433f89182af1cdc4bd59e0ba5be6ccd92a6398ea41d0b68afe0c40a9ad"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/q_lora_projection.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/q_lora_projection.hpp",
+      "sha256": "d4e2e473b8866e11c103d1522e8884e6450d1c9f34bcdada28112d7b6aae2061"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/q_norm_quant.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/q_norm_quant.cpp",
+      "sha256": "5d361bec6257dfec9b4b4391c29c1e55b6335635fee63da2105c62d856edc2a2"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/rmsnorm.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/rmsnorm.hpp",
+      "sha256": "b04a8347f95185db887d978423d84cbd8e67ecde2ea9a37e5a0f6737b5855c53"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_dequant_vf.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/sparse_dequant_vf.hpp",
+      "sha256": "a54911b39f4eb73d6b21a427ed6c8b416eb91b4c39ca64c0febb39a0f4a92302"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_gather_vf.cpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/sparse_gather_vf.cpp",
+      "sha256": "71e2635f6ab9363024791be1f8e5968cce96091f11b6e92743d52eda905264df"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_merge_vf.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/sparse_merge_vf.hpp",
+      "sha256": "4092ef7e624a2652030fa14911608cc1607c5e80cf5ebd6f5a22e6e480023cc6"
+    },
+    "dsv41_scheduler/kernels/pypto_lib_latest/vendor/external/sparse_softmax_vf.hpp": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "../swa/kernels/vendor/external/sparse_softmax_vf.hpp",
+      "sha256": "6109f4da357f0e26156eccd26466eaee2b3da10e28d295060e93934a614f5626"
+    },
+    "dsv41_scheduler/kernels/synthetic/mpmd_diamond_kernels.h": {
+      "revision": "292e3d1532fcf2ed67e111f80f289619375b7460",
+      "stored": "vendor/dsv41_scheduler/kernels/synthetic/mpmd_diamond_kernels.h",
+      "sha256": "71155b41089f836abf786d2514d30b0701797819d4a4dcef79a199308dae420a"
+    },
+    "dsv41_scheduler/workloads/pypto_lib_latest/c1a_reindex/tasks.tsv": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/workloads/pypto_lib_latest/c1a_reindex/tasks.tsv",
+      "sha256": "12ca3edbf8faf24c632be36445cb9119b83c80fac21504852506b0858ad7df47"
+    },
+    "dsv41_scheduler/workloads/pypto_lib_latest/c1a_reuse/tasks.tsv": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/workloads/pypto_lib_latest/c1a_reuse/tasks.tsv",
+      "sha256": "e8e6bb71a840e620c81a71201e19b551cce76625433c4c7c07b328dd39a95620"
+    },
+    "dsv41_scheduler/workloads/pypto_lib_latest/c2a_full/tasks.tsv": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/workloads/pypto_lib_latest/c2a_full/tasks.tsv",
+      "sha256": "831df9dadd63e66035801f0b00f65a5641dbf13354b1d58b8165884bd94d7c18"
+    },
+    "dsv41_scheduler/workloads/pypto_lib_latest/engram/tasks.tsv": {
+      "revision": "77955e9a1eb9ab13c975b319e9444d13c92cf978",
+      "stored": "vendor/dsv41_scheduler/workloads/pypto_lib_latest/engram/tasks.tsv",
+      "sha256": "eef92782131f34ef7adb99bef5a0c31d3f42acdf1cdc5f2a077463a571c2faf1"
+    }
+  }
+}
