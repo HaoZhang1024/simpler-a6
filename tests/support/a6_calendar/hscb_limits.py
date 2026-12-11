@@ -517,15 +517,22 @@ def _check_cohort(records):
         cohort = current
 
 
-def analyze(output):
+def analyze(output, *, require_l0=True):
     completed = _completed_passes(output)
-    if not all(name in completed for name in LEVELS):
+    if "l2" not in completed:
+        raise ValueError("A completed l2 pass is required")
+    if require_l0 and "l0" not in completed:
         raise ValueError("Both a completed l0 pass and a completed l2 pass are required")
-    l0, l2 = (_level_samples(completed[name][0], output, name, completed[name][1]) for name in LEVELS)
-    for batch in (l0, l2):
+    batches = {
+        name: _level_samples(completed[name][0], output, name, completed[name][1])
+        for name in LEVELS
+        if name in completed
+    }
+    for batch in batches.values():
         batch["host_timing_us"] = {
             name: _stats(row[name] for row in batch["samples"]) for name in ("aicore_us", "device_us")
         }
+    l2 = batches["l2"]
     rows = l2["samples"]
     clocks = {row["clock_freq_hz"] for row in rows}
     if len(clocks) != 1:
@@ -534,26 +541,28 @@ def analyze(output):
     l2["clock_freq_hz"] = clock_hz
     l2_timing = {name: _stats(row["timing_us"][name] for row in rows) for name in rows[0]["timing_us"]}
     l2["kernel_timing_us"] = l2_timing
-    provenance = completed["l0"][1]
+    provenance = completed["l2"][1]
     analysis = {
         "case": provenance["build"]["case"],
         "board": provenance["board"],
         "host": provenance["host"],
         "build": provenance["build"],
         "passes": {name: path.parent.relative_to(output).as_posix() for name, (path, _) in completed.items()},
-        "L0_actual": l0,
         "L2_profiled": l2,
         "host_ideal": {"status": "missing"},
         "comparison_definition": "signed percent = 100 * (actual - model) / model. Null when the model is zero.",
     }
+    if l0 := batches.get("l0"):
+        analysis["L0_actual"] = l0
     if provenance["build"]["case"]["case"] == FULL_WAVE:
         l2["handoff_timing_us"] = {
             edge: {name: _stats(row["handoffs"][edge][name] for row in rows) for name in ref if name.endswith("_us")}
             for edge, ref in rows[0]["handoffs"].items()
         }
-        analysis["L0_actual_vs_011_L2_models"] = _compare_summaries(l0["host_timing_us"]["aicore_us"], l2_timing)
+        if l0 is not None:
+            analysis["L0_actual_vs_011_L2_models"] = _compare_summaries(l0["host_timing_us"]["aicore_us"], l2_timing)
         analysis["L2_profiled_vs_011_L2_models"] = _compare_summaries(l2_timing["kernel_window"], l2_timing)
-    if "ideal" in completed:
+    if "ideal" in completed and l0 is not None:
         from host_ideal import analyze_host_model  # noqa: PLC0415
 
         ideal_folder, ideal_info = completed["ideal"]

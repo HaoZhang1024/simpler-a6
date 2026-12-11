@@ -184,10 +184,18 @@ int run(int argc, char **argv) {
             const auto directions = signature();
             std::string path;
             if (!(manifest >> std::quoted(path))) throw std::runtime_error("Missing cached kernel path");
+            uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
+            manifest >> std::ws;
+            if (!manifest.eof() && manifest.peek() == 'a') {
+                if (read<std::string>(manifest) != "align") throw std::runtime_error("Invalid kernel alignment field");
+                binary_align = read<uint32_t>(manifest);
+                if (binary_align == 0) throw std::runtime_error("Invalid kernel alignment");
+            }
             const bool on_return = read_completion_on_return(manifest);
             const auto binary = read_binary(path);
-            auto child =
-                make_callable<CORE_MAX_TENSOR_ARGS>(directions.data(), directions.size(), binary.data(), binary.size());
+            auto child = make_callable<CORE_MAX_TENSOR_ARGS>(
+                directions.data(), directions.size(), binary.data(), binary.size(), binary_align
+            );
             if (on_return) {
                 auto *kernel = reinterpret_cast<CoreCallable *>(child.data());
                 if (kernel->binary_size() == 0) throw std::runtime_error("Empty kernel with completion declaration");

@@ -90,48 +90,37 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
 }  // namespace
 
 bool emit_template(
-    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, const HostGraphTemplate *graph,
-    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result
+    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
+    RangeCalendarTemplate &result, bool phase_exit_sync
 ) {
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
         !plan.waits.has_dimensions(plan.rows.size(), phase.tasks.size()))
         return false;
-    std::vector<CalendarBarrierKind> schedule;
-    if (allow_barriers) {
-        result.worker_count = workers;
-        result.indexes = plan.indices;
-        result.rows = plan.rows;
-        result.joins = plan.joins;
-        if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2) {
-            if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
-        } else {
-            // A6 uses local MIX joins and the planned completion waits.
-            result.barrier_waits = plan.waits;
-        }
-        if (!schedule.empty()) {
-            image.barrier_count = static_cast<uint32_t>(schedule.size());
-            image.barrier_kinds_offset = image.append_table(schedule);
-            if (image.barrier_kinds_offset == 0) return false;
-        }
+    result.worker_count = workers;
+    result.indexes = plan.indices;
+    result.rows = plan.rows;
+    result.joins = plan.joins;
+    auto &schedule = result.barrier_schedule;
+    if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2) {
+        if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
+    } else {
+        // A6 uses the local MIX joins and the planned completion waits.
+        result.barrier_waits = plan.waits;
     }
-    const auto &rows = allow_barriers ? result.rows : plan.rows;
-    const auto &joins = allow_barriers ? result.joins : plan.joins;
+    const auto &rows = result.rows;
+    const auto &joins = result.joins;
     const auto &indices = plan.indices;
-    const auto &waits = allow_barriers ? result.barrier_waits : plan.waits;
-    if (allow_barriers && !waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
+    const auto &waits = result.barrier_waits;
+    if (!waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
     const uint32_t joins_offset = image.append_table(joins);
     if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
 
     result.binding_indexes.resize(phase.tasks.size());
+    result.plain_workers.assign(workers, true);
     result.polls_task_fanins.resize(phase.tasks.size());
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
-        // A core may cache the last dispatch in a published slice while
-        // AICPU is still preparing the next one. Keep slices off the
-        // same cache line so observing a newer watermark suffices.
-        if (graph != nullptr && task % PERCOUNTER_GRAPH_SLICE_TASKS == 0)
-            result.binding_count += result.binding_count % 2;
         result.binding_indexes[task].fill(UINT32_MAX);
         const auto mask = phase.tasks[task].active_mask;
         for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
@@ -140,7 +129,7 @@ bool emit_template(
         }
     }
     std::vector<bool> paced_rows;
-    if (allow_barriers && !plan_paced_waits(phase, result, paced_rows)) return false;
+    if (!plan_paced_waits(phase, result, paced_rows)) return false;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         const uint32_t begin = indices[worker];
         const uint32_t end = indices[worker + 1];
@@ -168,6 +157,7 @@ bool emit_template(
             const uint32_t task = static_cast<uint32_t>(percounter_order_task_id(row.entry));
             if (task >= phase.tasks.size()) return false;
             const auto &input = phase.tasks[task];
+            if (input.active_mask == 0 || input.has_predicate || input.may_defer) result.plain_workers[worker] = false;
             const uint32_t role = calendar_logical_role(input.active_mask, lane);
             if (role >= PLATFORM_CORES_PER_BLOCKDIM) return false;
             const uint32_t binding = result.binding_indexes[task][role];
@@ -215,15 +205,23 @@ bool emit_template(
                 }
                 image.uses_cluster_input_share = true;
             }
-            if (allow_barriers && wait_count != 0 && paced_rows[i]) flags |= CALENDAR_EXEC_PACED_WAIT;
+            if (mix_delta == 0) flags |= CALENDAR_EXEC_ZERO_MIX_DELTA;
+            if (wait_count != 0 && paced_rows[i]) flags |= CALENDAR_EXEC_PACED_WAIT;
             // A cluster follower can fall back to its producer's original DONE wait.
-            result.polls_task_fanins[task] =
-                result.polls_task_fanins[task] || wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
-            if (graph != nullptr && graph->tasks[task].sink) flags |= CALENDAR_EXEC_SINK;
+            if (wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
+                result.polls_task_fanins[task] = true;
+                if (waits.has_inline_wait(task)) flags |= CALENDAR_EXEC_INLINE_WAIT;
+            }
+            if (i != begin && calendar_row_prefetchable(flags)) {
+                const auto previous_offset = offset - sizeof(CalendarExecutionRow);
+                auto previous = image.load<CalendarExecutionRow>(previous_offset);
+                previous.flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
+                image.store(previous_offset, previous);
+            }
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
-            if (allow_barriers && cube && i != begin && mix_delta == 0 && wait_count == 0 &&
+            if (cube && i != begin && mix_delta == 0 && wait_count == 0 &&
                 (flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0) {
                 const uint32_t previous_offset = offset - sizeof(CalendarExecutionRow);
                 auto previous = image.load<CalendarExecutionRow>(previous_offset);
@@ -243,6 +241,39 @@ bool emit_template(
         }
         if (next_barrier() != CalendarBarrierKind::None) return false;
     }
+
+    auto &observers = result.completion_observers;
+    observers.assign(phase.tasks.size(), CompletionObserver::PhaseExit);
+    for (size_t task = 0; task < phase.tasks.size(); ++task) {
+        if (!result.polls_task_fanins[task]) continue;
+        for (int32_t predecessor : waits.task_fanins[task]) {
+            if (predecessor < 0 || static_cast<size_t>(predecessor) >= observers.size()) return false;
+            observers[predecessor] = CompletionObserver::DoneWait;
+        }
+    }
+    if (!schedule.empty()) {
+        for (const auto &producers : result.barrier_inputs) {
+            for (int32_t producer : producers) {
+                if (observers[producer] != CompletionObserver::DoneWait)
+                    observers[producer] = CompletionObserver::BarrierOnly;
+            }
+        }
+    }
+    if (phase_exit_sync) {
+        // An explicit phase rendezvous observes synchronous exits without a DONE counter.
+        for (size_t task = 0; task < observers.size(); ++task)
+            if (observers[task] == CompletionObserver::PhaseExit && !phase.tasks[task].may_defer)
+                observers[task] = CompletionObserver::BarrierOnly;
+    }
+    // Follower fallback waits are known only after all lanes have been encoded.
+    // Bake the final classification into the reusable rows before copying the prefix.
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (observers[percounter_order_task_id(rows[i].entry)] != CompletionObserver::BarrierOnly) continue;
+        const uint32_t offset = result.rows_offset + i * sizeof(CalendarExecutionRow);
+        auto row = image.load<CalendarExecutionRow>(offset);
+        row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+        image.store(offset, row);
+    }
     return true;
 }
 
@@ -257,10 +288,12 @@ bool prepare_ordinary_calendar(
 ) {
     RangeCalendarImage image;
     image.bytes.resize(sizeof(CalendarRangeHeader));
-    if (!emit_template(image, phase, plan, nullptr, clusters, true, prepared.layout)) return false;
+    if (!emit_template(image, phase, plan, clusters, prepared.layout)) return false;
+    const auto &schedule = prepared.layout.barrier_schedule;
+    prepared.barrier_kinds_offset = image.append_table(schedule);
+    prepared.barrier_count = static_cast<uint32_t>(schedule.size());
+    if (!schedule.empty() && prepared.barrier_kinds_offset == 0) return false;
     prepared.prefix = std::move(image.bytes);
-    prepared.barrier_kinds_offset = image.barrier_kinds_offset;
-    prepared.barrier_count = image.barrier_count;
     prepared.uses_cluster_input_share = image.uses_cluster_input_share;
     return true;
 }

@@ -41,9 +41,8 @@ else()
 endif()
 set(ASCEND_ARCH_HOME "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux")
 
-option(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE "Enable a5 PTO RDMA workspace overlay" OFF)
 # Async providers are available only to domains that explicitly request them.
-# SDMA is compiled in every a5 build; compilation creates no SDMA streams.
+# SDMA, URMA and RDMA are compiled in every a5 build without creating resources.
 
 # Pin-resolved checkout path is passed by RuntimeBuilder as -DPTO_ISA_ROOT=
 # (#1403). Do not read $ENV{PTO_ISA_ROOT} — ambient exports are not the pin.
@@ -57,14 +56,13 @@ if(EXISTS "${PTO_ISA_ROOT}/pkg_inc")
     list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS "${PTO_ISA_ROOT}/pkg_inc")
 endif()
 
-# The RDMA overlay needs the pto-isa RDMA/HNS1825 headers (rdma_workspace_manager).
-if(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE)
-    if(NOT EXISTS "${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp" AND
-       NOT EXISTS "${PTO_ISA_ROOT}/pkg_inc/pto/comm/async/rdma/rdma_workspace_manager.hpp")
-        message(FATAL_ERROR
-            "PTO RDMA workspace overlay requires pto-isa RDMA headers "
-            "(${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp or pkg_inc equivalent not found)")
-    endif()
+# A5 RDMA requires the pinned pto-isa RDMA/HNS1825 host headers.
+if(NOT SIMPLER_PLATFORM_A6 AND
+   NOT EXISTS "${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp" AND
+   NOT EXISTS "${PTO_ISA_ROOT}/pkg_inc/pto/comm/async/rdma/rdma_workspace_manager.hpp")
+    message(FATAL_ERROR
+        "PTO RDMA workspace requires pto-isa RDMA headers "
+        "(${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp or pkg_inc equivalent not found)")
 endif()
 
 # Build complete source list: core host sources + sources from CUSTOM_SOURCE_DIRS
@@ -103,6 +101,9 @@ list(APPEND HOST_RUNTIME_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/host/ccu/ccu_native_module.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/host/ccu/ccu_run_lifecycle.cpp"
 )
+list(APPEND HOST_RUNTIME_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/host/l0_capture_collector.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/host/l0_retained_runs.cpp")
 # Add common/aicpu_loader/host sources (LoadAicpuOp)
 list(APPEND HOST_RUNTIME_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/aicpu_loader/host/load_aicpu_op.cpp"
@@ -177,11 +178,9 @@ target_compile_definitions(host_runtime PRIVATE
 if(SIMPLER_PLATFORM_A6)
     target_compile_definitions(host_runtime PRIVATE SIMPLER_PLATFORM_A6=1 SIMPLER_PLATFORM_NAME="a6")
 else()
-    target_compile_definitions(host_runtime PRIVATE PTO_URMA_SUPPORTED SIMPLER_PLATFORM_NAME="a5")
-endif()
-if(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE)
     target_compile_definitions(host_runtime PRIVATE
-        SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=1
+        SIMPLER_PLATFORM_NAME="a5"
+        PTO_URMA_SUPPORTED
         PTO_RDMA_SUPPORTED
         PTO_RDMA_BACKEND_HNS_1825_SUPPORTED
     )
@@ -303,3 +302,5 @@ if(SIMPLER_SANITIZERS)
     include("${SIMPLER_CMAKE_DIR}/sanitizers.cmake")
     simpler_apply_sanitizers(host_runtime)
 endif()
+
+target_sources(host_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/host/l0_trace_records.cpp")

@@ -32,6 +32,7 @@
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
+#include "common/l0_profiling.h"
 #include "common/memory_barrier.h"
 #include "common/unified_log.h"
 #include "runtime.h"
@@ -55,6 +56,7 @@ constexpr int32_t kDiagnosticDumpLane = 0;
 bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
     using simpler::percounter::PERCOUNTER_ORDER_BLOCK_IDX_SHIFT;
     using simpler::percounter::PercounterControl;
+    using simpler::percounter::PercounterL2TaskTiming;
     using simpler::percounter::PercounterProfileBuffer;
     using simpler::percounter::PercounterTaskTiming;
     const auto *control =
@@ -62,9 +64,10 @@ bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
     if (control == nullptr || worker_count <= 0 || worker_count > PLATFORM_MAX_CORES) return false;
     cache_invalidate_range(control, sizeof(*control));
     rmb();
-    const auto *image = reinterpret_cast<const uint8_t *>(control);
-    const auto fits = [bytes = control->image_bytes](uint64_t offset, uint64_t size) {
-        return offset >= sizeof(PercounterControl) && offset <= bytes && size <= bytes - offset;
+    const auto *image = reinterpret_cast<const uint8_t *>(control->profiling_address);
+    if (image == nullptr) return false;
+    const auto fits = [bytes = control->profiling_bytes](uint64_t offset, uint64_t size) {
+        return offset <= bytes && size <= bytes - offset;
     };
     const uint64_t offset = control->profile_buffers_offset;
     const uint64_t profiles_bytes = static_cast<uint64_t>(worker_count) * sizeof(PercounterProfileBuffer);
@@ -79,7 +82,15 @@ bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
         core_ids[worker] = worker;
         const auto &profile = profiles[worker];
         const uint32_t count = profile.task_committed;
-        const uint64_t bytes = uint64_t{count} * sizeof(PercounterTaskTiming);
+        const uint32_t limits = runtime->dev.scheduler_bootstrap.calendar_worker_limits;
+        const uint32_t limit =
+            worker < static_cast<int32_t>(control->cluster_count) ? static_cast<uint16_t>(limits) : limits >> 16;
+        // Only a retired worker beyond the verified range directory can lack a profile header.
+        if (limits != 0 && static_cast<uint32_t>(worker) >= limit && profile.physical_core_id == -1 && count == 0 &&
+            profile.task_dropped == 0 && profile.event_committed == 0 && profile.event_dropped == 0)
+            continue;
+        const uint64_t bytes =
+            uint64_t{count} * simpler::percounter::percounter_task_record_bytes(control->profiling_level);
         if (profile.worker_id != static_cast<uint32_t>(worker) || profile.physical_core_id < 0 ||
             count > profile.task_capacity || profile.task_records_offset % alignof(PercounterTaskTiming) != 0 ||
             !fits(profile.task_records_offset, bytes)) {
@@ -88,21 +99,22 @@ bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
         }
         if (profile.task_dropped != 0) complete = false;
         if (count == 0) continue;
-        const auto *tasks = reinterpret_cast<const PercounterTaskTiming *>(image + profile.task_records_offset);
+        const auto *tasks = image + profile.task_records_offset;
         cache_invalidate_range(tasks, bytes);
         rmb();
         for (uint32_t i = 0; i < count; ++i) {
-            const auto &task = tasks[i];
+            const auto &task = control->profiling_level == 2 ?
+                                   reinterpret_cast<const PercounterL2TaskTiming *>(tasks)[i].timing :
+                                   reinterpret_cast<const PercounterTaskTiming *>(tasks)[i];
+            const uint64_t finish = task.scheduler_finish(control->profiling_level);
             if (!task.task_token.is_valid() || task.dispatch == 0 || task.start < task.dispatch ||
-                task.kernel_end < task.start || task.finish < task.kernel_end) {
+                task.kernel_end < task.start || finish < task.kernel_end) {
                 complete = false;
                 continue;
             }
             ChipSwimlaneAicoreTaskRecord record{task.start, task.kernel_end, task.task_token, i + 1, {0}};
             record.percounter_block_shape = static_cast<uint32_t>(task.entry >> PERCOUNTER_ORDER_BLOCK_IDX_SHIFT);
-            if (!chip_swimlane_aicpu_record_staged_task(
-                    worker, kDiagnosticDumpLane, record, task.dispatch, task.finish
-                ))
+            if (!chip_swimlane_aicpu_record_staged_task(worker, kDiagnosticDumpLane, record, task.dispatch, finish))
                 complete = false;
         }
     }
@@ -260,6 +272,13 @@ int32_t AicoreLifecycle::initialize_pmu(Runtime *runtime) {
 // The calendar leader publishes this after validating all reports and making
 // the topology and reset dependency counters visible. Only this leader writes START.
 void AicoreLifecycle::publish_lifecycle_start() const {
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t i = 0; i < core_count_; ++i) {
+            const auto &core = cores_[i];
+            l0_live_capture_note_core_type(core.physical_core_id, core.core_type == CoreType::AIC);
+            l0_live_capture_task_start(core.physical_core_id);
+        }
+    }
     publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_);
 }
 
@@ -372,6 +391,7 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
         );
         return false;
     }
+    if (is_l0_swimlane_enabled()) simpler_aicpu_l0_snapshot();
     if (is_dump_args_enabled()) {
         for (int32_t thread = 0; thread < aicpu_thread_num_; ++thread) {
             dump_args_flush(thread);

@@ -43,6 +43,38 @@ class FieldTest(TestCase):
             for label in ("current-checkout", "new-pin", "t0->t1", "t4->t5", "434/434"):
                 self.assertIn(label, text)
 
+    def test_chain_report_requires_only_l2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "results" / field.limits.FULL_WAVE
+            folder = write_pass(out, "l2")
+            feedback = folder.parent / "feedback.json"
+            info = json.loads(feedback.read_bytes())
+            info["build"].update(checkout_revision="current-checkout", runtime_receipt={"pto_isa_pin": "new-pin"})
+            feedback.write_text(json.dumps(info), encoding="utf-8")
+            result = field.report_chain(root).read_text(encoding="utf-8")
+            self.assertIn("L2 核窗口", result)
+            self.assertIn("t4->t5", result)
+            self.assertNotIn("AICore L0", result)
+
+    def test_handoff_table_uses_instant_arguments_and_checks_exclusive_total(self):
+        args = {
+            "worker_id": 54,
+            "from_task": 1,
+            "from_block": 2,
+            "to_task": 2,
+            "to_block": 2,
+            "handoff_us": 2.035,
+            "phase_exclusive_us": {"Finish t1 [2]": 0.911, "Prepare t2 [2]": 1.118, "Wait t2 [2]": 0.006},
+        }
+        trace = {"traceEvents": [{"cat": "calendar_handoff", "ph": "i", "args": args}]}
+        report = "\n".join(field.handoff_table(field.handoff_rows(trace, 3)))
+        self.assertIn("| t1 → t2 | 1 | 2.035 / 2.035 / 2.035 | 0.911 | 1.118 | 0.006 | 0.000 |", report)
+        self.assertIn("worker 54", report)
+        args["phase_exclusive_us"]["Wait t2 [2]"] = 0.003
+        with self.assertRaisesRegex(ValueError, "phase totals"):
+            field.handoff_rows(trace, 3)
+
     def test_queue_collects_only_missing_passes_in_individual_allocations(self):
         root = Path("batch with space")
         build = {"case": {"case": "swa"}}

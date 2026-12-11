@@ -40,7 +40,9 @@ def prepare_case(bundle, runner, host_arch):
             pto_isa_root=str(REPO / "build/pto-isa"),
             extra_include_dirs=includes,
         )
-        (bundle / f"{core}.bin").write_bytes(extract_text_section(elf))
+        text = extract_text_section(elf)
+        (bundle / f"{core}.bin").write_bytes(text)
+        return text.alignment
 
     bundle.mkdir()
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -49,11 +51,11 @@ def prepare_case(bundle, runner, host_arch):
         orchestration = bundle / "orchestration.so"
         orchestration.write_bytes(host.result())
         verify_host_elf(orchestration, host_arch)
-        for member in members:
-            member.result()
+        aic_alignment, aiv_alignment = (member.result() for member in members)
     # Both children execute a single synchronous store followed by dsb(DSB_DDR).
     (bundle / "kernels.txt").write_text(
-        '7 1 3 3 3 3 3 3\n2\n0 2 1 3 "aic.bin" on_return\n1 2 1 3 "aiv.bin" on_return\n'
+        f'7 1 3 3 3 3 3 3\n2\n0 2 1 3 "aic.bin" align {aic_alignment} on_return\n'
+        f'1 2 1 3 "aiv.bin" align {aiv_alignment} on_return\n'
     )
     subprocess.run(
         [runner, "--assemble-orchestration", "kernels.txt", "orchestration.so", "callable.bin"], cwd=bundle, check=True

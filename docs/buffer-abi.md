@@ -200,6 +200,14 @@ Mailbox slots preserve each request in byte 141, formerly reserved view padding;
 standalone Tensor values do not carry it. Re-export preserves the request alongside
 the view. L2 materialization lowers MAP to DEVICE/NONE and preserves native requests.
 Chip binders accept HOST/H2D and DEVICE/NONE.
+For read-only HOST/H2D inputs, HBG and TMR copy the tensor bytes into device
+staging. They stage those bytes in the pipeline slot's retained temporary
+buffer, except on A2/A3 HBG Program runs with a managed workspace and
+diagnostics disabled, where each call stages read-only inputs in a separate
+workspace block. That block remains charged to the workspace budget and can be
+reused across pipeline slots once device execution retirement is proved.
+Device readers use the staged address. This lets repeated small inputs reuse
+storage without creating an RTS capture stream and model for each bind.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
 INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires canonical
@@ -230,7 +238,8 @@ so a host-only write changes only the host backing; it does not update the separ
 device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
- Remote protocol v4
+
+Remote protocol v6
 represents only legacy location defaults: its encoder rejects other per-call
 requests before emitting a payload instead of silently dropping them.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses

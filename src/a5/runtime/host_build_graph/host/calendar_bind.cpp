@@ -10,9 +10,9 @@
  */
 
 #include "calendar_image.h"
+#include "scheduler/argument_replicas.h"
 
 #include <algorithm>
-#include <map>
 
 namespace simpler::percounter {
 
@@ -60,26 +60,25 @@ std::vector<uint32_t> calendar_hscb_groups(
 }
 
 void calendar_hscb_clear_paced_waits(RangeCalendarImage &image, const CalendarRangeHeader &header) {
-    // Paced polling handles GM counters. HSCB waits consume credits on the hardware path.
-    for (uint32_t i = 0; i < header.range_count; ++i) {
-        const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
-        for (uint32_t j = 0; j < range.row_count; ++j) {
-            const auto offset = range.rows_offset + j * sizeof(CalendarExecutionRow);
-            auto row = image.load<CalendarExecutionRow>(offset);
-            if ((row.flags & CALENDAR_EXEC_PACED_WAIT) == 0) continue;
-            const auto dispatch = image.load<CalendarDispatch>(
-                range.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers)
-            );
-            for (uint32_t k = 0; k < row.wait_count; ++k) {
-                const auto wait =
-                    image.load<CalendarWait>(range.binding_offset + dispatch.waits_offset + k * sizeof(CalendarWait));
-                if ((wait.read_cmd & CALENDAR_WAIT_TAG_MASK) == CALENDAR_WAIT_NOTIFY && (wait.target >> 32) != 0) {
-                    row.flags &= ~CALENDAR_EXEC_PACED_WAIT;
-                    image.store(offset, row);
-                    break;
-                }
+    const auto clear = [&](uint32_t offset, uint32_t binding) {
+        auto row = image.load<CalendarExecutionRow>(offset);
+        if ((row.flags & CALENDAR_EXEC_PACED_WAIT) == 0) return;
+        const auto dispatch =
+            image.load<CalendarDispatch>(binding + calendar_dispatch_offset(row.dispatch_and_barriers));
+        for (uint32_t i = 0; i < row.wait_count; ++i) {
+            const auto wait = image.load<CalendarWait>(dispatch.waits_offset + i * sizeof(CalendarWait));
+            if ((wait.read_cmd & CALENDAR_WAIT_TAG_MASK) == CALENDAR_WAIT_NOTIFY && (wait.target >> 32) != 0) {
+                row.flags &= ~CALENDAR_EXEC_PACED_WAIT;
+                image.store(offset, row);
+                return;
             }
         }
+    };
+    // Ordinary ranges use absolute dispatch offsets; staged ranges use their binding base.
+    for (uint32_t i = 0; i < header.range_count; ++i) {
+        const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+        for (uint32_t j = 0; j < range.row_count; ++j)
+            clear(range.rows_offset + j * sizeof(CalendarExecutionRow), range.binding_offset);
     }
 }
 
@@ -103,10 +102,10 @@ CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t ta
 }
 
 bool bind_range_calendar(
-    RangeCalendarImage &image, uint64_t base, const PercounterLayout &layout, void *host,
-    const std::vector<uint64_t> &notifications, const std::vector<bool> &completes_on_return
+    RangeCalendarImage &image, const PercounterLayout &layout, void *host, const std::vector<uint64_t> &notifications,
+    const std::vector<bool> &completes_on_return
 ) {
-    const auto header = image.load<CalendarRangeHeader>(0);
+    auto header = image.load<CalendarRangeHeader>(0);
     if (image.completion.tasks.size() != layout.task_count || notifications.size() != header.notify_slots_count)
         return false;
     if (image.completion.slot_count > notifications.size() ||
@@ -117,6 +116,12 @@ bool bind_range_calendar(
     for (size_t i = 0; i < notifications.size(); ++i) {
         if (calendar_counter_add_command(notifications[i]) == 0) return false;
         image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
+    }
+    if (header.boundary_count != 0) {
+        if (notifications.empty() || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
+            return false;
+        header.progress_notify = notifications.back();
+        image.store(0, header);
     }
     auto *control = region_at<PercounterControl>(host, layout.control_offset);
     std::vector<uint32_t> hscb_groups;
@@ -135,26 +140,7 @@ bool bind_range_calendar(
         if constexpr (CALENDAR_USE_HSCB) counter.hscb_group_plus_one = hscb_groups[mapped.slot];
     }
     std::copy(image.sync_widths.begin(), image.sync_widths.end(), control->max_sync_blocks);
-    std::map<uint32_t, uint64_t> ready_address;
-    if (layout.graph_invocation_count != 0) {
-        auto *records = region_at<PercounterGraphInvocation>(host, layout.graph_invocations_offset);
-        std::map<uint32_t, PercounterGraphInvocation> by_shell;
-        for (uint32_t i = 0; i < layout.graph_invocation_count; ++i)
-            by_shell.emplace(static_cast<uint32_t>(records[i].shell_task_id), records[i]);
-        if (by_shell.size() != image.graph_shells.size()) return false;
-        for (size_t i = 0; i < image.graph_shells.size(); ++i) {
-            const uint32_t shell = image.graph_shells[i];
-            const auto record = by_shell.find(shell);
-            if (record == by_shell.end()) return false;
-            records[i] = record->second;
-            ready_address.emplace(
-                shell, base + layout.graph_invocations_offset + i * sizeof(PercounterGraphInvocation) +
-                           offsetof(PercounterGraphInvocation, calendar_ready)
-            );
-        }
-    }
-    const size_t first_phase_slot = image.completion.slot_count;
-    const size_t first_fanin_slot = first_phase_slot + image.phase_slot_count;
+    const size_t first_fanin_slot = image.completion.slot_count;
     for (const auto &group : image.fused_fanins) {
         const size_t slot = first_fanin_slot + group.slot;
         if (slot >= notifications.size()) return false;
@@ -166,21 +152,6 @@ bool bind_range_calendar(
             counter.completion_notify_target = group.credits;
             if ((group.defer_mask & (uint32_t{1} << member)) != 0)
                 counter.calendar_defer_bit = uint32_t{1} << (24 + member);
-        }
-    }
-    std::vector<CalendarWait> phase_waits(image.phase_ends.size());
-    std::vector<uint64_t> phase_add(image.phase_ends.size(), 0);
-    for (size_t phase = 0; phase < image.phase_ends.size(); ++phase) {
-        const auto &end = image.phase_ends[phase];
-        if (end.task != UINT32_MAX) {
-            const auto &counter = counters[end.task];
-            if (counter.completion_notify_address == 0 || image.completion.tasks[end.task].slot == UINT32_MAX)
-                return false;
-            phase_waits[phase] = range_completion_wait(counter, end.task);
-        } else if (end.slot != UINT32_MAX) {
-            const uint64_t set = notifications[first_phase_slot + end.slot];
-            phase_waits[phase] = {set | CALENDAR_WAIT_NOTIFY, end.contributors};
-            phase_add[phase] = calendar_counter_add_command(set);
         }
     }
     for (const auto &patch : image.waits) {
@@ -201,10 +172,6 @@ bool bind_range_calendar(
                 patch.offset, CalendarWait{CALENDAR_WAIT_GM_TARGET, (uint64_t{patch.index} << 32) | patch.target}
             );
             break;
-        case RangeCalendarImage::WaitKind::PHASE_END:
-            if (patch.index >= phase_waits.size() || phase_waits[patch.index].read_cmd == 0) return false;
-            image.store(patch.offset, phase_waits[patch.index]);
-            break;
         case RangeCalendarImage::WaitKind::FANIN: {
             const size_t slot = first_fanin_slot + patch.index;
             if (slot >= notifications.size()) return false;
@@ -220,11 +187,6 @@ bool bind_range_calendar(
             image.store(patch.offset, CalendarWait{notifications[slot] | CALENDAR_WAIT_FUSED_FANIN, target});
             break;
         }
-        case RangeCalendarImage::WaitKind::MATERIALIZED:
-            if (const auto ready = ready_address.find(patch.index); ready != ready_address.end())
-                image.store(patch.offset, CalendarWait{ready->second | CALENDAR_WAIT_GM_TARGET, patch.target});
-            else return false;
-            break;
         }
     }
     for (const auto &patch : image.dispatches) {
@@ -238,34 +200,36 @@ bool bind_range_calendar(
             if (counter.hscb_group_plus_one != 0)
                 record.done_add_cmd = (uint64_t{counter.hscb_group_plus_one - 1} << 1) | CALENDAR_HSCB_RECORD_BIT;
         }
-        if (patch.shell < 0) {
+        if (!patch.graph_body) {
             record.kernel_entry = counter.function_addresses[patch.role];
             record.args_address = counter.arguments_address;
             record.prefetch_word = calendar_argument_prefetch_word(counter.prefetch);
         }
-        image.store(patch.offset, record);
+        for (uint32_t replica = 0; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+            const uint32_t displacement = replica * patch.replica_stride;
+            auto copy = record;
+            if (!patch.graph_body && replica != 0 && counter.argument_replica_base != 0) {
+                auto prefetch = counter.prefetch;
+                prefetch.tensor_distance = prefetch.tensor_bytes;
+                copy.prefetch_word = calendar_argument_prefetch_word(prefetch);
+                copy.args_address =
+                    counter.argument_replica_base + prefetch.tensor_bytes +
+                    (replica - 1) * calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+            }
+            // External waits and extras use image offsets. Only an inline wait moves with its dispatch.
+            if (record.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait))
+                copy.waits_offset += displacement;
+            image.store(patch.offset + displacement, copy);
+        }
     }
     if constexpr (CALENDAR_USE_HSCB) {
         if (control->hscb_group_count != 0) calendar_hscb_clear_paced_waits(image, header);
     }
     for (const auto &patch : image.extras) {
+        if (patch.graph_body) continue;
         auto extra = image.load<CalendarExecutionExtra>(patch.offset);
-        if (patch.shell >= 0) {
-            const auto &task = image.completion.tasks[patch.global_task];
-            const auto &shell_counter = image.completion.tasks[patch.shell];
-            extra.shell_add_cmd = task.slot == shell_counter.slot && task.target == shell_counter.target ?
-                                      0 :
-                                      range_add_command(counters[patch.shell]);
-        } else {
-            extra.predicate_address = counters[patch.global_task].predicate_address;
-        }
+        extra.predicate_address = counters[patch.global_task].predicate_address;
         image.store(patch.offset, extra);
-    }
-    for (const auto &tail : image.tails) {
-        if (tail.phase >= phase_add.size()) return false;
-        auto range = image.load<CalendarRange>(tail.range);
-        range.tail_add_cmd = phase_add[tail.phase];
-        image.store(tail.range, range);
     }
     return true;
 }

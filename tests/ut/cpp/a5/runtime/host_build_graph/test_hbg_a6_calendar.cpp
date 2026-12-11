@@ -62,14 +62,15 @@ TEST(A6CalendarTopology, UsesOneVectorPerCubeAndRejectsUnavailableRoles) {
     ASSERT_TRUE(build_range_calendar({{&phases.front(), plan, false}}, {}, 1, clusters, &image));
     const auto header = image.load<CalendarRangeHeader>(0);
     ASSERT_EQ(header.worker_count, 2 * clusters);
+    ASSERT_EQ(header.boundary_count, 0U);
     for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
-        const auto index = image.load<uint32_t>(header.worker_index_offset + worker * sizeof(uint32_t));
-        const auto range = image.load<CalendarRange>(header.range_offset + index * sizeof(CalendarRange));
-        ASSERT_EQ(range.row_count, 1U);
-        const auto row = image.load<CalendarExecutionRow>(range.rows_offset);
+        const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
+        ASSERT_EQ(lane.row_count, 1U);
+        const auto row = image.load<CalendarExecutionRow>(lane.rows_offset);
         EXPECT_EQ(row.flags & CALENDAR_EXEC_ROLE_MASK, worker >= clusters ? 1 : 0);
         EXPECT_EQ(row.block_index, worker % clusters);
-        const auto join = image.load<CalendarLocalJoin>(range.rows_offset + row.mix_delta);
+        ASSERT_EQ(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA, 0U);
+        const auto join = image.load<CalendarLocalJoin>(row.mix_delta);
         EXPECT_EQ(join.arrive[0], 1U);
         EXPECT_EQ(join.arrive[1], 1U);
         EXPECT_EQ(join.arrive[2], 0U);
@@ -135,7 +136,9 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
         std::array<uint8_t, 128> bytes{};
     };
     const auto header = image.load<CalendarRangeHeader>(0);
-    uint64_t total = layout.total_size + image.bytes.size();
+    uint64_t calendar_offset = 0;
+    ASSERT_TRUE(scheduler_layout_checked_align(layout.total_size, alignof(Sector), &calendar_offset));
+    uint64_t total = calendar_offset + header.execution_bytes;
     uint64_t gm_offset = 0;
     if constexpr (CALENDAR_COMPLETION_IN_GM) {
         ASSERT_TRUE(scheduler_layout_reserve(
@@ -147,8 +150,8 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
     ASSERT_TRUE(build_tables(tasks, layout, base, {0, tasks.size()}, {}));
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
     EXPECT_EQ(control->completion_counter_mode, CALENDAR_COUNTER_MODE);
-    control->calendar_offset = layout.total_size - layout.control_offset;
-    control->image_bytes = total;
+    control->calendar_offset = calendar_offset - layout.control_offset;
+    control->image_bytes = total - layout.control_offset;
     control->cluster_count = 1;
     control->aiv_per_cluster = 1;
     control->scheduler_timeout_cycles = PLATFORM_PROF_SYS_CNT_FREQ;
@@ -171,18 +174,18 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
         auto bad_addresses = addresses;
         ASSERT_FALSE(bad_addresses.empty());
         ++bad_addresses.front();
-        EXPECT_FALSE(bind_range_calendar(image, reinterpret_cast<uint64_t>(base), layout, base, bad_addresses));
+        EXPECT_FALSE(bind_range_calendar(image, layout, base, bad_addresses));
     } else {
         for (auto &word : notifications)
             addresses.push_back(reinterpret_cast<uint64_t>(word.bytes.data()));
     }
-    ASSERT_TRUE(bind_range_calendar(image, reinterpret_cast<uint64_t>(base), layout, base, addresses));
+    ASSERT_TRUE(bind_range_calendar(image, layout, base, addresses));
     for (const auto &patch : image.dispatches) {
         const auto dispatch = image.load<CalendarDispatch>(patch.offset);
         const auto set = counters[patch.global_task].completion_notify_address;
         if (set != 0) EXPECT_EQ(dispatch.done_add_cmd, CALENDAR_COMPLETION_IN_GM ? set : set + 0x20U);
     }
-    std::memcpy(region_at<uint8_t>(base, layout.total_size), image.bytes.data(), image.bytes.size());
+    std::memcpy(region_at<uint8_t>(base, calendar_offset), image.bytes.data(), image.bytes.size());
     simpler_sim_install_invocation_context_hooks(
         [](void *value) {
             invocation_context = value;

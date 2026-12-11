@@ -66,6 +66,18 @@ def check_assembly(runner, work):
     subprocess.run([runner, "--repack-orchestration", marked, orchestration, repacked], check=True)
     assert repacked.read_bytes() == marked_bytes
 
+    aligned = work / "aligned.bin"
+    manifest.write_text(f"1 3\n2\n{rows[0]} align 256 on_return\n{rows[1]} align 512\n", encoding="utf-8")
+    subprocess.run([runner, "--assemble-orchestration", manifest, orchestration, aligned], check=True)
+    children = describe([runner, "--describe-layout", aligned])["kernels"]
+    for child, alignment in zip(children, (256, 512)):
+        assert child["binary_offset"] % alignment == 0
+    assert children[0]["completes_on_return"] is True
+    changed = bytearray(aligned.read_bytes())
+    changed[children[0]["binary_offset"]] ^= 1
+    aligned.write_bytes(changed)
+    assert describe([runner, "--describe-layout", aligned])["kernels"][0]["completes_on_return"] is False
+
     for suffix in (" on_returns", " on_return on_return", " on_return extra", "\nextra", "\n0"):
         manifest.write_text(f"1 3\n2\n{rows[0]}\n{rows[1]}{suffix}\n", encoding="utf-8")
         result = subprocess.run(

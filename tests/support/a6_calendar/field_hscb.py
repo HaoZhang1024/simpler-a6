@@ -10,6 +10,8 @@
 """Prepare the A6 suite off-card, or collect each case and pass in a separate allocation."""
 
 import argparse
+import collections
+import math
 import os
 import shlex
 import shutil
@@ -17,10 +19,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from statistics import mean, median, quantiles
 
 import hscb_limits as limits
 from hscb_smoke import native_host_arch
-from hscb_suite_report import stat_pair, write_report
+from hscb_suite_report import save_json, stat_pair, write_report
 from peer_ipc0 import fingerprint
 from run_full_wave import HERE, REPO
 
@@ -161,20 +164,126 @@ def collect(root, device, cases, passes=limits.PASSES):
     return int(bool(failed))
 
 
-def report_chain(root):
+def handoff_rows(trace, run):
+    rows = []
+    for event in trace["traceEvents"]:
+        if event.get("cat") != "calendar_handoff":
+            continue
+        args = event["args"]
+        duration = args["handoff_us"] if "from_task" in args else args["first_row_setup_us"]
+        phases = args["phase_exclusive_us"]
+        if not math.isclose(math.fsum(phases.values()), duration, abs_tol=0.001):
+            raise ValueError(f"Run {run}, worker {args['worker_id']}: phase totals disagree with handoff duration")
+        rows.append({**args, "run": run, "duration_us": duration})
+    if not any("from_task" in row for row in rows):
+        raise ValueError(f"Run {run}: swimlane has no same-worker handoffs")
+    return rows
+
+
+def handoff_table(rows):
+    groups = collections.defaultdict(list)
+    for row in rows:
+        groups[row.get("from_task"), row["to_task"]].append(row)
+    yield "### 同核交接分项"
+    yield ""
+    yield "沿用主线 Scheduler View 的互斥归属，单位 µs。每个分项取组内均值。"
+    yield ""
+    yield "| 同一 worker | 样本 | 间隔均值 / P50 / P95 | 前驱收尾 | 后继准备 | 等输入 | 其他及未归属 |"
+    yield "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    for (pred, succ), group in sorted(
+        groups.items(), key=lambda item: (item[0][0] is not None, item[0][0] or 0, item[0][1])
+    ):
+        durations = [row["duration_us"] for row in group]
+        p95 = quantiles(durations, n=20, method="inclusive")[18] if len(durations) > 1 else durations[0]
+        phases = collections.Counter()
+        for row in group:
+            for name, value in row["phase_exclusive_us"].items():
+                owner = name.split()[0]
+                phases[owner if owner in ("Finish", "Prepare", "Wait") else "Other"] += value
+        origin = "首行" if pred is None else f"t{pred}"
+        yield (
+            f"| {origin} → t{succ} | {len(group)} | {mean(durations):.3f} / {median(durations):.3f} / {p95:.3f} | "
+            + " | ".join(f"{phases[name] / len(group):.3f}" for name in ("Finish", "Prepare", "Wait", "Other"))
+            + " |"
+        )
+    yield ""
+    sample = max((row for row in rows if "from_task" in row), key=lambda row: row["duration_us"])
+    yield (
+        f"最长实测交接来自第 {sample['run']} 轮 worker {sample['worker_id']} 的 "
+        f"t{sample['from_task']}[{sample['from_block']}] → t{sample['to_task']}[{sample['to_block']}]，"
+        f"共 {sample['duration_us']:.3f} µs。"
+    )
+    for phase, value in sample["phase_exclusive_us"].items():
+        yield f"- {phase} 为 {value:.3f} µs"
+
+
+def export_chain_handoffs(output, l2):
+    rows = []
+    hwts = collections.Counter()
+    hscb_waits = 0
+    samples = l2["samples"]
+    center = l2["kernel_timing_us"]["kernel_window"]["median"]
+    representative = min(samples, key=lambda row: abs(row["timing_us"]["kernel_window"] - center))
+    with tempfile.TemporaryDirectory(dir=output) as scratch:
+        for sample in samples:
+            run = sample["run"]
+            trace = output / sample["trace"]
+            converted = Path(scratch) / f"l2-run{run}.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "simpler_setup.tools.swimlane_converter",
+                    str(trace),
+                    "--deps-json",
+                    str(trace.parent / "deps.json"),
+                    "-o",
+                    str(converted),
+                ],
+                cwd=REPO,
+                check=True,
+            )
+            view = limits.read_json(converted)
+            rows.extend(handoff_rows(view, run))
+            hwts.update(
+                event["name"].rsplit(" · ", 1)[-1]
+                for event in view["traceEvents"]
+                if event.get("cat") == "calendar_handoff_function"
+            )
+            hscb_waits += sum(
+                event["kind"] == "hscb_wait_satisfied"
+                for event in limits.read_json(trace)["calendar_task_events"]["records"]
+            )
+            if sample is representative:
+                shutil.copyfile(converted, output / f"swimlane-L2-run{run}.json")
+    save_json(output / "l2-handoffs.json", rows)
+    return [
+        *handoff_table(rows),
+        "",
+        "| L2 事件 | 正式轮合计 |",
+        "| --- | ---: |",
+        f"| HSCB 等待满足 | {hscb_waits} |",
+        f"| HWTS 前驱完成等待 | {hwts['HWTS completion wait']} |",
+        f"| HWTS 后继输入 barrier | {hwts['HWTS input barrier']} |",
+        "",
+        f"代表泳道为 `swimlane-L2-run{representative['run']}.json`。逐条记录在 `l2-handoffs.json`。",
+    ]
+
+
+def report_chain(root, *, handoffs=False):
     output = root / "results" / limits.FULL_WAVE
-    data = limits.analyze(output)
-    l0_attempt = output / data["passes"]["l0"]
-    l0_info = limits.read_json(l0_attempt / "feedback.json")
-    l0 = data["L0_actual"]["host_timing_us"]
+    data = limits.analyze(output, require_l0=False)
+    l2_attempt = output / data["passes"]["l2"]
+    l2_info = limits.read_json(l2_attempt / "feedback.json")
+    l0 = data.get("L0_actual", {}).get("host_timing_us", {})
     l2 = data["L2_profiled"]["kernel_timing_us"]
     receipt = data["build"]["runtime_receipt"]
     lines = [
         "# A6 六段链重基验证",
         "",
         f"实测 checkout `{data['build']['checkout_revision']}`，PTO-ISA `{receipt['pto_isa_pin']}`，"
-        f"设备 {data['board']['device']}。L0 CANN 全局日志等级为 "
-        f"`{l0_info.get('log_environment', {}).get('ASCEND_GLOBAL_LOG_LEVEL', '未记录')}`。",
+        f"设备 {data['board']['device']}。L2 CANN 全局日志等级为 "
+        f"`{l2_info.get('log_environment', {}).get('ASCEND_GLOBAL_LOG_LEVEL', '未记录')}`。",
         "",
         "以下为正式轮均值 / P50，单位 µs。",
         "",
@@ -182,25 +291,39 @@ def report_chain(root):
         "| --- | ---: |",
     ]
     for name, value in (
-        ("AICore L0", l0["aicore_us"]),
-        ("Device L0", l0["device_us"]),
+        ("AICore L0", l0.get("aicore_us")),
+        ("Device L0", l0.get("device_us")),
         ("L2 核窗口", l2["kernel_window"]),
         ("零间隙模型", l2["model_0us"]),
         ("固定 1 µs 交接模型", l2["model_1us"]),
         ("段内错峰", l2["within_stage_skew"]),
         ("五处段间空白之和", l2["sum_gaps"]),
     ):
-        lines.append(f"| {name} | {stat_pair(value)} |")
+        if value is not None:
+            lines.append(f"| {name} | {stat_pair(value)} |")
     lines.extend(
         [
             "",
-            "| 交接 | 前段末次业务返回到后段首核 | 前段最后 finish 到后段各成员的延迟 P50 |",
-            "| --- | ---: | ---: |",
+            "| 交接 | 前段末次业务返回到后段首核 | 前段最后 finish 到后段首核 | 后段成员延迟 P50 | 后段成员延迟 P95 |",
+            "| --- | ---: | ---: | ---: | ---: |",
         ]
     )
     for edge, metrics in data["L2_profiled"]["handoff_timing_us"].items():
-        lines.append(f"| {edge} | {stat_pair(metrics['gap_us'])} | {stat_pair(metrics['finish_to_start_p50_us'])} |")
+        keys = ("gap_us", "finish_to_start_first_us", "finish_to_start_p50_us", "finish_to_start_p95_us")
+        lines.append(f"| {edge} | " + " | ".join(stat_pair(metrics[key]) for key in keys) + " |")
     rows = data["L2_profiled"]["samples"]
+    clock = data["L2_profiled"]["clock_freq_hz"]
+    lines.extend(
+        [
+            "",
+            "| 阶段 | 执行成员 | 最慢成员 | 阶段跨度 | 段内错峰 |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for index, first in enumerate(rows[0]["stages"]):
+        keys = ("max_member_duration_cycles", "stage_span_cycles", "within_stage_skew_cycles")
+        values = [stat_pair(limits._stats(row["stages"][index][key] * 1e6 / clock for row in rows)) for key in keys]
+        lines.append(f"| t{index} | {first['members']} | " + " | ".join(values) + " |")
     shapes = {row["proof"]["layout"] for row in rows}
     lines.extend(
         [
@@ -211,6 +334,9 @@ def report_chain(root):
     )
     result = output / "rebase-summary.md"
     write_report(result, "\n".join(lines) + "\n")
+    if handoffs:
+        lines.extend(["", *export_chain_handoffs(output, data["L2_profiled"])])
+        write_report(result, "\n".join(lines) + "\n")
     return result
 
 
@@ -235,13 +361,13 @@ def main():
         dest="passes",
         help="repeat for a subset; defaults to L0, L2 and cold Host replay",
     )
-    commands.add_parser("report-chain", help="summarize existing six-stage L0/L2 results").add_argument(
-        "root", type=Path
-    )
+    report = commands.add_parser("report-chain", help="summarize existing six-stage L2 and any L0 results")
+    report.add_argument("root", type=Path)
+    report.add_argument("--handoffs", action="store_true", help="export and summarize mainline Scheduler View data")
     args = parser.parse_args()
     try:
         if args.action == "report-chain":
-            print(report_chain(args.root.resolve(strict=True)))
+            print(report_chain(args.root.resolve(strict=True), handoffs=args.handoffs))
             return 0
         if args.action == "prepare":
             from source_python import select_checkout  # noqa: PLC0415

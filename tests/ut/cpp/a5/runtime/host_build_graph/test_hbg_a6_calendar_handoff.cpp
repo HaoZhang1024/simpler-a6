@@ -35,7 +35,7 @@ struct HostTables {
         layout.task_count = N;
         layout.control_offset = offsetof(HostTables, control);
         layout.counters_offset = offsetof(HostTables, counters);
-        return bind_range_calendar(image, 0, layout, this, addresses, synchronous);
+        return bind_range_calendar(image, layout, this, addresses, synchronous);
     }
 };
 #endif
@@ -68,6 +68,7 @@ TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWait) {
     ASSERT_TRUE(build_range_calendar({{&phases.front(), plan, false}}, {}, tasks.size(), clusters, &image));
     const auto header = image.load<CalendarRangeHeader>(0);
     ASSERT_EQ(header.worker_count, 108U);
+    ASSERT_EQ(header.boundary_count, 0U);
     EXPECT_EQ(image.completion.tasks.back().target, 434U);
 #if defined(SIMPLER_A6_HSCB_COUNTERS)
     HostTables<masks.size()> tables;
@@ -80,56 +81,45 @@ TEST(A6CalendarTopology, SixStageChainAssignsOneTerminalWait) {
 
     uint32_t exits = 0, members = 0;
     for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
-        const auto offset = header.worker_index_offset + worker * sizeof(uint32_t);
-        const auto first = image.load<uint32_t>(offset);
-        const auto end = image.load<uint32_t>(offset + sizeof(uint32_t));
-        ASSERT_LT(first, end);
-        for (uint32_t i = first; i < end; ++i) {
-            const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
-            members += range.row_count;
+        const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
+        ASSERT_GT(lane.row_count, 0U);
+        members += lane.row_count;
 #if defined(SIMPLER_A6_HSCB_COUNTERS)
-            for (uint32_t j = 0; j < range.row_count; ++j) {
-                const auto row = image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
-                const auto dispatch = image.load<CalendarDispatch>(
-                    range.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers)
-                );
-                EXPECT_EQ(dispatch.done_add_cmd, 1U);
-                for (uint32_t k = 0; k < row.wait_count; ++k) {
-                    const auto wait = image.load<CalendarWait>(
-                        range.binding_offset + dispatch.waits_offset + k * sizeof(CalendarWait)
-                    );
-                    EXPECT_EQ(wait.read_cmd, tables.counters.back().completion_notify_address | CALENDAR_WAIT_NOTIFY);
-                    EXPECT_EQ(wait.target >> 32, 1U);
-                }
-                hscb_wait_rows += row.wait_count != 0;
+        for (uint32_t j = 0; j < lane.row_count; ++j) {
+            const auto row = image.load<CalendarExecutionRow>(lane.rows_offset + j * sizeof(CalendarExecutionRow));
+            const auto dispatch = image.load<CalendarDispatch>(calendar_dispatch_offset(row.dispatch_and_barriers));
+            EXPECT_EQ(dispatch.done_add_cmd, 1U);
+            for (uint32_t k = 0; k < row.wait_count; ++k) {
+                const auto wait = image.load<CalendarWait>(dispatch.waits_offset + k * sizeof(CalendarWait));
+                EXPECT_EQ(wait.read_cmd, tables.counters.back().completion_notify_address | CALENDAR_WAIT_NOTIFY);
+                EXPECT_EQ(wait.target >> 32, 1U);
+                EXPECT_EQ(row.flags & CALENDAR_EXEC_PACED_WAIT, 0U);
             }
-#endif
-            if (worker == 0 && i == first) {
-                EXPECT_EQ(range.entry_wait_count, 0U);
-                ASSERT_GT(range.row_count, 0U);
-                const auto row = image.load<CalendarExecutionRow>(range.rows_offset);
-                const auto dispatch = image.load<CalendarDispatch>(
-                    range.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers)
-                );
-                EXPECT_EQ(image.load<CalendarExecutionExtra>(range.binding_offset + dispatch.extra_offset).task_id, 0U);
-                EXPECT_EQ(row.wait_count, 0U);
-            }
-            if (range.exit_wait_count == 0) continue;
-            EXPECT_EQ(worker, 0U);
-            ASSERT_EQ(range.exit_wait_count, 1U);
-            const auto patch = std::find_if(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
-                return wait.offset == range.exit_wait_offset;
-            });
-            ASSERT_NE(patch, image.waits.end());
-            EXPECT_EQ(patch->kind, RangeCalendarImage::WaitKind::COMPLETION);
-            EXPECT_EQ(patch->index, 5U);
-#if defined(SIMPLER_A6_HSCB_COUNTERS)
-            const auto wait = image.load<CalendarWait>(range.exit_wait_offset);
-            EXPECT_EQ(wait.read_cmd, tables.counters.back().completion_notify_address | CALENDAR_WAIT_NOTIFY);
-            EXPECT_EQ(wait.target, (uint64_t{1} << 32) | 434U);
-#endif
-            ++exits;
+            hscb_wait_rows += row.wait_count != 0;
         }
+#endif
+        if (worker == 0) {
+            const auto row = image.load<CalendarExecutionRow>(lane.rows_offset);
+            const auto dispatch = image.load<CalendarDispatch>(calendar_dispatch_offset(row.dispatch_and_barriers));
+            EXPECT_FALSE(calendar_row_is_sync_all(row.flags));
+            EXPECT_EQ(image.load<CalendarExecutionExtra>(dispatch.extra_offset).task_id, 0U);
+            EXPECT_EQ(row.wait_count, 0U);
+        }
+        if (lane.exit_wait_count == 0) continue;
+        EXPECT_EQ(worker, 0U);
+        ASSERT_EQ(lane.exit_wait_count, 1U);
+        const auto patch = std::find_if(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
+            return wait.offset == lane.exit_wait_offset;
+        });
+        ASSERT_NE(patch, image.waits.end());
+        EXPECT_EQ(patch->kind, RangeCalendarImage::WaitKind::COMPLETION);
+        EXPECT_EQ(patch->index, 5U);
+#if defined(SIMPLER_A6_HSCB_COUNTERS)
+        const auto wait = image.load<CalendarWait>(lane.exit_wait_offset);
+        EXPECT_EQ(wait.read_cmd, tables.counters.back().completion_notify_address | CALENDAR_WAIT_NOTIFY);
+        EXPECT_EQ(wait.target, (uint64_t{1} << 32) | 434U);
+#endif
+        ++exits;
     }
     EXPECT_EQ(members, 434U);
     EXPECT_EQ(exits, 1U);

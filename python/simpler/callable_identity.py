@@ -272,3 +272,4 @@ class _CallableIdentityState:
     ref_count: int = 0
     state: str = "INSTALLED"
     eligible_worker_ids: tuple[int, ...] = field(default_factory=tuple)
+    python_payload: bytes | None = None
