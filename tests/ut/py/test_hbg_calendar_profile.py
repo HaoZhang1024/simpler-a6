@@ -23,6 +23,57 @@ from simpler_setup.tools.l2_pftrace import _handoff_packet_order, encode_l2_trac
 from simpler_setup.tools.swimlane_converter import generate_chrome_trace_json, read_perf_data
 
 
+def test_a6_calendar_l2_preserves_hscb_wait_checkpoint(tmp_path):
+    capture = Capture(
+        runtime=HBG_RUNTIME,
+        scheduler_model=CALENDAR_MODEL,
+        level=2,
+        scheduler_producer="aicore",
+        core_types=["aic", "aiv"],
+    )
+    capture.metadata(platform="a6")
+    capture.task(task_id=2, core_id=1, start=40, end=50, run_epoch=0)
+    raw = capture.build()
+    raw["calendar_task_events"] = {
+        "dropped": 0,
+        "unmatched_deferred_updates": 0,
+        "folded_task_ids": [],
+        "inline_completed_task_ids": [],
+        "boundary_records": [],
+        "records": [
+            {
+                "kind": "hscb_wait_satisfied",
+                "cycles": 35,
+                "run_epoch": 0,
+                "task_id": 2,
+                "worker_id": 1,
+                "cluster_index": 0,
+                "cluster_lane": 1,
+                "block_index": 0,
+                "block_count": 1,
+                "group": 0,
+                "threshold": 162,
+            }
+        ],
+    }
+    source = tmp_path / "a6-l2.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    data = read_perf_data(source)
+    trace = generate_chrome_trace_json(
+        data["tasks"],
+        None,
+        runtime_name=HBG_RUNTIME,
+        scheduler_model=CALENDAR_MODEL,
+        scheduler_task_producer="aicore",
+        chip_swimlane_level=2,
+        calendar_task_events=data["calendar_task_events"],
+    )
+    marker = next(e for e in trace["traceEvents"] if e.get("args", {}).get("kind") == "hscb_wait_satisfied")
+    assert marker["ph"] == "i"
+    assert "HSCB wait satisfied" in marker["name"]
+    assert (marker["args"]["group"], marker["args"]["threshold"]) == (0, 162)
+
+
 @pytest.mark.parametrize(("level", "memory_event"), [(3, None), (4, "bypass_load"), (4, "ssbuf_store"), (4, "dsb_all")])
 def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, memory_event):
     capture = Capture(runtime=HBG_RUNTIME, scheduler_model=CALENDAR_MODEL, level=level, scheduler_producer="aicore")

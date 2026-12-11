@@ -45,6 +45,7 @@ _LABELS = {
     **_HANDOFF_FUNCTIONS,
     "row_begin": "Calendar row begins",
     "inputs_ready": "Inputs satisfied",
+    "hscb_wait_satisfied": "HSCB wait satisfied",
     "mix_release_observed": "Observe local MIX release",
     "ready": "Ready",
     "kernel_end": "Kernel return",
@@ -263,6 +264,10 @@ def _validate_task_event(row):
         raise ValueError("invalid calendar task event coordinates or timestamp")
     _validate_local_timing(row)
     _validate_wait_observation(row)
+    if row["kind"] == "hscb_wait_satisfied":
+        group, threshold = row.get("group"), row.get("threshold")
+        if type(group) is not int or group < 0 or type(threshold) is not int or threshold <= 0:
+            raise ValueError("invalid calendar HSCB wait target")
     if row["kind"] in _DEFER_EVENTS:
         group = row.get("deferred_group")
         if type(group) is not int or group <= 0:
