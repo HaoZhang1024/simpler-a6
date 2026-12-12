@@ -1,6 +1,40 @@
-# A6 与 A5 · 日历调度性能对比
+# A5 与 A6 日历调度 · 七个固定切片
 
-本轮指标是每个平台的实测 AICore 窗口与本平台调度模型之间的差值。A5 与 A6 的核数、MIX 配比和每个业务核的时长各自进入模型。A6 上某个 kernel 本身执行得快或慢，会直接改变它自己的零间隔参考。要评价调度，优先看同平台的差值，再用 L2 找到时间花在等后继、等核还是同一波各核起跑错开。[黄区本轮执行与回填](README.md)
+时间单位为 µs。PGO L0 取正式轮 AICore 窗口均值。零间隙模型保留任务依赖、核类型容量、MIX 共启和 `sync_start`，允许重新落核。1 µs 模型保留实测落核与核内顺序，按 1 µs 计同核交接和依赖放行。末列为 `100 × (PGO L0 / 本机 1 µs 模型 − 1)`，负值表示该例实测短于模型。百分比沿用各批未舍入数据的报告值。
+
+## A5 · CntNotify 七例
+
+采用 #3490 发布的完整五列表。PGO L0 来自 `a671f636d`，每例 10 个正式读数。两列模型沿用同一组输入在 `cb8f3785f` 采集的 L2。#3526 单独公布了后续版本的七例 L0。[A5 五列原表](https://github.com/hw-native-sys/simpler/pull/3490) · [后续 L0 实测](https://github.com/hw-native-sys/simpler/pull/3526)
+
+| 固定切片 | PGO L0 实测 | 零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |
+| -------- | ----------: | -------------: | ------------: | -----------------: |
+| SWA | 120.85 | 106.20 | 115.97 | +4.20% |
+| C2A full | 169.07 | 157.35 | 168.49 | +0.34% |
+| C1A reindex | 154.06 | 139.19 | 156.18 | −1.36% |
+| C1A reuse | 134.92 | 127.58 | 135.58 | −0.48% |
+| Engram | 93.04 | 90.16 | 92.16 | +0.96% |
+| 六段 MIX 链 | 10.81 | 4.02 | 9.02 | +19.88% |
+| 均衡 MPMD 菱形 | 2.56 | 1.16 | 3.16 | −18.95% |
+
+## 重基后 A6 七例验收
+
+12 月 8 日，黄区在 Ascend960DT_966B7 设备 0（54C+54V）上完成 HSCB 七例、21 趟。CANN 9.3.0（1022），全程 WARNING，PTO-ISA `b226bae3f`。实测代码为 `019cbf428` 加现场两处未提交的构建补丁。蓝区已在正式交付 `ff4f1003c` 修复同两处，并把 pin 路径覆盖至 A6 AICPU。性能按黄区实际加载的构建归档。C2A full 首次设备识别超时，重试后 L2 完成，失败记录另行保留。[本轮板测原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md) · [已合入的构建适配](https://github.com/HaoZhang1024/simpler-a6/commit/ff4f1003c5272df0bd3f983448d5c2c2c141888a)
+
+| 固定切片 | PGO L0 实测 | 零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |
+| -------- | ----------: | -------------: | ------------: | -----------------: |
+| SWA | 208.773 | 200.680 | 210.340 | −0.74% |
+| C2A full | 355.058 | 339.840 | 356.300 | −0.35% |
+| C1A reindex | 356.305 | 342.360 | 355.380 | +0.26% |
+| C1A reuse | 318.922 | 309.300 | 319.780 | −0.27% |
+| Engram | 129.540 | 123.080 | 128.740 | +0.62% |
+| 六段 MIX 链 | 9.065 | 3.640 | 8.640 | +4.92% |
+| 均衡 MPMD 菱形 | 3.993 | 1.600 | 3.600 | +10.91% |
+
+单位为 µs，采用正式轮均值。C1A reindex 有 1/5 轮证明最优，均值下界和可执行上界分别为 342.360 和 342.860 µs。其余六例逐轮最优，共 36/40 轮获得最优证明。报告另给出冷 Host 候选和 Device 等数据。[求解状态与冷 Host 原表](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
+
+五个业务切片相对各自 1 µs 模型的偏差，A5 为 −1.36% 到 +4.20%，A6 为 −0.74% 到 +0.62%。六段 MIX 链的 A6 实测高出模型 0.425 µs，A5 约高 1.79 µs。均衡菱形方向相反，A6 高出模型 0.393 µs，A5 约低 0.60 µs。百分比衡量整图相对模型的偏差，单条依赖的交接时间看 L2 逐边表。
+
+12 月 11 日的新版本单独采集了六段链 L2。下方记录这批的五处段间空白和段内错峰。[黄区交接与回填](README.md)
 
 ## 12 月 11 日 A6 六段链 L2
 
@@ -30,27 +64,11 @@
 
 黄区用本地白名单补丁完成了十轮离线导出，并留存代表泳道 `swimlane-L2-run6.json` 和逐条明细 `l2-handoffs.json`。蓝区复现了导出失败并正式接入 `hscb_wait_satisfied`，在泳道上保留原始组号和阈值。使用已有 L2 可以重新导出。[正式导出修复](https://github.com/HaoZhang1024/simpler-a6/commit/bcbae1bf73b3eb3e5b39df33f0bf70dd2dce3e25)
 
-## 重基后 A6 七例验收
-
-黄区在 Ascend960DT_966B7 设备 0（54C+54V）上完成七例、21 趟。CANN 9.3.0（1022），全程 WARNING，PTO-ISA `b226bae3f`。实测代码为 `019cbf428` 加现场两处未提交的构建补丁。蓝区已在正式交付 `ff4f1003c` 修复同两处，并把 pin 路径覆盖至 A6 AICPU。性能按黄区实际加载的构建归档。C2A full 首次设备识别超时，重试后 L2 完成，失败记录另行保留。[本轮板测原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md) · [已合入的构建适配](https://github.com/HaoZhang1024/simpler-a6/commit/ff4f1003c5272df0bd3f983448d5c2c2c141888a)
-
-| 固定切片 | PGO L0 实测 | 零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |
-| -------- | ----------: | -------------: | ------------: | -----------------: |
-| SWA | 208.773 | 200.680 | 210.340 | −0.74% |
-| C2A full | 355.058 | 339.840 | 356.300 | −0.35% |
-| C1A reindex | 356.305 | 342.360 | 355.380 | +0.26% |
-| C1A reuse | 318.922 | 309.300 | 319.780 | −0.27% |
-| Engram | 129.540 | 123.080 | 128.740 | +0.62% |
-| 六段 MIX 链 | 9.065 | 3.640 | 8.640 | +4.92% |
-| 均衡 MPMD 菱形 | 3.993 | 1.600 | 3.600 | +10.91% |
-
-单位为 µs，采用正式轮均值。C1A reindex 有 1/5 轮证明最优，均值下界和可执行上界分别为 342.360 和 342.860 µs。其余六例逐轮最优，共 36/40 轮获得最优证明。报告另给出冷 Host 候选和 Device 等数据。[求解状态与冷 Host 原表](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
-
-### A5 / A6 调度开销
+## A5 / A6 调度开销
 
 核间调度先看对应依赖边的实际等待，再看各自实测窗口与本机排表模型的差值。每个平台的业务 kernel 时长、分块、核数和 MIX 角色来自自己的采集。跨平台整图 L0 差值用于记录端到端结果。
 
-#### 六段链的实际交接
+### 六段链的实际交接
 
 从前段最后一个业务核返回量到后段第一个业务核开始，表中是 µs 均值。A5 使用 011 合并版公开的 B 批 10 轮，A6 使用本次重基后的 10 轮 L2。两批执行同构的六个阶段，各自按本机资源分块。[A5 011 B 批逐轮数据](https://github.com/mihudaner/simpler-a6/blob/cfcedc28fa98d48566190d5aabca8c5f9d198176/tests/fdwic/a6_dsv41_scheduler/results/011-calendar-main-merge-hscb/README.zh-CN.md#l2-十轮逐段间隙) · [A6 本批 L2 回执](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
 
@@ -64,27 +82,27 @@
 | 五处空白之和 | 3.354 | 3.548 | +0.194 |
 | 段内成员起跑错峰之和 | 4.590 | 5.183 | +0.593 |
 
-A6 的五处段间空白合计与这批 A5 接近。差异集中在前两条边，A6 的 t3→t4 则短约 0.357 µs。段内错峰是同一段的跨度超过最慢成员时长的部分，单列用于查同一波的起跑差异。新版 A5 #3485 的公开七例报告给了模型汇总，逐边对比使用上面的 011 批次。[A5 #3485 七例公开汇总](https://github.com/hw-native-sys/simpler/pull/3485#issuecomment-7508122465)
+A6 的五处段间空白合计与这批 A5 接近。差异集中在前两条边，A6 的 t3→t4 则短约 0.357 µs。段内错峰是同一段的跨度超过最慢成员时长的部分，单列用于查同一波的起跑差异。逐边对比使用有完整交接明细的 A5 011 B 批和 A6 12 月 8 日批次。[A5 #3485 七例公开汇总](https://github.com/hw-native-sys/simpler/pull/3485#issuecomment-7508122465)
 
-#### 七个用例相对本机 1 µs 模型
+### 七个用例相对本机 1 µs 模型
 
-表中取 `PGO AICore L0 − 本机固定排表的 1 µs 模型`，单位 µs。A5 来源为去掉日历 peer-DMB 后的 #3485 实测，模型取报告所列 `cb8f3785f` 的同输入 L2。A6 使用重基后的实测和本批 L2。负值表示窗口短于该 1 µs 假设。模型差值适合用来筛选继续看哪张图，对应依赖边的时延由实测事件求得。[A5 板测和模型说明](https://github.com/hw-native-sys/simpler/pull/3485#issuecomment-7508122465) · [A6 板测与模型原表](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
+表中取 `PGO AICore L0 − 本机固定排表的 1 µs 模型`，单位 µs。A5 来源为上方 #3490 候选版实测，模型取报告所列 `cb8f3785f` 的同输入 L2。A6 使用重基后的实测和本批 L2。负值表示窗口短于该 1 µs 假设。模型差值适合用来筛选继续看哪张图，对应依赖边的时延由实测事件求得。[A5 板测和模型说明](https://github.com/hw-native-sys/simpler/pull/3490) · [A6 板测与模型原表](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
 
 | 固定切片 | A5 L0 − 模型 | A6 L0 − 模型 |
 | -------- | -----------: | -----------: |
-| SWA | +3.810 | −1.567 |
-| C2A full | +0.750 | −1.242 |
-| C1A reindex | −1.790 | +0.925 |
-| C1A reuse | −1.630 | −0.858 |
-| Engram | +2.540 | +0.800 |
-| 六段 MIX 链 | +1.680 | +0.425 |
-| 均衡 MPMD 菱形 | −0.550 | +0.393 |
+| SWA | +4.88 | −1.567 |
+| C2A full | +0.58 | −1.242 |
+| C1A reindex | −2.12 | +0.925 |
+| C1A reuse | −0.66 | −0.858 |
+| Engram | +0.88 | +0.800 |
+| 六段 MIX 链 | +1.79 | +0.425 |
+| 均衡 MPMD 菱形 | −0.60 | +0.393 |
 
 五个业务切片的 A6 实测与本机 1 µs 模型相差 −1.567 到 +0.925 µs。菱形的两次交接占比较高，适合核对分叉和汇合的等待。若按 L1 去除业务核计算时间，使用 L1 采集的各成员执行时长，在同一设备的任务图上按实际落核和核内顺序回放零额外交接模型。用 L0 的 AICore 窗口减去这个参考值，保留图依赖、并行、MIX 同起和资源约束。当前重基七例已有 L0、L2 和冷 Host 采集。L1 整图窗口仍携带当轮实际调度间隔，L1 与 L0 两个实测窗口的差主要用于查看采集等级的影响。[L1/L2 打点口径](../../../docs/dfx/chip-swimlane-profiling.md#a5-hbg-calendar)
 
 ## 本仓 A6 七例验收表
 
-A6 设备 0，54C + 54V，时间单位 µs。PGO L0 取 AICore 正式轮均值；零间隙按 A6 实测业务核时长、依赖和核容量自由排布；1 µs 模型保留实际落核与核内顺序。末列为 `100 × (PGO L0 / 1 µs 模型 − 1)`。七例均已完成。表中 L0 沿用同一批正式计时，模型取本批 L2 复算。[七例验收回填](https://github.com/HaoZhang1024/simpler-a6/blob/bf0722ab333e9fabfd1b576388f1593622ce69aa/docs/zh-cn/a6-calendar/README.md)
+12 月 7 日历史批次。A6 设备 0，54C + 54V，时间单位 µs。PGO L0 取 AICore 正式轮均值；零间隙按 A6 实测业务核时长、依赖和核容量自由排布；1 µs 模型保留实际落核与核内顺序。末列为 `100 × (PGO L0 / 1 µs 模型 − 1)`。七例均已完成。表中 L0 沿用同一批正式计时，模型取本批 L2 复算。[七例验收回填](https://github.com/HaoZhang1024/simpler-a6/blob/bf0722ab333e9fabfd1b576388f1593622ce69aa/docs/zh-cn/a6-calendar/README.md)
 
 | 固定切片 | PGO L0 实测 | 零间隙理论下界 | 1 µs 调度模型 | PGO 相对 1 µs 模型 |
 | -------- | ----------: | -------------: | ------------: | -----------------: |
@@ -208,7 +226,7 @@ t1→t2、t3→t4、t0→t1 三处合计约 1.89 µs，占新增段间空白的 
 | 位置 | A5 日历 | 本仓 A6 HSCB 日历 |
 | ---- | ------- | ----------------- |
 | 核资源与排表 | 32 个 1C2V 簇。Host 排定各核的日历行，AICore 按依赖执行 | 54 个 1C1V 簇，Host 按实际 AIC/AIV 核号绑定。worker 0 还负责初始化本次 HSCB 组 |
-| 任务之间通知 | 前驱写 STARS CntNotify 的 ADD 别名，后继检查累计 DONE。适用的边上，AIV 还能提醒对端 DMB | 合格的完成槽放入 HSCB 组。前驱经本核端口 Record，后继登记阈值，读本核 SCB0 的到达回执。额外的 fan-in 或延迟完成等情况按实际绑定使用 GM，L2 记录覆盖的组与阈值。[Host 绑定](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [核侧等待与报告](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h) |
+| 任务之间通知 | 前驱写 STARS CntNotify 的 ADD 别名，后继检查累计 DONE。#3485 起已移除任务间对端 DMB 提醒 | 合格的完成槽放入 HSCB 组。前驱经本核端口 Record，后继登记阈值，读本核 SCB0 的到达回执。额外的 fan-in 或延迟完成等情况按实际绑定使用 GM，L2 记录覆盖的组与阈值。[Host 绑定](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [核侧等待与报告](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h) |
 | 启动与退场 | AICPU 发起生命周期操作并回收 worker | IPC0 / IPC4 服务 AICPU 与 AICore 的派发和应答。六段链中 worker 0 观察硬件终点，再发布 GM 水位让 AICPU 退场。现场已确认本平台的跨 AICore 通知走 HSCB。[现场寄存器回执](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/README.md) |
 
 本仓旧版 `114bb0942` 已在 A6 设备 0 跑通六段 HSCB，三轮均校验 6 路输出、434 次执行和终点 434/434。三轮 L2 的五处交接合计分别为 10.994、6.946、11.169 µs，对应同进程首轮、同进程第二轮、新进程首轮。该版 PTO-ISA 为 `d5008d76`，本轮为 `01439aa71`。12 月 7 日回执还确认 CntNotify/SRAM 与 HSCB 的配对实验已经完成。该回执引用的详细数表留存在黄区，已发布的三轮数据仍可逐条复核。[三轮原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md) · [历史性能对照与通路记录](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/comparison.md)
