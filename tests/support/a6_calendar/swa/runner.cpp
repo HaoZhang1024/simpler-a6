@@ -13,12 +13,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <cstdlib>
@@ -308,11 +310,14 @@ int run(int argc, char **argv) {
     std::ifstream manifest(bundle / ("rank" + std::to_string(rank) + ".txt"));
     const auto input_format = read<std::string>(manifest);
     const bool native_moe = input_format == "DSV41_MOE_V1";
-    if (!native_moe && input_format != "DSV41_NATIVE_V1") throw std::runtime_error("Invalid input manifest");
+    const bool lowlat = input_format == "DSV41_LOWLAT_V1";
+    if (!native_moe && !lowlat && input_format != "DSV41_NATIVE_V1") throw std::runtime_error("Invalid input manifest");
     if (native_moe && (sliced || snapshot || materialize))
         throw std::runtime_error("Native MoE requires the original Host orchestration");
     const int ranks = read<int>(manifest);
     const size_t window_bytes = read<size_t>(manifest);
+    if (lowlat && (sliced || ranks != 1 || window_bytes != 0 || runtime_name != "host_build_graph" || ideal_replay))
+        throw std::runtime_error("Lowlat requires local single-card HBG execution");
     if (native_moe && (ranks != 2 || window_bytes == 0))
         throw std::runtime_error("Native MoE requires two communication ranks");
     if (snapshot && (ranks != 1 || window_bytes != 0))
@@ -333,7 +338,8 @@ int run(int argc, char **argv) {
     worker.init(
         host_runtime.string(), (libraries / runtime_name / "libaicpu_kernel.so").string(),
         (libraries / runtime_name / "aicore_kernel.o").string(),
-        (libraries / "../dispatcher/libsimpler_aicpu_dispatcher.so").string(), device, &config
+        (libraries / "../dispatcher/libsimpler_aicpu_dispatcher.so").string(), device, &config, false, "", "", false, 0,
+        false, 0, std::nullopt, /*disable_pgo=*/lowlat
     );
     const auto fill = find_device_memset(host_runtime);
     uint64_t comm = 0, comm_context = 0, window = 0;
@@ -386,7 +392,7 @@ int run(int argc, char **argv) {
                 buffer.owned = true;
                 buffer.address = worker.malloc(bytes);
                 initialize(worker, fill, buffer.address, bytes, value, repeat);
-                if (sliced && writable(i)) buffer.initial = std::move(value);
+                if ((sliced || lowlat) && writable(i)) buffer.initial = std::move(value);
             } else {
                 throw std::runtime_error("Unknown tensor storage kind");
             }
@@ -448,11 +454,21 @@ int run(int argc, char **argv) {
                 save_value(reference_dir / (std::to_string(i) + ".bin"), read_buffer(buffers[i]));
         }
     };
-    auto check_reference = [&] {
+    auto check_reference = [&](const fs::path &reference, const fs::path &capture) {
         for (size_t i = 0; i < buffers.size(); ++i) {
             if (!writable(i) || !buffers[i].host.empty()) continue;
-            const auto expected = read_binary(reference_dir / (std::to_string(i) + ".bin"));
-            const auto actual = read_buffer(buffers[i]);
+            const auto expected = read_binary(reference / (std::to_string(i) + ".bin"));
+            auto actual = read_buffer(buffers[i]);
+            if (lowlat) save_value(capture / (std::to_string(i) + ".bin"), actual, false);
+            if (lowlat && i == 2 && actual.size() >= 3 * sizeof(uint32_t)) {
+                // Only the number of first-Mesh waiters racing to signal failure is variable.
+                uint32_t control[3];
+                std::memcpy(control, actual.data(), sizeof(control));
+                if (control[2] == 1) {
+                    if (control[1] == 0 || control[1] > 40) throw std::runtime_error("Invalid Mesh timeout count");
+                    std::memset(actual.data() + sizeof(uint32_t), 0, sizeof(uint32_t));
+                }
+            }
             const bool equal = expected.size() == 1 ? std::all_of(
                                                           actual.begin(), actual.end(),
                                                           [&](uint8_t byte) {
@@ -463,10 +479,9 @@ int run(int argc, char **argv) {
             if (!equal) {
                 const auto mismatch = output / ("validation-failure-buffer-" + std::to_string(i) + ".bin");
                 save_value(mismatch, actual, false);
-                throw std::runtime_error(
-                    "Isolated case differs from original prefix + case at buffer " + std::to_string(i) +
-                    "; actual bytes saved to " + mismatch.string()
-                );
+                const auto reason = lowlat ? "Lowlat reference mismatch at buffer " :
+                                             "Isolated case differs from original prefix + case at buffer ";
+                throw std::runtime_error(reason + std::to_string(i) + "; actual bytes saved to " + mismatch.string());
             }
         }
     };
@@ -517,6 +532,14 @@ int run(int argc, char **argv) {
         host_barrier(output, "reference-checked", rank, ranks);
     }
     for (int iteration = 0; iteration < warmup + rounds + (all_levels ? 2 : 0); ++iteration) {
+        const auto label = "run" + std::to_string(iteration);
+        if (lowlat) {
+            if (tensor_count != 3 || scalar_count != 3 || !buffers[1].owned || !buffers[2].owned)
+                throw std::runtime_error("Invalid Lowlat arguments");
+            args.scalars_[2] = (iteration + 1) * 1000000;
+            buffers[2].initial = read_binary(bundle / label / "window.bin");
+            reset_inputs();
+        }
         if (sliced) {
             reset_inputs();
             if (!snapshot) launch(1, 0, "prefix" + std::to_string(iteration));
@@ -525,8 +548,8 @@ int run(int argc, char **argv) {
         // A single-level run warms the same collection path that it measures.
         int profiling = level;
         if (all_levels && iteration >= warmup + rounds) profiling = iteration == warmup + rounds ? 1 : 3;
-        const auto mode = launch(2, profiling, "run" + std::to_string(iteration));
-        if (sliced) check_reference();
+        const auto mode = launch(2, profiling, label);
+        if (sliced || lowlat) check_reference(lowlat ? bundle / label : reference_dir, output / label);
         for (auto index : checked) {
             const auto &buffer = buffers[index];
             std::vector<uint8_t> actual(buffer.bytes);
@@ -552,8 +575,9 @@ int run(int argc, char **argv) {
     }
     worker.finalize();
     HostLogger::get_instance().flush();
-    const char *execution =
-        native_moe ? "native_moe_host_control" : (analytical_snapshot ? "analytical_snapshot" : "replay");
+    const char *execution = lowlat     ? "lowlat_no_pgo" :
+                            native_moe ? "native_moe_host_control" :
+                                         (analytical_snapshot ? "analytical_snapshot" : "replay");
     std::ofstream result(output / "result.json");
     result << "{\"passed\":true,\"device\":" << device << ",\"rank\":" << rank << ",\"runtime\":\"" << runtime_name
            << "\""

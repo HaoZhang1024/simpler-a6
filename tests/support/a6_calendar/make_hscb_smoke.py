@@ -74,7 +74,7 @@ def prepare_case(bundle, runner, host_arch):
     (bundle / "snapshot.txt").write_text("analytical\n")
 
 
-def build(output, host_arch=DEFAULT_HOST_ARCH):
+def build_tools(host_arch):
     if host_arch not in HOST_ELF_MACHINES:
         raise ValueError(f"Unsupported package host architecture {host_arch!r}")
     actual = native_host_arch()
@@ -84,12 +84,8 @@ def build(output, host_arch=DEFAULT_HOST_ARCH):
             f"Building a {host_arch} smoke package requires a native Linux {host_arch} host, got {system} {actual}"
         )
 
-    if output.exists():
-        raise FileExistsError(output)
-
     from simpler_setup.a6_calendar_manifest import verified_build  # noqa: PLC0415
 
-    output.parent.mkdir(parents=True, exist_ok=True)
     root = build_calendar_runtime("hscb")
     receipt = verified_build(REPO, root, "hscb")
     files = {f"lib/{path}": root / "lib" / path for path in receipt["runtime_sha256"]}
@@ -106,6 +102,15 @@ def build(output, host_arch=DEFAULT_HOST_ARCH):
     for path in (identify / "cntnotify_probe", identify / "libcntnotify_probe.so"):
         verify_host_elf(path, host_arch)
         files[f"bin/{path.name}"] = path
+    return root, receipt, files
+
+
+def build(output, host_arch=DEFAULT_HOST_ARCH):
+    if output.exists():
+        raise FileExistsError(output)
+    root, receipt, files = build_tools(host_arch)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    runner = files["bin/native-runner"]
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
         prepare_case(stage / "bundle", runner, host_arch)

@@ -1,97 +1,93 @@
-# A6 HSCB 日历调度 · 六段链 L2 黄区交接
+# A6 日历调度 · DS4.1 Lowlat 单卡回放
 
-12 月 11 日黄区六段链 L2 已完成，10 个正式轮全部通过。设备运行版本为 `6c1a7e3a1`，原工具的 HSCB 事件导出遗漏已在 `bcbae1bf7` 修复。黄区已用现场补丁完成导出并保存全量结果。下文保留执行和离线复现方法。[本次数据及与上轮对比](comparison.md#12-月-11-日-a6-六段链-l2) · [黄区完整回执](https://github.com/HaoZhang1024/simpler-a6/blob/5738ff2a4/docs/zh-cn/a6-calendar/README.md) · [导出修复](https://github.com/HaoZhang1024/simpler-a6/commit/bcbae1bf73b3eb3e5b39df33f0bf70dd2dce3e25)
+本轮在同一张 A6 上运行三项检查，回填本页顶部。重点是 43 次 `proj_o_a_quant → proj_o_b` 交接的实测时间，以及其中有多少次观察到了 HSCB 等待。[A5/A6 调度对比](comparison.md) · [上游 #3605 合入版](https://github.com/hw-native-sys/simpler/commit/f979c1c8b221524588b5d4356a5c17cc39cf9cec)
 
-12 月 11 日本轮实测代码固定为 **`6c1a7e3a1`**，已合入主线 `95686e481`。A6 继续采用 54C+54V、HSCB 任务交接和 CntNotify 启停。PTO-ISA 仍固定为 `b226bae3f`。蓝区已用原 CANN 9.3 和 Python 环境脱卡编译运行库、native-runner 和六段链。12 月 8 日的七例验收表和原始回执仍可查看。[六段链与七例历史结果](comparison.md) · [上一轮黄区回执](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
+## 黄区回填区
 
-## 本轮同步的相关主线改动
+待回填。把第 2 步生成的 `$batch/feedback.md` 六行摘要贴在这里。若有失败，填执行项、首条错误和已通过的项即可。保留黄区的 `feedback.json`、`console.log`、`l2/handoffs.json` 和原始泳道，便于离线分析。
 
-| 主线改动 | 这轮关注的行为 |
-| -------- | -------------- |
-| #3490、#3506、#3510、#3526 | 日历 lane 内调用业务核，复用预取的函数入口和 Host 已知的 wait/MIX 信息，减少后继封装过程中的 GM 读取 |
-| #3446、#3514 | 表打包到执行镜像，Graph 在 START 前展开为连续 lane，执行镜像与 profiling 区域各自持有 |
-| #3440、#3536 | eager Calendar 可以在普通执行中训练 PGO，Worker 有单独的 PGO 开关。本轮使用默认 PGO |
-| #3518、#3519、#3467 | callable 尊重 ELF .text 对齐，寄存器初始化重构，平台通信默认构建项调整 |
-| #3540 | Scheduler View 按前驱收尾、后继准备和等待输入归属同核交接，互斥分项之和与交接时长对应 |
+## 1. 下载和准备
 
-A6 随主线更新了 1C1V 落核和簇内 MIX 汇合、HSCB 分组和 GM 回退，并从独立的执行区读取终点水位。重建的 callable 保留 ELF 对齐和同步返回声明。A6 RDMA 能力按原平台配置，Host 构建沿用原 CANN 环境。[上游同步范围](https://github.com/hw-native-sys/simpler/compare/d99a2dcfa...95686e481de4877a76174f8b1523453d7844ce17) · [Scheduler View 分项说明](https://github.com/hw-native-sys/simpler/pull/3540) · [A6 合入提交](https://github.com/HaoZhang1024/simpler-a6/commit/6c1a7e3a108956de382922ee3f222de70dc1d619)
-
-## 1. 在已有环境准备六段链
-
-从上一轮已经能跑 A6 的终端和 checkout 执行，沿用 CANN、Python/venv、CMake 和 Ninja。PTO-ISA 使用上一轮同 pin 的本地 Git 仓，其他现成镜像可通过 `A6_PTO_CACHE` 传入。若本地没有该 pin，准备入口按 pin 获取。命令在旧 checkout 旁保留本次源码和构建。沿用上轮 venv 中的 CMake 和 Ninja，保持其 bin 目录在 PATH 前面。AICore 构建要求 CMake 3.20 或更新版本。
+从前一次能跑 A6 的 Simpler 仓库根目录开始，使用已加载 CANN 9.3、已激活 venv 的 Bash 终端。下面的命令在旧目录旁新建本次目录，复用现有 Python、CMake、Ninja 和 PTO-ISA。它只编译 HSCB 运行库、单卡用例及辅助工具。脚本核验 54C + 54V 配置所需的编译产物，运行时再核验核数。
 
 ~~~bash
-a6_old=$(git rev-parse --show-toplevel) || exit 1
-a6_rev=6c1a7e3a108956de382922ee3f222de70dc1d619
-a6_checkout="$(dirname "$a6_old")/simpler-a6-hscb-dec11-l2"
-if [ "$(git -C "$a6_old" rev-parse HEAD)" = "$a6_rev" ]; then
-  a6_checkout="$a6_old"
-else
-  if [ ! -e "$a6_checkout" ]; then
-    git init -q "$a6_checkout" || exit 1
-  fi
-  if [ "$(git -C "$a6_checkout" rev-parse --show-toplevel 2>/dev/null)" = "$a6_checkout" ] &&
-     ! git -C "$a6_checkout" rev-parse --verify HEAD >/dev/null 2>&1; then
-    git -C "$a6_checkout" fetch --no-tags --depth 1       https://github.com/HaoZhang1024/simpler-a6.git "$a6_rev" || exit 1
-    git -C "$a6_checkout" switch --detach FETCH_HEAD || exit 1
-  fi
-fi
-cd "$a6_checkout" || exit 1
-test "$(git rev-parse --show-toplevel)" = "$a6_checkout" && test "$(git rev-parse HEAD)" = "$a6_rev" || exit 1
-export PYTHONPATH="$PWD/python:$PWD"
-export batch="$PWD/build/hscb-dec11-l2"
-mkdir -p "$batch/tmp" || exit 1
-export TMPDIR="$batch/tmp"
-a6_pin=$(cat pto_isa.pin)
-a6_cache="${A6_PTO_CACHE:-$a6_old/build/pto-isa}"
-if [ ! -e build/pto-isa ] && git -C "$a6_cache" cat-file -e "$a6_pin^{commit}" 2>/dev/null; then
-  a6_stage=$(mktemp -d "$TMPDIR/pto-isa.XXXXXX") || exit 1
-  git init -q "$a6_stage" || exit 1
-  git -C "$a6_stage" fetch --no-tags --depth 1 "$a6_cache" "$a6_pin" || exit 1
-  git -C "$a6_stage" switch --detach FETCH_HEAD || exit 1
-  mv "$a6_stage" build/pto-isa || exit 1
-fi
-python3 tests/support/a6_calendar/field_hscb.py prepare "$batch" --six-stage-only
-~~~
-
-看到 `full_wave_mix_chain: 6 references, prepared` 后，进入上卡步骤。
-
-## 2. 跑一趟六段链 L2
-
-设备 0，WARNING，预热 1 轮、正式 10 轮。机器有 `task-submit` 时在提交端执行。现场使用独占终端时，由终端提供 `TASK_DEVICE=0`。统计和泳道导出在占卡结束后执行。
-
-~~~bash
+a6_old=$(git rev-parse --show-toplevel)
+export a6_checkout=$(mktemp -d "$(dirname "$a6_old")/simpler-a6-lowlat.XXXXXXXX")
+export batch="$a6_checkout/build/lowlat"
+export A6_PTO_CACHE="${A6_PTO_CACHE:-$a6_old/build/pto-isa}"
+export PATH="${VIRTUAL_ENV:?activate the existing venv}/bin:$PATH"
 export ASCEND_GLOBAL_LOG_LEVEL=2
 unset ASCEND_MODULE_LOG_LEVEL ASCEND_SLOG_PRINT_TO_STDOUT
-python3 tests/support/a6_calendar/field_hscb.py collect "$batch" --device 0   --case full_wave_mix_chain --pass l2
-python3 tests/support/a6_calendar/field_hscb.py report-chain "$batch"
+(
+  set -eo pipefail
+  git clone --single-branch --depth 1 --branch calendar-cntnotify https://github.com/HaoZhang1024/simpler-a6.git "$a6_checkout"
+  cd "$a6_checkout"
+  export PYTHONPATH="$PWD/python:$PWD"
+  mkdir -p "$batch/tmp"
+  export TMPDIR="$batch/tmp"
+  pin=$(cat pto_isa.pin)
+  if git -C "$A6_PTO_CACHE" cat-file -e "$pin^{commit}" 2>/dev/null; then
+    git init -q build/pto-isa
+    git -C build/pto-isa fetch --no-tags --depth 1 "$A6_PTO_CACHE" "$pin"
+    git -C build/pto-isa switch --detach FETCH_HEAD
+  fi
+  python3 tests/support/a6_calendar/lowlat.py prepare "$batch"
+)
 ~~~
 
-## 3. 从已采集的 L2 离线导出分项
+看到 `Ready ... 1159 tasks, 30171 executions, 43 projection pairs` 后，在同一终端继续。若准备被中断，可在本次目录重用相同的 `$batch` 执行 `prepare`。
 
-从上面的实测 checkout 执行。导出使用含修复的脚本，读取同一个批次的 raw trace 和 deps.json。
+## 2. 同卡运行并汇总
+
+| 执行项 | 内容 | 核验 |
+| ------ | ---- | ---- |
+| `normal` | L0 连续 3 轮，每轮换 tag 并清空计数 | 每轮 30,171 条执行记录、646 个包、计数快照和复位 |
+| `l2` | 单独运行 1 轮，采集泳道和依赖 | 2,233 条边、95 个同步起跑任务、43 对投影交接和 HSCB 事件 |
+| `drop` | 单独运行 1 轮，保留首包，只跳过来源 1 的第一次 Mesh 通知 | 计数 87/88，缺 5,240 条 Mesh 执行记录，首批 1 至 40 个块报告超时，末尾清理完成 |
+
+默认设备 0。在原独占终端使用已有的 `TASK_DEVICE`。有任务队列时每项各提交一次，沿用相同设备号。三个结果都保留在本次目录中。已通过项可跳过，若需重跑某项，先在黄区给该项旧目录改名留存。
 
 ~~~bash
-a6_export="$(dirname "$PWD")/simpler-a6-hscb-dec11-export"
-a6_export_rev=bcbae1bf73b3eb3e5b39df33f0bf70dd2dce3e25
-if [ ! -e "$a6_export" ]; then
-  git fetch --no-tags --depth 1 https://github.com/HaoZhang1024/simpler-a6.git "$a6_export_rev" || exit 1
-  git worktree add --detach "$a6_export" FETCH_HEAD || exit 1
-fi
-test "$(git -C "$a6_export" rev-parse HEAD)" = "$a6_export_rev" || exit 1
-PYTHONPATH="$a6_export/python:$a6_export" \
-  python3 "$a6_export/tests/support/a6_calendar/field_hscb.py" report-chain "$batch" --handoffs
-cat "$batch/results/full_wave_mix_chain/rebase-summary.md"
+(
+  set -eo pipefail
+  cd "$a6_checkout"
+  export PYTHONPATH="$PWD/python:$PWD"
+  export TMPDIR="$batch/tmp"
+  tool="$PWD/tests/support/a6_calendar/lowlat.py"
+  device="${TASK_DEVICE:-0}"
+  if command -v task-submit >/dev/null; then
+    task-submit --help || true
+    task-submit --skill
+  else
+    test "${TASK_DEVICE:?use an allocated A6 device}" = "$device"
+  fi
+  for pass in normal l2 drop; do
+    if [ -f "$batch/$pass/feedback.json" ] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["passed"] else 1)' "$batch/$pass/feedback.json"; then
+      continue
+    fi
+    if command -v task-submit >/dev/null; then
+      printf -v cmd '%q ' "$(command -v python3)" "$tool" "$pass" "$batch"
+      task-submit --device "$device" --env ASCEND_HOME_PATH --env ASCEND_OPP_PATH --env LD_LIBRARY_PATH --env PYTHONPATH --env ASCEND_GLOBAL_LOG_LEVEL --run "$cmd"
+    else
+      python3 "$tool" "$pass" "$batch"
+    fi
+  done
+  python3 "$tool" report "$batch"
+)
 ~~~
 
-## 本轮回填（已完成）
+## 3. 怎样看结果
 
-实测报告、代表泳道和逐条记录均已生成。完整数值已回填到本页顶部链接的原始回执。报告覆盖以下内容。
+[任务表](../../../tests/support/a6_calendar/lowlat_1card/schedule.csv) 与上游一致，保留 1,159 个任务、2,233 条依赖、原 block 数和 1,005 个提前派发标记。[调度入口](../../../tests/support/a6_calendar/lowlat_1card/schedule.cpp) 将 MIX 从 1C2V 映射到 1C1V，Vector 取两个原始占时预算的较大值。145 个 60 或 64 块的 Vector 任务允许分批执行。95 个 `sync_start` 任务各用 20 或 32 个 MIX 块。
 
-| 统计表 | 字段 |
-| ------ | ---- |
-| 真机验收 | 数值、每轮 434 次成员执行、五个 HSCB 阈值、434/434 终点、落核形状 |
-| 六段与五条依赖边 | 最慢成员、阶段跨度、段内错峰、前段末次返回到后段首核、后继各成员放行延迟 P50/P95、五处空白合计 |
-| #3540 同核交接分项 | 按同核前后任务分组，统计样本数、间隔均值/P50/P95、前驱收尾、后继准备、等输入、其他及未归属。另给最长样本的 task/block、worker 和事件数 |
+[单卡通信](../../../tests/support/a6_calendar/lowlat_1card/vector.cpp) 在本卡 GM 上执行 `TPUT`、`TNOTIFY` 和 `TTEST`，模拟七个对端。丢通知时各块共享一轮的超时状态。业务计算用原始角色的时长模拟，通信计入占时。结果用于分析调度与本地同步，跨卡链路延迟和模型精度另测。
 
-报告从正式轮中选择最接近核窗口中位数的一轮生成 `swimlane-L2-run*.json`。全部同核交接明细在 `l2-handoffs.json`，原始 trace 留在批次目录。若采集或导出失败，贴 `feedback.json` 的首个错误或转换报错，以及已有摘要。上轮基准五处段间空白合计 **3.548 µs**，段内错峰 **5.183 µs**，L2 核窗口 **12.658 µs**。[12 月 8 日逐边回执](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md#6-六段链分解对比前版与-011)
+[native-runner](../../../tests/support/a6_calendar/swa/runner.cpp) 在本用例的 `ChipWorker::init` 关闭在线 PGO。[L2 统计](../../../tests/support/a6_calendar/lowlat.py) 对每对任务取 O-B 的 20 个 Cube 块中最早的开始时刻，减去 O-A 的 16 个 MIX 块共 32 个执行成员中最晚的返回时刻。均值、P50、P95 都在同一轮的 43 对上统计。P95 取升序第 41 个数。
+
+蓝区用这份图和当前 Host 代码离线排表，得到 108 个 worker、7 个 HSCB 组。43 个 O-A 的累计槽都与多前驱汇合的生产者共用，[绑定逻辑](../../../src/a5/runtime/host_build_graph/host/calendar_bind.cpp) 将这些槽留在 GM。黄区以实际 L2 为准。`hscb_waits` 统计整图的等待满足事件，`projection_hscb_pairs` 只统计 O-B 有 `hscb_wait_satisfied` 记录的交接对数。若后者为 0，按当前排表下的交接时间记录，保留这一结果。`direct_cnt_notify` 是通用等待标签，具体通路看组号和阈值。
+
+## 蓝区验证与历史记录
+
+蓝区在 Linux aarch64、CANN 9.3 和 PTO-ISA `b226bae3f` 上完成脱卡编译。三项用例的 callable 都已核过两类 kernel、入口参数和同步返回声明。A6 Python 测试 110 项通过，1 项可选 OR-Tools 测试跳过。原六段链准备和 callable 组装测试通过。CPU 模拟验证了正常三轮、独立一轮和漏通知时的执行记录、数据包与计数。设备时延及 HSCB 等待数据取自黄区实测。
+
+[12 月 11 日六段链命令与交接记录](https://github.com/HaoZhang1024/simpler-a6/blob/373f24beb68bb75b0b230a553525df480d43fe89/docs/zh-cn/a6-calendar/README.md) · [六段链 L2 原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/5738ff2a4/docs/zh-cn/a6-calendar/README.md) · [12 月 8 日七例原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/6f11be6b65bb266c897878f6d738e59598a65e9e/docs/zh-cn/a6-calendar/README.md)
