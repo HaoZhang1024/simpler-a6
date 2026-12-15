@@ -228,6 +228,10 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
             reinterpret_cast<const CalendarBarrierKind *>(reinterpret_cast<const uint8_t *>(calendar) + barrier_offset);
         cache_invalidate_range(kinds, barrier_bytes);
         for (uint32_t i = 0; i < calendar->barrier_count; ++i) {
+            if (CALENDAR_USE_HSCB && kinds[i] != CalendarBarrierKind::Mix) {
+                LOG_ERROR("A6 calendar: expected a 1C1V MIX barrier at %u", i);
+                return -1;
+            }
             if (kinds[i] != CalendarBarrierKind::Cube && kinds[i] != CalendarBarrierKind::Vector &&
                 kinds[i] != CalendarBarrierKind::Mix && kinds[i] != CalendarBarrierKind::CubeToMix &&
                 kinds[i] != CalendarBarrierKind::VectorToMix) {

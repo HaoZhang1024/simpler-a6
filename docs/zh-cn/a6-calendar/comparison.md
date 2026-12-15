@@ -40,6 +40,24 @@ A6 整图的 30,171 条记录中，直接计数 14,684 条、SSBUF 7,239 条、�
 - A6 使用 [38241575a 的单卡回放](../../../tests/support/a6_calendar/lowlat.py)，设备 0，54C + 54V。[黄区实测回执](https://github.com/HaoZhang1024/simpler-a6/blob/412d6da1732ab2b21614323bc2171bf474a36f56/docs/zh-cn/a6-calendar/README.md) 记录了三项检查。A6 的 MIX 取两个原始 Vector 占时预算中的较大值，A5 则保留两个并行 Vector 成员。
 - A5 包含 [#3588 日历交接优化](https://github.com/hw-native-sys/simpler/pull/3588)。A6 在 `95686e481` 基础上移植此用例。两侧调度实现和 MIX 成员数不同。要解释本轮差距，优先核对这 38 对任务在 A6 上能否使用同样的硬件屏障。单独衡量 HSCB 收益需要在 A6 同卡、同排表下确认相同投影交接实际使用的通路。
 
+## A6 同卡比较 · HSCB 与硬件屏障
+
+原版 43 对的单轮均值为 1.297 µs。下面三列共用同一个 A6 构建，当前仅填 Host 排表结果。每列各跑 3 轮 L2，时延单位为 µs。[执行命令和回填位置](README.md)
+
+| 指标 | B 独立 HSCB | C 硬件屏障 | D 组合 |
+| ---- | ----------: | ---------: | -----: |
+| 排表覆盖，HWTS / HSCB / GM | 0 / 43 / 0 | 39 / 0 / 4 | 39 / 4 / 0 |
+| 投影交接均值 | 待测 | 待测 | 待测 |
+| P50 | 待测 | 待测 | 待测 |
+| P95 | 待测 | 待测 | 待测 |
+| 39 对可用屏障的交接均值 | 待测 | 待测 | 待测 |
+| 第 1、2、21、40 对均值 | 待测 | 待测 | 待测 |
+| 整图 L2 窗口均值 | 待测 | 待测 | 待测 |
+
+**HWTS** 在本文指日历泳道的硬件屏障标签。A6 的 [SyncAll 实现](https://github.com/hw-native-sys/pto-isa/blob/b226bae3f4908b808f460882563df14c4d11b01f/include/pto/npu/a6/SyncAll.hpp#L33-L65) 由每簇一个 Vector 向 Cube 报到，Cube 通过 FFTS 汇合，再放行本簇 Vector。O-A 只有 16 个 MIX 块，[Host 规划器](../../../src/a5/runtime/host_build_graph/host/calendar_mix_handoff.h) 还要为其余 38 个簇找到安全的同步位置。只有全部 108 个执行核都能按相同顺序到达，才移除 O-B 原本的计数等待。
+
+**HSCB** 使用 [Record 和 Wait](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h#L130-L169) 传递完成计数。每个 O-A 的 32 个成员各记一次完成，20 个 O-B 成员分别等目标计数。相邻两次投影之间存在依赖顺序，所以能共用一个独立组。D 中已由屏障保证的 39 对不再向这组计数，剩余四次阈值为 32、64、96、128。
+
 ## 六段 MIX 链实测调度间隔
 
 每次交接从前段最后一个业务核返回量到后段第一个业务核开始，即 `min(后段 kernel_start) − max(前段 kernel_end)`。两端的业务计算都在区间外。两边各取 10 轮 L2，单位 µs。正差表示 A6 等得更久。

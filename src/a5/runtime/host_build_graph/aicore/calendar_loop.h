@@ -559,7 +559,17 @@ inline constexpr uint16_t CALENDAR_SAME_TYPE_MODE = 0x01;
 inline constexpr uint16_t CALENDAR_CLUSTER_PEERS_MODE = 0x21;
 
 inline __aicore__ void percounter_signal_calendar_barrier(CalendarBarrierKind kind) {
-#if defined(__CCE_AICORE__) && !defined(SIMPLER_PLATFORM_A6)
+#if defined(__CCE_AICORE__) && defined(SIMPLER_PLATFORM_A6)
+    // A6 SyncAll has one Vector arrival per Cube. No second subblock participates.
+    (void)kind;
+    pipe_barrier(PIPE_ALL);
+#if defined(__DAV_CUBE__)
+    wait_intra_block(PIPE_S, CALENDAR_VECTOR_TO_CUBE);
+    ffts_cross_core_sync(PIPE_FIX, (CALENDAR_CUBE_BARRIER << 8) | CALENDAR_SAME_TYPE_MODE);
+#else
+    set_intra_block(PIPE_MTE3, CALENDAR_VECTOR_TO_CUBE);
+#endif
+#elif defined(__CCE_AICORE__)
 #if defined(__DAV_CUBE__)
     if (kind == CalendarBarrierKind::VectorToMix) return;
     if (kind == CalendarBarrierKind::Mix) {
@@ -583,7 +593,15 @@ inline __aicore__ void percounter_signal_calendar_barrier(CalendarBarrierKind ki
 }
 
 inline __aicore__ void percounter_wait_calendar_barrier(CalendarBarrierKind kind) {
-#if defined(__CCE_AICORE__) && !defined(SIMPLER_PLATFORM_A6)
+#if defined(__CCE_AICORE__) && defined(SIMPLER_PLATFORM_A6)
+    (void)kind;
+#if defined(__DAV_CUBE__)
+    wait_flag_dev(PIPE_S, CALENDAR_CUBE_BARRIER);
+    set_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
+#else
+    wait_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
+#endif
+#elif defined(__CCE_AICORE__)
 #if defined(__DAV_CUBE__)
     if (kind == CalendarBarrierKind::VectorToMix) {
         wait_flag_dev(PIPE_S, CALENDAR_VECTOR_HANDOFF);
@@ -1521,7 +1539,8 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             if (!bound) return false;
         }
 #if !defined(__CPU_SIM)
-        if (cfg.barrier_count != 0 && !task_timing && !args_dump && has_successor) {
+        // On 1C1V all lanes enter a cut at the next row, including lanes with no producer work.
+        if (!CALENDAR_USE_HSCB && cfg.barrier_count != 0 && !task_timing && !args_dump && has_successor) {
             const auto *next = row + 1;
             const bool inspect_entry = call_prepared ? (next_metadata.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 :
                                        PlainCalls    ? (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0 :
@@ -1582,7 +1601,8 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     }
     const auto *calendar = scheduler_state_at<CalendarRangeHeader>(cfg.control, offset);
 #if defined(SIMPLER_PLATFORM_A6)
-    if (calendar->barrier_count != 0) {
+    if (calendar->barrier_count != 0 && (!CALENDAR_USE_HSCB || cfg.barrier_count != calendar->barrier_count ||
+                                         cfg.task_timing_slots != nullptr || calendar->boundary_count != 0)) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }

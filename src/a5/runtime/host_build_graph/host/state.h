@@ -260,6 +260,7 @@ inline int checked_urma_bindings_layout(
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
+    MixHandoff mix_handoff{MixHandoff::Default};
     sm_layout::SegmentOffsets device_segments{};
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
@@ -465,12 +466,14 @@ inline int publish_calendar_state(
             auto &entry = range_inputs[n];
             entry.phase = &phase;
             if (cache == nullptr) {
+                entry.mix_handoff = plan.mix_handoff;
                 auto initial = std::make_shared<CalendarPlan>();
                 if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
                     break;
                 entry.plan = std::move(initial);
                 continue;
             }
+            if (plan.mix_handoff != MixHandoff::Default) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
             CalendarKey key;
             if (phase.invocation < 0) {
                 key = make_ordinary_phase_key(*outer_signature_id, phase);

@@ -513,6 +513,8 @@ typedef void (*OrchestrationFinishFunc)();
 // pointer in CallableArtifacts::host_orch_func_ptr. Owned for the callable's
 // lifetime alongside host_dlopen_handle.
 struct HostOrchEntryPoints {
+    using MixPolicy = uint32_t (*)(const ChipTaskArgs &);
+    MixPolicy mix_policy{nullptr};
     OrchestrationEntryFunc entry{nullptr};
     OrchestrationBindFunc bind{nullptr};
     // Releases the per-bind registry before its orchestration context is unbound.
@@ -1046,6 +1048,12 @@ int32_t run_host_orchestration(
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
     // arguments and runtime outputs are DEVICE tensors and cannot be read here.
     const auto *entry_points = reinterpret_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
+    if (entry_points->mix_policy != nullptr) {
+        const auto mode = entry_points->mix_policy(orch_l2);
+        if (mode > static_cast<uint32_t>(simpler::percounter::MixHandoff::Combined))
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        plan.mix_handoff = static_cast<simpler::percounter::MixHandoff>(mode);
+    }
     if (entry_points->bind == nullptr || entry_points->finish == nullptr) {
         LOG_ERROR("host-orch: orch .so bind/finish callbacks were not resolved");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1391,6 +1399,11 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         auto *eps = new HostOrchEntryPoints{};
+        if constexpr (simpler::percounter::CALENDAR_USE_HSCB) {
+            eps->mix_policy =
+                reinterpret_cast<HostOrchEntryPoints::MixPolicy>(dlsym(handle, "a6_calendar_mix_handoff_policy"));
+            dlerror();  // The policy export is optional.
+        }
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
         eps->finish = reinterpret_cast<OrchestrationFinishFunc>(finish_sym);

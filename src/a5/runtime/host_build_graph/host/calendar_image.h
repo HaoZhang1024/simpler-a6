@@ -28,10 +28,15 @@ namespace simpler::percounter {
 
 struct CalendarPlan;
 
+// An uncached callable can request a dedicated counter chain, full-domain
+// barriers at proven cuts, or a counter chain for the uncovered handoffs.
+enum class MixHandoff : uint32_t { Default, Counter, Barrier, Combined };
+
 struct RangeCalendarInput {
     const CalendarPhase *phase;
     std::shared_ptr<const CalendarPlan> plan;
     bool sample;
+    MixHandoff mix_handoff{MixHandoff::Default};
 };
 
 struct RangeCalendarImage {
@@ -77,6 +82,8 @@ struct RangeCalendarImage {
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
     CalendarCompletionPlan completion;
+    bool requires_synchronous_calls{false};
+    uint32_t dedicated_mix_slot{UINT32_MAX};
     std::array<uint64_t, 3> sync_widths{};
     uint32_t fanin_slot_count{0};
     bool uses_cluster_input_share{false};

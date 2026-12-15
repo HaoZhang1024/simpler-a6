@@ -230,6 +230,77 @@ TEST(A6CalendarHscb, KeepsDistributedFaninProducersPollable) {
     }
     EXPECT_EQ(helper_waits, parents.size());
 }
+
+TEST(A6CalendarHandoff, OnlyUseProvenWholeCohortCuts) {
+    // All workers execute the first MIX and have a descendant after it.
+    // The last MIX has a Cube consumer but no subsequent Vector work.
+    constexpr int32_t clusters = 2;
+    const std::array<int32_t, 3> parents{0, 1, 2};
+    std::vector<TaskInput> tasks(4);
+    for (int i = 0; i < 4; ++i) {
+        auto &t = tasks[i];
+        t.is_mix = i % 2 == 0;
+        t.active_mask = t.is_mix ? 3 : 1;
+        t.core_type_index = 0;
+        t.block_num = clusters;
+        t.subtask_count = t.is_mix ? 2 : 1;
+        if (i != 0) {
+            t.fanin_ids = &parents[i - 1];
+            t.fanin_count = 1;
+        }
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
+    for (auto mode : {MixHandoff::Counter, MixHandoff::Barrier, MixHandoff::Combined}) {
+        RangeCalendarImage image;
+        ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false, mode}}, {}, tasks.size(), clusters, &image));
+        HostTables<4> tables;
+        ASSERT_TRUE(tables.bind(image, {true, true, true, true}));
+        const auto header = image.load<CalendarRangeHeader>(0);
+        const bool with_barrier = mode != MixHandoff::Counter;
+        EXPECT_EQ(header.barrier_count, with_barrier ? 1U : 0U);
+        if (with_barrier) {
+            EXPECT_EQ(tables.counters[0].completion_notify_address, 0U);
+        } else {
+            EXPECT_EQ(tables.counters[0].hscb_group_plus_one, tables.counters[2].hscb_group_plus_one);
+            EXPECT_EQ(tables.counters[0].completion_notify_target, 4U);
+        }
+        if (mode != MixHandoff::Barrier) {
+            EXPECT_NE(tables.counters[2].hscb_group_plus_one, 0U);
+            EXPECT_EQ(tables.counters[2].completion_notify_target, with_barrier ? 4U : 8U);
+        }
+        for (unsigned w = 0; w < header.worker_count; ++w) {
+            auto lane = image.load<CalendarLane>(header.lanes_offset + w * sizeof(CalendarLane));
+            unsigned seen = 0;
+            for (unsigned i = 0; i < lane.row_count; ++i) {
+                auto row = image.load<CalendarExecutionRow>(lane.rows_offset + i * sizeof(CalendarExecutionRow));
+                auto dispatch = image.load<CalendarDispatch>(calendar_dispatch_offset(row.dispatch_and_barriers));
+                if (row.flags & CALENDAR_EXEC_BARRIER_RECEIVE) ++seen;
+                if (dispatch.profile_task_id == 1 && with_barrier) EXPECT_EQ(row.wait_count, 0);
+            }
+            EXPECT_EQ(seen, header.barrier_count);
+        }
+        EXPECT_FALSE(tables.bind(image, {false, true, true, true}));
+    }
+    // Removing the dependency between the two pairs makes their credits unordered.
+    tasks[2].fanin_ids = nullptr;
+    tasks[2].fanin_count = 0;
+    phases.clear();
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+    RangeCalendarImage image;
+    EXPECT_FALSE(
+        build_range_calendar({{&phases[0], plan, false, MixHandoff::Counter}}, {}, tasks.size(), clusters, &image)
+    );
+    EXPECT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+    EXPECT_EQ(image.barrier_count, 0U);
+    EXPECT_EQ(image.dedicated_mix_slot, UINT32_MAX);
+}
 #endif
 
 }  // namespace

@@ -17,6 +17,7 @@
 
 #include "calendar_plan.h"
 #include "calendar_template.h"
+#include "calendar_mix_handoff.h"
 
 namespace simpler::percounter {
 
@@ -149,6 +150,11 @@ bool build_range_calendar(
             }
         }
         if (!chains.append_phase(phase, base, no_counter)) return false;
+        if (input.mix_handoff != MixHandoff::Default) {
+            if (!CALENDAR_USE_HSCB || has_graph || prepared || input.sample || pmu_outer_tasks ||
+                !plan_mix_handoffs(phase, input.mix_handoff, templates.at(input.plan.get()), image, barrier_schedule))
+                return false;
+        }
 
         std::vector<uint32_t> exit_tasks;
         for (uint32_t task = 0; task < phase.tasks.size(); ++task)

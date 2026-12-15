@@ -310,7 +310,7 @@ int run(int argc, char **argv) {
     std::ifstream manifest(bundle / ("rank" + std::to_string(rank) + ".txt"));
     const auto input_format = read<std::string>(manifest);
     const bool native_moe = input_format == "DSV41_MOE_V1";
-    const bool lowlat = input_format == "DSV41_LOWLAT_V1";
+    const bool lowlat = input_format == "DSV41_LOWLAT_V2";
     if (!native_moe && !lowlat && input_format != "DSV41_NATIVE_V1") throw std::runtime_error("Invalid input manifest");
     if (native_moe && (sliced || snapshot || materialize))
         throw std::runtime_error("Native MoE requires the original Host orchestration");
@@ -534,7 +534,7 @@ int run(int argc, char **argv) {
     for (int iteration = 0; iteration < warmup + rounds + (all_levels ? 2 : 0); ++iteration) {
         const auto label = "run" + std::to_string(iteration);
         if (lowlat) {
-            if (tensor_count != 3 || scalar_count != 3 || !buffers[1].owned || !buffers[2].owned)
+            if (tensor_count != 3 || scalar_count != 4 || !buffers[1].owned || !buffers[2].owned)
                 throw std::runtime_error("Invalid Lowlat arguments");
             args.scalars_[2] = (iteration + 1) * 1000000;
             buffers[2].initial = read_binary(bundle / label / "window.bin");

@@ -45,6 +45,8 @@ OPERATIONS = {
 }
 COMM_BLOCKS = ((), (40, 60), (7,), (8,), (8,), (64,), (1,), (1,), (1,))
 PASSES = {"normal": (0, 3), "l2": (2, 1), "drop": (0, 1)}
+ARMS = {"B": 1, "C": 2, "D": 3}
+COMPARISONS = {name: (2, 3) for name in ARMS}
 
 
 class Row(NamedTuple):
@@ -245,7 +247,7 @@ def compile_case(bundle, runner):
     host = bundle / "orchestration.so"
     host.write_bytes(compiler.compile_orchestration(RUNTIME, str(SOURCE / "schedule.cpp")))
     verify_host_elf(host, native_host_arch())
-    spec = ["6 1 3 3 0 0 0", "2"]
+    spec = ["7 1 3 3 0 0 0 0", "2"]
     for kid, (source, core) in enumerate((("cube.cpp", "aic"), ("vector.cpp", "aiv"))):
         elf = compiler.compile_incore(
             str(SOURCE / source), core_type=core, pto_isa_root=str(REPO / "build/pto-isa"), extra_include_dirs=includes
@@ -258,7 +260,7 @@ def compile_case(bundle, runner):
         [runner, "--assemble-orchestration", "kernels.txt", host.name, "callable.bin"], cwd=bundle, check=True
     )
     layout = json.loads(subprocess.check_output([runner, "--describe-layout", bundle / "callable.bin"]))
-    if layout["signature"] != [1, 3, 3, 0, 0, 0] or len(layout["kernels"]) != 2:
+    if layout["signature"] != [1, 3, 3, 0, 0, 0, 0] or len(layout["kernels"]) != 2:
         raise ValueError("Invalid Lowlat callable")
     image = (bundle / "callable.bin").read_bytes()
     for kid, core in enumerate(("aic", "aiv")):
@@ -271,23 +273,24 @@ def compile_case(bundle, runner):
             raise ValueError(f"Wrong executable or completion contract for {core}")
 
 
-def write_inputs(bundle, rows, rounds, drop):
+def write_inputs(bundle, rows, rounds, drop, policy=0):
     data = pack(rows)
     (bundle / "schedule.bin").write_bytes(data)
     (bundle / "zero.bin").write_bytes(b"\x00")
     (bundle / "rank0.txt").write_text(
         "\n".join(
             [
-                "DSV41_LOWLAT_V1",
+                "DSV41_LOWLAT_V2",
                 "1 0",
                 "3",
                 f"HOST 2 {len(data)} 1 {len(data) // 4} RAW schedule.bin",
                 f"DEVICE 2 {EXECUTIONS * 4} 1 {EXECUTIONS} REPEAT zero.bin",
                 f"DEVICE 2 {WORDS * 4} 1 {WORDS} RAW run0/window.bin",
-                "3",
+                "4",
                 f"VALUE {len(rows)}",
                 "VALUE 0",
                 "VALUE 0",
+                f"VALUE {policy}",
                 "VALIDATE_ZERO 0",
                 "",
             ]
@@ -333,10 +336,10 @@ def prepare(root):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, dest)
         compile_case(stage / "local", stage / NATIVE_RUNNER)
-        for name, (_, rounds) in PASSES.items():
+        for name, (_, rounds) in {**PASSES, **COMPARISONS}.items():
             bundle = stage / name
             shutil.copytree(stage / "local", bundle)
-            write_inputs(bundle, rows, rounds, name == "drop")
+            write_inputs(bundle, rows, rounds, name == "drop", ARMS.get(name, 0))
         build = {"runtime": receipt, "revision": revision(), "inputs": files(SOURCE), "files": files(stage)}
         (stage / "build.json").write_text(json.dumps(build, indent=2))
         stage.rename(target)
@@ -373,8 +376,10 @@ def run(root, name, feedback):
     target = root / "prepared"
     build = verify(target)
     folder = root / name
-    level, rounds = PASSES[name]
+    level, rounds = COMPARISONS[name] if name in ARMS else PASSES[name]
     feedback.update(revision=build["revision"], action=name, rounds=rounds)
+    if name in ARMS:
+        feedback["package"] = fingerprint(target / "build.json")
     with device_lock():
         board = identify_board(target / "bin/cntnotify_probe")
         feedback["board"] = board
@@ -430,7 +435,7 @@ def summary(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", *PASSES, "report"))
+    parser.add_argument("action", choices=("prepare", *PASSES, *ARMS, "report"))
     parser.add_argument("root", type=Path)
     args = parser.parse_args()
     root = args.root.resolve()
