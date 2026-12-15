@@ -1,5 +1,49 @@
 # A5 与 A6 日历调度对比
 
+## 12 月 15 日 · A6 首轮超时定位
+
+[黄区回执](https://github.com/HaoZhang1024/simpler-a6/blob/5399f8ecbb30f98bd1bf125cc80179fe05f54061/docs/zh-cn/a6-calendar/README.md) 对应 `a4b23a4e1`、Ascend960DT_966B7、54C + 54V、CANN 9.3.0（1022）、PTO-ISA `b226bae3f`。构建通过，6 个用例在首轮超时。SWA 的 L0 和 L2 都能复现，Lowlat 关闭 PGO 也出现相同现象。
+
+| 用例 | 独立 Cube 任务 | 独立 Vector 任务 | MIX 任务 | MIX 块数 | 首轮 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Engram | 1 | 2 | 0 | 0 | 通过 |
+| MPMD 菱形 | 2 | 2 | 0 | 0 | 通过 |
+| 六段 MIX 链 | 1 | 1 | 4 | 163 | 超时 |
+| SWA | 3 | 8 | 4 | 188 | 超时 |
+| C2A full | 6 | 13 | 6 | 198 | 超时 |
+| C1A reindex | 4 | 9 | 6 | 198 | 超时 |
+| C1A reuse | 3 | 8 | 4 | 128 | 超时 |
+| Lowlat | 236 | 598 | 325 | 7,239 | 超时 |
+
+统计来自本轮打包的可执行任务。1C1V 的一个 MIX 块由一个 Cube 和一个 Vector 协作执行。通过的两例都用了 Vector，只有失败的六例需要 MIX 汇合。蓝区用一个簇、三个任务也复现了异常，成员总数不足以解释这个分布。
+
+### 根因与修正
+
+[主线 #3588](https://github.com/hw-native-sys/simpler/pull/3588) 让 [Host](../../../src/a5/runtime/host_build_graph/host/calendar_template.cpp) 将小的同步序号直接编码到执行行的 `mix_delta`。此时 `compact_join` 持有序号，`join` 表指针为空。序号超出编码范围时，Host 仍生成独立的 `CalendarLocalJoin` 表。
+
+```text
+六段链 t0 只用 Cube
+  → t1 是第一个 MIX，Cube 和 Vector 需要汇合
+  → Vector 在 SSBUF 写入到达序号，等待 Cube 放行
+  → Cube 读取本行要求的 Vector 序号
+      故障版 1C1V 路径直接访问空的 join 表
+      修正版从行内取序号，表式行才读 join 表
+  → Cube 确认 Vector 到达、前驱满足后放行，继续执行后续阶段
+```
+
+[故障行](https://github.com/HaoZhang1024/simpler-a6/blob/a4b23a4e1176b5aa175ee8d26f3c14aa3262c043/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L843-L850) 由 UBSan 在 1C1V CPU 执行测试中复现，报 `member access within null pointer of type 'const CalendarLocalJoin'`。[修正](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h) 统一了序号解码，保留 HSCB 分组、启停和 PGO。相同测试修正后通过。
+
+设备记录中的 `ready_queue_plus_one=1` 表明 Cube 0 已发布 HSCB 组初始化完成。六段链 `sink=5 target=434 observed=0` 表示终点还没有发布完成水位。这个值无法说明 t0 是否已经执行。真机复测先看数值校验、五次 HSCB 等待、终点 434/434 和正常退场，再看时延。
+
+### 本批已有测量
+
+| 用例 | AICore L0 均值 / P50（µs） | Device L0 均值（µs） | L2 窗口均值 / P50（µs） | HSCB 组数 |
+| --- | ---: | ---: | ---: | ---: |
+| Engram | 130.486 / 130.272 | 159.513 | 129.388 / 128.909 | 1 |
+| MPMD 菱形 | 6.795 / 6.881 | 36.733 | 7.896 / 8.028 | 2 |
+
+菱形 AICore L0 比 12 月 8 日的 3.993 µs 多 2.802 µs。它没有 MIX 任务，单独跟踪这项变化。冷启动 Host 候选 3.837 µs 属于模型估计，具体开销需要由同版本设备分段确认。
+
 ## 主线日历在 A6 上的通用调度
 
 本轮基于 `aa7273519`。黄区在[交接页](README.md)回填七例和 Lowlat 实测。这里保留比较方法与已测数据。

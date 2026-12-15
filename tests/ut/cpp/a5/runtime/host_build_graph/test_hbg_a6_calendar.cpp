@@ -12,7 +12,6 @@
 #include "inner_kernel.h"
 #include "runtime_types.h"
 
-uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
 #include "calendar_image.h"
 #include "calendar_plan.h"
@@ -70,10 +69,11 @@ TEST(A6CalendarTopology, UsesOneVectorPerCubeAndRejectsUnavailableRoles) {
         EXPECT_EQ(row.flags & CALENDAR_EXEC_ROLE_MASK, worker >= clusters ? 1 : 0);
         EXPECT_EQ(row.block_index, worker % clusters);
         ASSERT_EQ(row.flags & CALENDAR_EXEC_ZERO_MIX_DELTA, 0U);
-        const auto join = image.load<CalendarLocalJoin>(row.mix_delta);
-        EXPECT_EQ(join.arrive[0], 1U);
-        EXPECT_EQ(join.arrive[1], 1U);
-        EXPECT_EQ(join.arrive[2], 0U);
+        // The first C and V both carry ordinal 1. C is the leader, so the
+        // packed join names C in the tag and the other lane in the payload.
+        EXPECT_EQ(row.mix_delta & CALENDAR_JOIN_TAG, 1U);
+        EXPECT_EQ(row.mix_delta & CALENDAR_JOIN_RELEASE, 0U);
+        EXPECT_EQ((row.mix_delta & UINT16_MAX) >> CALENDAR_JOIN_PAYLOAD_SHIFT, 1U);
     }
 
     TaskInput vec{};
@@ -107,6 +107,50 @@ void kernel(int64_t *args) {
     if constexpr (stage == 1) data.cube = data.ordinary.load() * 2;
     if constexpr (stage == 2) data.vector = data.ordinary.load() * 3;
     if constexpr (stage == 3) data.output = data.cube.load() + data.vector.load();
+}
+
+TEST(A6CalendarExecution, MixLeaderWaitsForPeerOrdinalInInlineAndTableRows) {
+    // One ordinal late must still block. EXIT makes an unsatisfied wait
+    // return false on the simulator without relying on a timeout.
+    alignas(64) uint32_t lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    constexpr uint32_t base = 17, own = 3;
+    LaneConfig cfg{};
+    cfg.lifecycle_notify = &lifecycle;
+    const auto check = [&](uint32_t leader, uint32_t peer_ordinal) {
+        percounter_clear_mix_signal();
+        cfg.cluster_lane = leader;
+        cfg.bind_ssbuf(percounter_ssbuf_region(platform_ssbuf_hardware_base_address()));
+        const uint32_t peer = 1 - leader;
+        CalendarLocalJoin join{};
+        join.leader_lane = leader;
+        join.arrive[leader] = own;
+        join.arrive[peer] = peer_ordinal;
+        const uint32_t word = calendar_inline_join(join, leader);
+        ASSERT_EQ(word != 0, peer_ordinal < CALENDAR_JOIN_LOW_LIMIT);
+        const auto *table = word ? nullptr : &join;
+        auto *signal = &cfg.ssbuf->mix;
+        bool ordered = false;
+        percounter_ssbuf_store_release(&signal->arrive[peer], base + peer_ordinal - 1);
+        EXPECT_FALSE(
+            percounter_calendar_enter<false>(
+                cfg, table, nullptr, 0, base, own, leader, word, 1, false, 0, 0, false, ordered
+            )
+        );
+        EXPECT_EQ(percounter_ssbuf_load_field(&signal->release[leader]), 0U);
+        percounter_ssbuf_store_release(&signal->arrive[peer], base + peer_ordinal);
+        EXPECT_TRUE(
+            percounter_calendar_enter<true>(
+                cfg, table, nullptr, 0, base, own, leader, word, 1, false, 0, 0, false, ordered
+            )
+        );
+        EXPECT_TRUE(ordered);
+        EXPECT_EQ(percounter_ssbuf_load_field(&signal->release[leader]), base + own);
+    };
+    for (uint32_t leader : {0U, 1U}) {
+        check(leader, 1);
+        check(leader, CALENDAR_JOIN_LOW_LIMIT - 1);
+        check(leader, CALENDAR_JOIN_LOW_LIMIT);
+    }
 }
 
 TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair) {
@@ -199,10 +243,11 @@ TEST(A6CalendarExecution, RunsOrdinaryMixAndDependentOrdinaryOnOneCubeVectorPair
     const auto cube_binding = percounter_prepare_lane_binding(control, 0, 1);
     const auto vector_binding = percounter_prepare_lane_binding(control, 1, 1);
     percounter_clear_mix_signal();
+    LaneConfig cube_cfg{}, vector_cfg{};
     std::thread vector([&] {
-        run_percounter_lane(control, 1, CoreType::AIV, &lifecycle, vector_binding);
+        run_percounter_lane<false, false>(control, 1, CoreType::AIV, &lifecycle, vector_binding, vector_cfg);
     });
-    run_percounter_lane(control, 0, CoreType::AIC, &lifecycle, cube_binding);
+    run_percounter_lane<false, false>(control, 0, CoreType::AIC, &lifecycle, cube_binding, cube_cfg);
     vector.join();
     simpler_sim_install_invocation_context_hooks(nullptr, nullptr);
     EXPECT_EQ(control->lane_error, 0U);

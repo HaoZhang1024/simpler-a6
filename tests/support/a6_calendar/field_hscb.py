@@ -125,7 +125,6 @@ def submit(queue, device, command):
 
 def collect(root, device, cases, passes=limits.PASSES):
     queue = select_queue(device)
-    failed = []
     for case in cases:
         package = root / "prepared" / case
         build = limits._read_prepared(package)
@@ -167,10 +166,9 @@ def collect(root, device, cases, passes=limits.PASSES):
                 if name not in limits._completed_passes(output):
                     raise ValueError("The run returned without a completed feedback.json")
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
-                failed.append(f"{case}/{name}: {exc}")
-                print(failed[-1], file=sys.stderr, flush=True)
-                break
-    return int(bool(failed))
+                print(f"Stopped at {case}/{name}: {exc}", file=sys.stderr, flush=True)
+                return 1
+    return 0
 
 
 def handoff_rows(trace, run):

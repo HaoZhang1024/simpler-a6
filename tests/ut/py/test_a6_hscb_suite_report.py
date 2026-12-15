@@ -120,6 +120,22 @@ def grid_result(folder, seconds):
 
 
 class HscbSuiteReportTest(unittest.TestCase):
+    def test_stop_at_first_failed_chain_launch(self):
+        with (
+            patch.object(run_suite, "verify_build", return_value=("rev", "package")),
+            patch.object(run_suite.field, "select_queue", return_value=None),
+            patch.object(suite.limits, "_read_prepared", side_effect=lambda path: {"case": {"case": path.name}}),
+            patch.object(suite.limits, "_completed_passes", return_value={}),
+            patch.object(run_suite.field, "submit", side_effect=RuntimeError("device timeout")) as submit,
+            patch.object(run_suite, "collect_lowlat") as lowlat,
+        ):
+            self.assertEqual(run_suite.collect(Path("batch"), 0), 1)
+            submit.assert_called_once()
+            command = submit.call_args.args[2]
+            self.assertIn(str(Path("batch/prepared") / CHAIN), command)
+            self.assertEqual(command[command.index("--pass") + 1], "l0")
+            lowlat.assert_not_called()
+
     def test_one_batch_report_checks_packages_and_keeps_lowlat_separate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

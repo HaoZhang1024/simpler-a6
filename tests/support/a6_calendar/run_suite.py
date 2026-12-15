@@ -83,13 +83,15 @@ def collect_lowlat(root, device, revision, package):
 
 def collect(root, device):
     revision, package = verify_build(root)
-    failed = field.collect(root, device, field.CASES)
+    # A failed launch may leave the selected device unavailable for subsequent jobs.
+    if field.collect(root, device, field.CASES):
+        return 1
     try:
         collect_lowlat(root / "lowlat", device, revision, package)
     except ERRORS as exc:
         print(f"Lowlat: {exc}", file=sys.stderr)
-        failed = 1
-    return failed
+        return 1
+    return 0
 
 
 def report(root, seconds):
@@ -132,8 +134,10 @@ def report(root, seconds):
             detail = "、".join(f"{edge} {data['gap_us']['mean']:.3f}" for edge, data in gaps.items())
     lines.extend(["", f"六段链各处平均间隔（µs） {detail}", "", "## Lowlat 单卡占时回放", ""])
     ok = suite["status"] == "complete"
+    folder = root / "lowlat"
     try:
-        folder = root / "lowlat"
+        if not (folder / "normal/feedback.json").exists():
+            raise ValueError("尚未收到正常执行结果")
         board = read_json(folder / "normal/feedback.json")["board"]
         if boards and (board["soc"], board["device"]) not in boards:
             raise ValueError("Different device for Lowlat")

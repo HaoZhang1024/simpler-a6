@@ -841,18 +841,17 @@ inline __aicore__ bool percounter_calendar_enter(
     const uint32_t release = sequence_base + (PlainCalls || compact_join ? row_ordinal : join->arrive[lane]);
     const auto wait_local = [&]() __aicore__ {
         if ((leader_flags & CALENDAR_JOIN_RELEASE_ONLY) != 0) return true;
-        if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 1) {
-            const uint32_t peer = 1 - lane;
-            const uint32_t ordinal = join->arrive[peer];
-            return ordinal == 0 || percounter_calendar_wait(cfg, [&]() __aicore__ {
-                       return percounter_ssbuf_load_field(&signal->arrive[peer]) >= sequence_base + ordinal;
-                   });
-        }
+        // On 1C1V the only peer is the low lane. Inline rows have no join table.
         const uint32_t low_lane = lane == 0 ? 1 : 0;
-        const uint32_t high_lane = lane == 2 ? 1 : 2;
         const uint32_t low_ordinal =
             compact_join ? ((compact_join >> CALENDAR_JOIN_PAYLOAD_SHIFT) & (CALENDAR_JOIN_LOW_LIMIT - 1)) :
                            join->arrive[low_lane];
+        if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 1) {
+            return low_ordinal == 0 || percounter_calendar_wait(cfg, [&]() __aicore__ {
+                       return percounter_ssbuf_load_field(&signal->arrive[low_lane]) >= sequence_base + low_ordinal;
+                   });
+        }
+        const uint32_t high_lane = lane == 2 ? 1 : 2;
         const uint32_t high_ordinal = compact_join ? compact_join >> CALENDAR_JOIN_HIGH_SHIFT : join->arrive[high_lane];
         if (low_ordinal == 0 && high_ordinal == 0) return true;
         const auto *first = &signal->arrive[low_ordinal != 0 ? low_lane : high_lane];
