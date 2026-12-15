@@ -37,7 +37,7 @@ a5_hbg_case(test_hbg_calendar_scalar_memory.cpp NO_OBJS TIMEOUT 20
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
-a5_hbg_case(test_hbg_calendar_phases.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
+a5_hbg_case(test_hbg_calendar_phases.cpp ORCH TIMEOUT 20
     SOURCES ${A5_HBG_CALENDAR_SOURCES} ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
         ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${A5_HBG_DIR})
@@ -56,6 +56,9 @@ a5_hbg_case(test_hbg_nonce_exit.cpp NO_OBJS TIMEOUT 20
         ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/device_time.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_a5_hbg_nonce_exit PRIVATE -Wl,--wrap=sched_yield)
+endif()
 
 if(APPLE)
     set(_gc_link_option -Wl,-dead_strip)
@@ -77,10 +80,7 @@ a5_hbg_case(test_hbg_retirement_wiring.cpp
 
 a5_hbg_case(test_hbg_submit_poison.cpp ORCH)
 
-a5_hbg_case(test_hbg_report_epoch.cpp
-    SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
-
-a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp
+a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp TIMEOUT 20
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES
         ${A5_HBG_DIR}/aicpu/steps.cpp
@@ -88,6 +88,12 @@ a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp
         ${A5_HBG_DIR}/aicpu/args_dump_service.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/l0_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/pmu_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp
+        ${SIMPLER_SRC}/a5/platform/sim/aicpu/inner_platform_regs.cpp
         ${HBG_COMMON_SHARED_DIR}/runtime.cpp
         ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
     COMPILE_OPTIONS -ffunction-sections -fdata-sections

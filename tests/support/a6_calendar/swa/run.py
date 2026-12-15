@@ -62,7 +62,7 @@ def summarize_l0(log, warmup, rounds):
 
 
 def summarize_l2(run, tasks):
-    captures = sorted(run.glob("chip_swimlane_records*.json"))
+    captures = sorted(run.glob("recording_*/execution_*/chip_swimlane_records.json"))
     if len(captures) != 1:
         raise ValueError(f"Expected exactly one raw SWA swimlane in {run}, got {captures}")
     capture = captures[0]
@@ -92,18 +92,16 @@ def summarize_l2(run, tasks):
     seen = defaultdict(Counter)
     starts = defaultdict(list)
     ends = defaultdict(list)
-    epochs = set()
     for row in raw["aicore_tasks"]:
-        core, task, _, begin, end, _, epoch, block, blocks = map(int, row)
+        core, task, _, begin, end, _, block, blocks = map(int, row)
         source = mapping[task]
         if not (0 <= core < len(cores) and 0 < begin <= end and 0 <= block < blocks == tasks[source]["blocks"]):
             raise ValueError(f"Invalid SWA worker interval {row}")
-        epochs.add(epoch)
         seen[source][block, cores[core]] += 1
         starts[source].append(begin)
         ends[source].append(end)
-    if len(raw["aicore_tasks"]) != EXPECTED_EXECUTIONS or len(epochs) != 1:
-        raise ValueError("Unexpected execution count or epoch in SWA L2 capture")
+    if len(raw["aicore_tasks"]) != EXPECTED_EXECUTIONS:
+        raise ValueError("Unexpected execution count in SWA L2 capture")
     for source, task in tasks.items():
         expected = Counter(
             (block, role)

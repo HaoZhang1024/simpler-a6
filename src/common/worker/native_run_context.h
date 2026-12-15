@@ -27,12 +27,18 @@
 #include "runtime_c_api.h"
 #include "runtime.h"
 
+class WorkspaceRun;
+
 /**
  * The single placement-owned carrier for one progressable native lifecycle.
  * It captures immutable selection, identity, acceptance, configuration, and
  * HostApi binding during prepare; later phases never recover them from a
  * runner field or thread-local. The object is address-stable through finalize.
  */
+static_assert(static_cast<int32_t>(CalendarPgoMode::Default) == CallConfig::kCalendarPgoDefault);
+static_assert(static_cast<int32_t>(CalendarPgoMode::GraphOnly) == CallConfig::kCalendarPgoGraphOnly);
+static_assert(static_cast<int32_t>(CalendarPgoMode::Disabled) == CallConfig::kCalendarPgoDisabled);
+
 template <typename Runner>
 struct NativeRunContext {
     static constexpr uint64_t kMagic = kNativeRunContextMagic;
@@ -56,9 +62,9 @@ struct NativeRunContext {
         descriptor(descriptor_in),
         banks(banks_in),
         host_api(
-            runner_in, descriptor_in.pipeline_slot, banks_in, descriptor_in.run_epoch, host_api_ops,
+            runner_in, descriptor_in.pipeline_slot, banks_in, host_api_ops,
             HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0},
-            split_staging, feedback_mode
+            split_staging, feedback_mode, static_cast<CalendarPgoMode>(config_in.calendar_pgo_mode)
         ),
         trace_hid(trace_hid_in) {
         // Publish the storage tag only after every potentially-throwing member
@@ -114,10 +120,10 @@ struct NativeRunContext {
     }
 
     int poll_peer_cancel() {
-        if (peer_cancel_request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
-            __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+        if (peer_cancel_request == nullptr || peer_cancel_sent || physical_complete || execution_retired ||
+            active_execution == nullptr || __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
             return 0;
-        const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
+        const int rc = runner->request_peer_cancel(*active_execution);
         if (rc == 0) peer_cancel_sent = true;
         return rc;
     }
@@ -172,6 +178,8 @@ struct NativeRunContext {
     bool framework_transfer_eligible{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};
+    // Managed staging can outlive both preparation and execution slot ownership.
+    std::shared_ptr<WorkspaceRun> workspace;
     // Detached unmanaged HOST staging, owned until output delivery/release.
     void *retired_host_staging{nullptr};
     std::atomic<NativeRunPhase> phase{NativeRunPhase::Prepared};
@@ -196,9 +204,7 @@ struct NativeRunContext {
     bool runner_claimed{false};
 
     NativeRunIdentity identity() const {
-        return NativeRunIdentity{
-            descriptor.run_epoch, descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot
-        };
+        return NativeRunIdentity{descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot};
     }
 
     /**

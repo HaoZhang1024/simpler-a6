@@ -169,15 +169,9 @@ def compile_kernels(manifest, pto, location, jobs):
 def assemble_callable(tools, bundle, manifest, files):
     runner = tools / "native-runner"
     callable_path = bundle / "callable.bin"
-    captured = describe([runner, "--describe-callable", callable_path])
-    source_kernels = {item["id"]: item["signature"] for item in captured["kernels"]}
     kernels = manifest["kernels"]
-    signature = captured["signature"]
     extras = len(read_json(bundle / "case.json")["ranks"][0]["boundary_buffers"])
-    if signature != manifest["entry_signature"] + [3] * extras or any(
-        source_kernels[kernel["func_id"]] != kernel["signature"] for kernel in kernels
-    ):
-        raise ValueError("The captured SWA callable signatures changed")
+    signature = manifest["entry_signature"] + [3] * extras
 
     def row(values):
         return f"{len(values)} " + " ".join(map(str, values))

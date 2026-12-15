@@ -94,7 +94,7 @@ def prepare(root, host_arch, jobs, archive=None, models=None, *, six_stage_only=
         print(f"{case}: {record['case']['validation']['reference_count']} references, prepared", flush=True)
 
 
-def collect(root, device, cases, passes=limits.PASSES):
+def select_queue(device):
     queue = shutil.which("task-submit")
     if queue:
         # Some deployed clients print valid help and exit 1.
@@ -102,6 +102,29 @@ def collect(root, device, cases, passes=limits.PASSES):
         subprocess.run([queue, "--skill"], check=True)
     elif os.environ.get("TASK_DEVICE") != str(device):
         raise ValueError(f"Select the existing single-card field allocation with TASK_DEVICE={device}")
+    return queue
+
+
+def submit(queue, device, command):
+    if queue:
+        flags = []
+        for var in (
+            "ASCEND_HOME_PATH",
+            "ASCEND_OPP_PATH",
+            "LD_LIBRARY_PATH",
+            "PYTHONPATH",
+            "ASCEND_GLOBAL_LOG_LEVEL",
+            "ASCEND_MODULE_LOG_LEVEL",
+            "ASCEND_SLOG_PRINT_TO_STDOUT",
+        ):
+            if var in os.environ:
+                flags.extend(("--env", var))
+        command = [queue, "--device", str(device), *flags, "--run", shlex.join(command)]
+    subprocess.run(command, check=True)
+
+
+def collect(root, device, cases, passes=limits.PASSES):
+    queue = select_queue(device)
     failed = []
     for case in cases:
         package = root / "prepared" / case
@@ -140,21 +163,7 @@ def collect(root, device, cases, passes=limits.PASSES):
                     "--rounds",
                     str(rounds),
                 ]
-                if queue:
-                    flags = []
-                    for var in (
-                        "ASCEND_HOME_PATH",
-                        "ASCEND_OPP_PATH",
-                        "LD_LIBRARY_PATH",
-                        "PYTHONPATH",
-                        "ASCEND_GLOBAL_LOG_LEVEL",
-                        "ASCEND_MODULE_LOG_LEVEL",
-                        "ASCEND_SLOG_PRINT_TO_STDOUT",
-                    ):
-                        if var in os.environ:
-                            flags.extend(("--env", var))
-                    command = [queue, "--device", str(device), *flags, "--run", shlex.join(command)]
-                subprocess.run(command, check=True)
+                submit(queue, device, command)
                 if name not in limits._completed_passes(output):
                     raise ValueError("The run returned without a completed feedback.json")
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -236,7 +245,7 @@ def export_chain_handoffs(output, l2):
                     "simpler_setup.tools.swimlane_converter",
                     str(trace),
                     "--deps-json",
-                    str(trace.parent / "deps.json"),
+                    str(trace.parents[2] / "deps.json"),
                     "-o",
                     str(converted),
                 ],

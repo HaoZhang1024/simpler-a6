@@ -359,14 +359,10 @@ def build_case(name, lock, pto, tools, work, jobs, compiled):
         stages = adapt_model_plan(name, tools, bundle, tasks, converted)
         selected = {k for _, slots in converted.values() for k in slots if k >= 0}
         kernels = [k for k in lock["kernels"].values() if k["func_id"] in selected]
-        captured = swa.describe([tools / "native-runner", "--describe-callable", bundle / "callable.bin"])
-        signatures = {kernel["id"]: kernel["signature"] for kernel in captured["kernels"]}
-        if (
-            len(kernels) != len(selected)
-            or captured["signature"] != expected_signature
-            or any(signatures.get(kernel["func_id"]) != kernel["signature"] for kernel in kernels)
-        ):
-            raise ValueError("The frozen callable has unexpected entry or kernel signatures")
+        # The snapshot pins data and signatures. Only the current runner can
+        # pack a callable for this runtime. assemble() checks the new layout.
+        if {k["func_id"] for k in kernels} != selected or len(kernels) != len(selected):
+            raise ValueError("Missing or duplicate kernel in the pinned A6 manifest")
         includes = [*includes, str(sources / EXPORTED / "vendor/external")]
 
     def compile_kernel(key):

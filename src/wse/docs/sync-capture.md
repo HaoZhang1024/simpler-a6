@@ -19,15 +19,19 @@ four bytes after observing a flag at offset zero in synchronization SRAM.
 
 ```sh
 python -m pytest tests/st/wse/host_build_graph/sync_memory/test_exchange.py \
-    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-sync-trace --enable-memory-trace
+    --platform wsesim --manual include --device 0 --enable-chip-swimlane 2 --enable-sync-trace --enable-memory-trace
 ```
 
 The runner prints each case’s output directory. Opening its `merged_swimlane.json` shows memory and
 synchronization from that same execution. With only `--enable-sync-trace`, PE track observations
 show synchronization-word accesses as well as runtime-start, Block and explicit
 Device Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
-`wse_barriers.*.jsonl` files preserve exact run/task/Device/Core/PE bindings. The
-merged trace marks the last arrival, separates startup from in-kernel waits and
+`wse_barriers.*.jsonl` files preserve exact run/task/Device/Core/PE bindings.
+The simulator creates an exclusive file per recording. Each PE capture lists its
+own files in `metadata.barrier_files`, so repeated submissions with the same
+dispatch fields can share a directory. The barrier's `epoch` counts rounds
+within the group.
+The merged trace marks the last arrival, separates startup from in-kernel waits and
 reports incomplete or mismatched evidence. Protected-data ordering needs data evidence as well.
 The workload declares its producer, consumer and protected region in `memory_annotations.json`.
 

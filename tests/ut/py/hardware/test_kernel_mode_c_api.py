@@ -275,6 +275,8 @@ class CallConfig(ctypes.Structure):
         ("enable_dep_gen", ctypes.c_int32),
         ("enable_scope_stats", ctypes.c_int32),
         ("core_swimlane_ring_size_mib", ctypes.c_int32),
+        ("calendar_pgo_mode", ctypes.c_int32),
+        ("calendar_pgo_reserved_", ctypes.c_int32),
         ("runtime_env", ctypes.c_uint64 * _RUNTIME_ENV_UINT64_FIELDS),
         ("output_prefix", ctypes.c_char * _OUTPUT_PREFIX_BYTES),
     ]
@@ -749,6 +751,12 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
             )  # fmt: skip
             == 0
         )
+        if arch == "a2a3":
+            # Readiness belongs to the hidden Kernel streams, not the unused
+            # Program stream pool. Closing the context must revoke it.
+            lib.supports_joined_native_launch_ctx.argtypes = [ctypes.c_void_p]
+            lib.supports_joined_native_launch_ctx.restype = ctypes.c_int
+            assert lib.supports_joined_native_launch_ctx(ctx) == 1
         # The claim is exclusive for the context's whole life.
         assert (
             lib.simpler_init(
@@ -769,6 +777,8 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
         )
         assert lib.finalize_device(ctx) == 0
         closed = True
+        if arch == "a2a3":
+            assert lib.supports_joined_native_launch_ctx(ctx) == 0
     finally:
         # Destroying after a clean close is allowed; an unclosed kernel
         # context would be refused and leaked instead.
@@ -1710,12 +1720,12 @@ class NativeRunDescriptor(ctypes.Structure):
         ("run_id", ctypes.c_uint64),
         ("generation", ctypes.c_uint64),
         ("dispatch_id", ctypes.c_uint64),
-        ("run_epoch", ctypes.c_uint64),
         ("accepted_state", ctypes.POINTER(ctypes.c_int32)),
         ("accepted_value", ctypes.c_int32),
         ("joinable_boundary", ctypes.c_uint32),
         ("provenance", NativeRunProvenance),
         ("ccu_workspace_addr", ctypes.c_uint64),
+        ("wait_owner", ctypes.c_void_p),
     ]
 
 
@@ -1880,7 +1890,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         )
         assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == 0
         _storage, run = _native_run_storage(lib)
-        descriptor = NativeRunDescriptor(generation=1, run_epoch=1)
+        descriptor = NativeRunDescriptor(generation=1)
 
         def prepare(args):
             return lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor))
@@ -1927,11 +1937,10 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         assert faults.publication_call_count() == 1
         assert faults.actual_publication_rc() == 0
         faults.set_publication_result(publication_function, 0)
-        receipt = (ctypes.c_uint64 * 2).from_address(run)
+        receipt = (ctypes.c_uint64 * 3).from_address(run)
         release_magic = receipt[0]
-        assert release_magic != 0 and receipt[1] == descriptor.run_epoch
-        for epoch in (1, 2):
-            descriptor.run_epoch = epoch
+        assert release_magic != 0 and receipt[1:] == [ctx, run]
+        for _ in range(2):
             assert prepare(device_args) == 0
             prepared = True
             assert lib.finalize_device(ctx) != 0
@@ -1958,12 +1967,11 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
             faults.force_current_device(-2)
             assert lib.simpler_finalize_run(ctx, run) == 0
             prepared = False
-            assert receipt[0] == release_magic and receipt[1] == descriptor.run_epoch
+            assert receipt[0] == release_magic and receipt[1:] == [ctx, run]
 
         host_value = ctypes.c_int32(11)
         host_args = arguments(ctypes.addressof(host_value), AddressSpace.HOST, TensorTransfer.NONE)
         for expected in (18, 25):
-            descriptor.run_epoch += 1
             rc = prepare(host_args)
             if runtime == "host_build_graph":
                 assert rc == 0
@@ -1983,7 +1991,6 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
             faults.set_binding_release_result(release_function, -4324)
             if runtime == "host_build_graph":
                 faults.set_publication_result(publication_function, -4321)
-            descriptor.run_epoch += 1
             release_unproven = True
             prepare_rc = prepare(device_args if runtime == "host_build_graph" else host_args)
             assert prepare_rc == -4324, prepare_rc

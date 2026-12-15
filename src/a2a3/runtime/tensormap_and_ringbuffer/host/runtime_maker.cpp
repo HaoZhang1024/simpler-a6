@@ -129,25 +129,15 @@ extern "C" int peer_cancel_supported_impl(void) { return 1; }
  * arena, orchestrates and dispatches until every task completes, retires the
  * cores, and destroys the runtime context, all across its own span.
  *
- * a2a3 submits every run on one persistent AICPU + AICore stream pair, and the
- * two streams carry different halves of the ordering:
+ * Only a predecessor with a whole-operator boundary can be joined. Its AICPU
+ * stream waits for its own AICore completion after the AICPU payload and
+ * before recording that boundary. The payload must launch before this wait
+ * so it can complete the handshake with the AICore workers.
  *
- *   - The successor's AICore work waits on an *event*: its stream takes
- *     `aclrtStreamWaitEvent` on the predecessor's whole-operator boundary, and
- *     records a proof event immediately behind that wait so the predecessor can
- *     retire its own boundary without awaiting this run's kernels.
- *   - The successor's AICPU op is ordered by the *queue*: a stream is a FIFO,
- *     and the predecessor's AICPU payload, its own-AICore-boundary wait, its
- *     whole-operator marker and its boundary record all sit ahead of it. So the
- *     arena reset cannot be dispatched until the predecessor's own AICore kernel
- *     has ended, which is what the single shared instance needs.
- *
- * That second half is sound only behind a boundary covering both of the
- * predecessor's kernels, and only such a boundary is offered: the own-AICore
- * wait is queued *after* the AICPU payload — the AICPU kernel spins in the
- * handshake until the AICore workers publish, so holding its launch behind its
- * own AICore kernel's end would deadlock the pair — and a predecessor that
- * published no whole-operator boundary is refused as a join target.
+ * The successor's AICPU stream (the caller stream when supplied) waits on
+ * that boundary and records proof of wait consumption. It then records the
+ * entry fork event that the successor's AICore stream waits on. Both kernels
+ * are ordered after the predecessor even when the caller streams differ.
  *
  * The bind cannot rewrite those regions beside a live run either:
  * `prepared_run_config_compatible_impl` below answers yes only on a
@@ -158,16 +148,8 @@ extern "C" int peer_cancel_supported_impl(void) { return 1; }
 extern "C" int joined_native_launch_supported_impl(void) { return 1; }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // The five device owners can hold two runs open on this runtime. Every
-    // producer stamps the run epoch its AICPU op was launched with onto the
-    // buffer it publishes, and settles that run's own accounting into the
-    // terminal bank its pipeline slot reserves, so the host tells the two
-    // apart by identity rather than by arrival order.
-    //
-    // The ordering above is what makes that sufficient here: a successor's
-    // AICPU op cannot begin before its predecessor's has returned, so the two
-    // runs' device producers never record at the same instant. Only their host
-    // collection overlaps.
+    // The device runs in stream order. The host may collect both recordings
+    // concurrently because each owns a separate terminal bank.
     return 1;
 }
 
@@ -318,15 +300,14 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
         memcpy(
             &cleanup, reinterpret_cast<const uint8_t *>(snapshot) + offsetof(Cancelled, retirement), sizeof(cleanup)
         );
-        if (cleanup.run_epoch == api->run_epoch()) {
-            LOG_ERROR(
-                "Run retirement: epoch=%llu core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
-                "source=%u core=%d task=0x%llx",
-                static_cast<unsigned long long>(cleanup.run_epoch), cleanup.core_error, cleanup.async_error,
-                cleanup.released_cores, cleanup.expected_cores, cleanup.drained_conditions, cleanup.complete,
-                cleanup.source, cleanup.core, static_cast<unsigned long long>(cleanup.task_token)
-            );
-        }
+        // The platform validated the whole snapshot before returning its payload.
+        LOG_ERROR(
+            "Run retirement: core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
+            "source=%u core=%d task=0x%llx",
+            cleanup.core_error, cleanup.async_error, cleanup.released_cores, cleanup.expected_cores,
+            cleanup.drained_conditions, cleanup.complete, cleanup.source, cleanup.core,
+            static_cast<unsigned long long>(cleanup.task_token)
+        );
     }
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
@@ -1167,7 +1148,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
         int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
         LOG_RUNTIME_FAILURE(orch_error_code, sched_error_code, runtime_status);
         if (host_header.kernel_failure.code == orch_error_code || host_header.kernel_failure.code == sched_error_code)
-            log_kernel_validation(host_header.kernel_failure, api->run_epoch());
+            log_kernel_validation(host_header.kernel_failure);
         // A scheduler no-progress timeout (code 100) carries a device-classified
         // sub-reason + locators so the failure line is self-diagnosing without a
         // device-log dive. The full stall snapshot stays in the device log / plog.

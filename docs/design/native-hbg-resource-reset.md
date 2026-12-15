@@ -40,8 +40,8 @@ native completion. Header/admission rejection retains the gate's callback-zero
 cancellation owner. These rendezvous are per invocation, and reuse requires all
 previous native callbacks to have retired.
 
-A5 restores the mutable task prefix to the shared arena. The Calendar tables
-and run epoch are staged in the scheduler state as ordered prerequisites; AICPU
+A5 restores the mutable task prefix to the shared arena. Ordered copies stage
+the Calendar tables and any sample request in scheduler storage. AICPU
 assembles the executable lane calendars before START. The initializer holds
 the packet until all callbacks finish using it. Each replay on either platform starts from the
 snapshot recorded for that launch. RTS storage must remain valid through all
@@ -65,7 +65,7 @@ not per-execution reset operations.
 ## Entry and exit ordering
 
 Every invocation requires prior users of shared execution state to have ended.
-A callback count, report epoch or successful enqueue is not that physical proof.
+Callback counts and successful enqueue alone cannot prove physical completion.
 Caller/graph dependencies must prevent simultaneous execution against the same
 mutable state.
 
@@ -94,9 +94,9 @@ context still used by a Core.
 AICPU invalidates a Core's report and READY marker only after acknowledged
 retirement establishes that the Core has finished the relevant report writes.
 It publishes that invalidation with cache maintenance. Unacknowledged workers
-retain their unresolved state. This protects serial reuse even when a recorded
-binding reuses its report epoch; it does not turn an ACK into proof of complete
-kernel exit or replace the inter-execution completion dependency.
+retain their unresolved state. A recorded binding requires a fresh report
+on each replay. The ACK covers report writes. Serialized reuse also requires
+physical completion of the preceding execution.
 
 ## Functional results and fault evidence
 
@@ -107,17 +107,13 @@ runtime terminal selection. It does not authorize reuse of execution storage.
 
 Program execution keeps its structured result record. Kernel calls request a
 private record when any diagnostic in their own `CallConfig` is enabled;
-DFX-off Kernel eager and capture use the same no-record completion path. The
-existing run epoch remains the actual invocation/report identity even when the
-private result address is zero. There is no separate public error-history knob.
+DFX-off Kernel eager and capture use the same no-record completion path.
+A zero private result address leaves callback completion unchanged.
 Missing required terminal contributions, invalid handoff state and signed
 execution errors remain functional errors without optional diagnostic detail.
 
-Initial Kernel caches are warmed after mandatory execution reservations. Only
-an explicit allocation OOM with a null output may leave that optional cache
-missing; initialization-copy and other failures remain fatal. A requested
-capture preparation requires already initialized backing. It does not perform
-a synchronous cold-result upload during capture or silently omit the request.
+Preparation initializes cold storage or clears the verdict in a reused lease
+before recording. An initialization failure prevents submission.
 Device entry invalidates a requested result publication before new production;
 recorded initialization never erases its evidence tail on each replay.
 

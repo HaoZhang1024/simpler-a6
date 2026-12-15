@@ -84,7 +84,14 @@ def _refill_scene_body(relative_path):
         "_JOIN_SPAN",
         "_OWNER_ARTIFACTS",
     }
-    functions = {"_golden", "_attributes", "_join_records", "_established_pairs", "_find_artifacts"}
+    functions = {
+        "_golden",
+        "_attributes",
+        "_join_records",
+        "_established_pairs",
+        "_find_artifacts",
+        "_assert_ordered_ends",
+    }
     methods = {"_refill_owns_its_records", "_drain"}
     nodes = []
     for node in source.body:
@@ -204,10 +211,11 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
             spans.append(
                 SimpleNamespace(
                     name=scene["_JOIN_SPAN"],
+                    inv=500 + job.epoch,
                     pid=4242,
                     attrs=(
-                        f"p_epoch={live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
-                        f"s_epoch={job.epoch} s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
+                        f"p_inv={500 + live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
+                        f"s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
                     ),
                 )
             )
@@ -246,7 +254,7 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         job = jobs[index]
         assert prefix == job.prefix and input_value == (5, 11, 17, 23, 29, 35)[index]
         return {
-            "epoch": job.epoch,
+            "execution_end": {"sequence": 101 + index, "start_cycle": 10 * index + 1, "end_cycle": 10 * index + 9},
             "run_id": job.epoch,
             "owner_instance_id": "controlled-owner",
             "host_pid": 4242,
@@ -439,10 +447,10 @@ def _controlled_stream_fault_case(
         return f"[STRACE] v=1 pid={pid} tid={pid} inv={100 + index} hid=abc depth=0 name={name} ts=100 dur=1 {attrs}"
 
     def error():
-        _, run, slot, generation, dispatch, epoch = identity(original)
+        _, run, slot, generation, dispatch, _ = identity(original)
         return (
             f"chip run lane is poisoned: finalize_native_run failed with code 507018 "
-            f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch} run_epoch={epoch})"
+            f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch})"
         )
 
     class Buffer:
@@ -462,10 +470,10 @@ def _controlled_stream_fault_case(
                     views[2][-1] += 1
                 return
             if self.index == original:
-                _, _run, slot, generation, dispatch, epoch = identity(original)
+                _, _run, slot, generation, dispatch, _ = identity(original)
                 append(
                     f"[mono_ns=100][T0x1092][ERROR] log_run_failure: Run device failure: device={device} "
-                    f"runner=0xabc rc=507018 run_epoch={epoch} generation={generation} "
+                    f"runner=0xabc rc=507018 generation={generation} "
                     f"dispatch_id={dispatch} pipeline_slot={slot} cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=0x3"
                 )
             if copied_failed_output:
@@ -492,17 +500,21 @@ def _controlled_stream_fault_case(
             snapshots.append((ident, module._TASK_LAUNCHED, module._TASK_ACCEPTED))
         for tracker in trackers:
             tracker.note(list(snapshots))
-        _, run, slot, generation, dispatch, epoch = ident
+        _, run, slot, generation, dispatch, _ = ident
         append(
             span(
                 index,
                 "chip.run",
-                f"run_id={run} dispatch_id={dispatch} slot_id={slot} generation={generation} run_epoch={epoch}",
+                f"run_id={run} dispatch_id={dispatch} slot_id={slot} generation={generation} ctx=0xabc",
             )
         )
         append(span(index, module._BOUNDARY_SPAN, f"dev_id={device} aic_start=1 aic_rc=0 wo_end=2 wo_rc=0 ts_hz=1000"))
         if index == 1:
-            append(span(index, module._JOIN_SPAN, "p_disp=1 p_slot=0 s_disp=2 s_slot=1 observed=1 unfired=1 rc=0"))
+            append(
+                span(
+                    index, module._JOIN_SPAN, "p_disp=1 p_slot=0 p_inv=100 s_disp=2 s_slot=1 observed=1 unfired=1 rc=0"
+                )
+            )
         return Handle(index, buffers)
 
     monkeypatch.setattr(module, "_child_log_directory", lambda: str(directory))
@@ -688,12 +700,12 @@ def test_queued_stream_error_still_requires_this_exact_pair_to_have_joined(scene
     assert controlled.waited == [0, 1]
 
 
-def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, epoch=1, device=2, pid=4242):
+def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, device=2, pid=4242):
     """Exact existing record schemas, deliberately synthetic CPU parser input."""
     head = f"[STRACE] v=1 pid={pid} tid={pid} inv=100 hid=abc depth=0 "
     root = head + (
         f"name=chip.run ts=100 dur=1 run_id={run} dispatch_id={dispatch} slot_id={slot} "
-        f"generation={generation} run_epoch={epoch}\n"
+        f"generation={generation} ctx=0xabc\n"
     )
     boundary = head + (
         f"name=chip.run.runner_run.device_boundaries ts=100 dur=1 dev_id={device} "
@@ -701,12 +713,12 @@ def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, epoch=1, 
     )
     native = (
         f"[mono_ns=100][T0x1092][ERROR] log_run_failure: Run device failure: device={device} "
-        f"runner=0xabc rc=507018 run_epoch={epoch} generation={generation} dispatch_id={dispatch} "
+        f"runner=0xabc rc=507018 generation={generation} dispatch_id={dispatch} "
         f"pipeline_slot={slot} cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=0x3\n"
     )
     error = (
         f"chip run lane is poisoned: finalize_native_run failed with code 507018 "
-        f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch} run_epoch={epoch})"
+        f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch})"
     )
     return root, boundary, native, error
 
@@ -720,7 +732,7 @@ def _owned_stream_cursor(suite, monkeypatch, tmp_path, before="", device=2):
 
 @pytest.mark.parametrize("zero_values", [False, True])
 def test_owned_stream_failure_joins_exact_fields_including_zero(suite, monkeypatch, tmp_path, zero_values):
-    values = dict(run=0, dispatch=0, slot=0, generation=0, epoch=0, device=0) if zero_values else {}
+    values = dict(run=0, dispatch=0, slot=0, generation=0, device=0) if zero_values else {}
     root, boundary, native, error = _synthetic_stream_rows(**values)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path, device=0 if zero_values else 2)
     path.write_text(native)
@@ -760,7 +772,7 @@ def test_owned_native_failure_with_exact_root_needs_no_device_boundary(suite, mo
     )
 
 
-@pytest.mark.parametrize("field", ["device", "run_epoch", "generation", "dispatch_id", "pipeline_slot", "rc"])
+@pytest.mark.parametrize("field", ["device", "generation", "dispatch_id", "pipeline_slot", "rc"])
 def test_owned_stream_failure_rejects_each_mismatched_native_field(suite, monkeypatch, tmp_path, field):
     root, boundary, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
@@ -772,7 +784,7 @@ def test_owned_stream_failure_rejects_each_mismatched_native_field(suite, monkey
     assert trace.stream_failure(4242, error) is None
 
 
-@pytest.mark.parametrize("field", ["run_id", "slot", "generation", "dispatch_id", "run_epoch"])
+@pytest.mark.parametrize("field", ["run_id", "slot", "generation", "dispatch_id"])
 def test_owned_stream_failure_rejects_each_mismatched_handle_field(suite, monkeypatch, tmp_path, field):
     root, boundary, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
@@ -790,6 +802,7 @@ def test_owned_stream_failure_rejects_each_mismatched_handle_field(suite, monkey
         "stale",
         "foreign_file",
         "foreign_root_pid",
+        "foreign_runner",
         "truncated",
         "conflicting_root",
         "conflicting_device",
@@ -809,6 +822,8 @@ def test_owned_stream_failure_refuses_absent_or_ambiguous_provenance(suite, monk
     elif fault == "foreign_file":
         path.write_text(root + boundary)
         (tmp_path / "host.999.log").write_text(native)
+    elif fault == "foreign_runner":
+        path.write_text(root + boundary + native.replace("runner=0xabc", "runner=0xbc0"))
     elif fault == "foreign_root_pid":
         path.write_text(root.replace("pid=4242", "pid=999") + boundary + native)
     elif fault == "truncated":
@@ -869,7 +884,7 @@ def test_stream_identity_rejects_native_device_outside_its_owned_pid_binding(sui
 
 def test_propagated_lane_error_needs_an_independently_failed_handle(suite, monkeypatch, tmp_path):
     root, boundary, native, error = _synthetic_stream_rows()
-    second_root, second_boundary, _native, _error = _synthetic_stream_rows(run=2, dispatch=2, slot=1, epoch=2)
+    second_root, second_boundary, _native, _error = _synthetic_stream_rows(run=2, dispatch=2, slot=1)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
     path.write_text(
         root

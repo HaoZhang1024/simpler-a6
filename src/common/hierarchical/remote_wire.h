@@ -24,8 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// CallConfig carries the per-subcore Core Swimlane ring size in MiB.
-static constexpr uint32_t PROTOCOL_VERSION = 6;
+// CallConfig carries Core Swimlane ring size and Calendar PGO mode.
+static constexpr uint32_t PROTOCOL_VERSION = 7;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -34,7 +34,7 @@ static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
-// Optional staged HOST argument metadata for Direct MPI L4 -> L3.
+// Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
 inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
 inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
 inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
@@ -52,8 +52,9 @@ struct HostStagingRange {
 };
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false);
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false, bool allow_host_none = false
+);
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;
@@ -96,8 +97,13 @@ enum class ControlName : uint32_t {
     FLUSH_DIAGNOSTICS = 33,
     ALLOC_L2_DEVICE_BUFFER = 34,
     COMMITTED_DEVICE_MEMORY = 35,
+    ALLOC_SHARED_L2_DEVICE_BUFFER = 36,
+    LEASE_L2_DEVICE_BUFFER = 37,
     MPI_SUB_CONTROL = 38,
+    RETIRE_L3_DEVICE_EXPORT = 39,
 };
+
+constexpr int32_t DEVICE_LEASE_RETRY = 3;
 
 enum class ReadyState : uint32_t {
     NOT_READY = 0,

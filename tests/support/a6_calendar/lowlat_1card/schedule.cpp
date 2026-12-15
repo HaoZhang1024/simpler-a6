@@ -28,12 +28,7 @@ static_assert(sizeof(Row) == 19 * sizeof(int32_t));
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return OrchestrationConfig{.expected_arg_count = 7};
-}
-
-// Selected per invocation so all arms share the same compiled callable.
-extern "C" __attribute__((visibility("default"))) uint32_t a6_calendar_mix_handoff_policy(const ChipTaskArgs &args) {
-    return args.scalar<uint32_t>(3);
+    return OrchestrationConfig{.expected_arg_count = 6};
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {

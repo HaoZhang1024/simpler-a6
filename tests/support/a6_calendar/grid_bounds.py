@@ -158,7 +158,7 @@ def _allocation_targets(path, case, raw):
     source_allocations, source_submissions = _frozen_replay_operations(case["case"])
     if source_submissions != set(case["source"]["task_ids"]):
         raise ValueError("Prepared SUBMIT/DUMMY IDs differ from the pinned replay operations")
-    lines = (path.parent / "source-task-map.txt").read_text(encoding="utf-8").splitlines()
+    lines = (path.parents[2] / "source-task-map.txt").read_text(encoding="utf-8").splitlines()
     mapping = dict(tuple(map(int, line.split())) for line in lines)
     if (
         len(lines) != len(mapping)
@@ -243,7 +243,7 @@ def _check_observed_dependencies(problem):
 
 def read_problem(path, case):
     """Construct a checked task-completion model from an already verified L2 capture."""
-    deps = read_json(path.parent / "deps.json")
+    deps = read_json(path.parents[2] / "deps.json")
     try:
         stages, allowed, expected_edges = _source_plan(path, case)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -260,7 +260,7 @@ def read_problem(path, case):
         raise ValueError("The trace does not identify the expected A6 clock and worker capacities")
     members = {task: [] for task in sorted(tasks)}
     seen = set()
-    for worker, task, _, start, end, _, _, block, count in raw["aicore_tasks"]:
+    for worker, task, _, start, end, _, block, count in raw["aicore_tasks"]:
         ident = (task, block, worker)
         if (
             task not in stages

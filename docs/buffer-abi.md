@@ -210,9 +210,10 @@ Device readers use the staged address. This lets repeated small inputs reuse
 storage without creating an RTS capture stream and model for each bind.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
-INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires canonical
-row-major strides and zero `ChipTensor.start_offset`, including for OUT arguments:
-the binders allocate and copy `numel * element_size` bytes from `buffer.addr`,
+INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires
+contiguous storage and zero `ChipTensor.start_offset`, including for OUT arguments.
+Any positive stride on a size-one dimension describes the same packed bytes.
+The binders allocate and copy `numel * element_size` bytes from `buffer.addr`
 without packing strided views or rebasing an element offset. Unsupported HOST
 layouts return UNSUPPORTED in the same whole-call preflight. Overlapping HOST/H2D
 views are also rejected when either callable parameter may write: independent
@@ -239,9 +240,9 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-Remote protocol v6
-represents only legacy location defaults: its encoder rejects other per-call
-requests before emitting a payload instead of silently dropping them.
+Remote protocol v6 represents location defaults and carries transfer metadata
+for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
+L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
 byte 70 for the request. Local endpoints must use the same build, as for every
 existing layout change. ChipTensor remains a transitional materialized ABI carrier,
@@ -264,7 +265,13 @@ chip runtime, so neither an L3 builder nor an L2 caller has anything to put ther
 they live on `simpler::{hbg,tmr}::Tensor`, which `Runtime::set_orch_args` adopts
 each argument into. The same goes for `is_contiguous` and `extent_elem_cache`:
 derived from `shapes`/`strides`, and cached only where a hot path reads them per
-task.
+task. Contiguity follows PyTorch's rule for nonempty tensors: dimensions of
+size one do not constrain their stride. For example, shape `(64, 1)` with
+strides `(1, 64)` is contiguous and permits a zero-copy runtime reshape;
+strides `(2, 64)` still describe gapped storage. The boundary descriptor and
+runtime caches use the same rule. HBG graph images, TMR tensor copies, and
+TensorMap entries preserve the original strides and element extent. An explicit
+reshape computes row-major strides for the new shape.
 
 So a merged struct would carry ~70 B that the AICore never reads, in a type whose
 size is pinned at two cache lines precisely because the scheduler walks it per
@@ -371,6 +378,13 @@ internal wire callers. Both use the same geometry validator.
 negative step are unsupported, and a singleton dimension's stride is never
 normalized away. `byte_offset` is a **byte** offset and must be a multiple of the
 dtype size.
+
+HBG and TMR argument dumps preserve the original strides and record
+`is_contiguous` as a required JSON boolean for each tensor. Core Swimlane reads
+both fields from the manifest. Its replay generator uses the TMR descriptor
+layout, where the flag is at byte 42. The HBG descriptor has the flag at byte 39.
+The HBG tests cover the exported metadata and payload, and the TMR tests also
+check the generated replay descriptor arguments.
 
 ## Submitting a task
 
@@ -659,3 +673,38 @@ failed calls. The source context token is also invalidated after these errors.
 Such registrations remain unusable for close/reuse; discarding
 a handle or resetting the device is not reported as proof by this API. Worker
 close drains unawaited successful runs, but may also reset the device it owns.
+
+### Native storage owners
+
+`Worker.register_device_storage` adds a native lifetime to a direct L2 source
+on borrowed A2/A3 onboard contexts. Build the adapter against the same
+`src/common/worker/native_storage.h` as the extension. Supply a named
+`simpler.NativeStorage` capsule pointing to an immutable `SimplerNativeStorage`.
+The producer holds one live reference while the capsule exists. It guarantees
+the actual allocation, stable address, callback code lifetime and a unique
+context generation matching `Worker.init`. The Worker checks the process,
+device, generation, exact base and full byte count. Derive views from the
+returned Buffer; do not register an interior pointer or resize the backing.
+
+Registration retains an independent native reference. Rejected adoption drops
+that reference. Retain and release are infallible, thread-safe native operations;
+they must not call Python, take the GIL or reenter the allocator. The allocator
+counts the registered capacity in committed bytes. Full native borrow coverage
+of both runs is necessary but does not guarantee joined launch.
+
+Close the source in the current borrowed context after its last run retires,
+before closing the Worker. A busy release leaves the same registration available
+for retry. Successful release drops the Worker's reference. If it is the last
+reference, the producer's release callback may free the allocation. Retain a
+separate owner reference if the allocation must survive close.
+Each registration has a native receipt independent of its address. An interrupted
+registration rolls back by identity even if the source lock or operation lease
+exits before the caller receives the Buffer. If rollback is busy, the Worker holds
+the range without admitting uses and retries cleanup on overlapping registration.
+Release revokes submission before calling the allocator. Only a confirmed busy
+or context refusal restores use. After interruption, retry `close()` on the same
+handle: a completed release never frees the address again. An unconfirmed release
+blocks use and reuse until the native release callback confirms cleanup.
+Normal Worker teardown drains outstanding runs and sweeps remaining owners.
+Fatal device abandonment is not a release receipt; it can strand references
+rather than invoke callbacks on an unsafe device.

@@ -504,6 +504,17 @@ def _clone(target: Path, commit: str, verbose: bool) -> bool:
         return False
 
 
+def prepared_pto_isa_root() -> str:
+    """Validate the managed checkout without taking the preparation lock or fetching sources."""
+    clone_path = get_pto_isa_clone_path()
+    if not _is_cloned(clone_path) or not _is_pristine_at_commit(clone_path, read_pto_isa_pin(), verbose=False):
+        raise OSError(
+            f"Expected a clean PTO-ISA checkout at {clone_path} matching {PTO_ISA_PIN_FILE}. "
+            "Run python -m simpler_setup.tools.scene_test_compile before allocating devices."
+        )
+    return str(clone_path.resolve())
+
+
 def ensure_pto_isa_root(verbose: bool = False) -> str:
     """Resolve the pinned managed PTO-ISA checkout. Return absolute path."""
     pin_path = PROJECT_ROOT / PTO_ISA_PIN_FILE

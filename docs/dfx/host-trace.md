@@ -153,6 +153,18 @@ One line per span, emitted on scope exit
 | `ts` `dur` | start + duration in ns. Maps 1:1 onto a Chrome-trace `"X"` event. For host spans `ts` is `CLOCK_MONOTONIC` (`steady_clock`), same-host cross-process comparable. For `clk=dev` device spans (see below) `ts` is instead a **device-clock** start offset on a per-invocation origin — comparable to the other device spans (so the orch∪sched window is recoverable), not the host clock, and **not comparable between invocations**; for that, see [Comparing device spans across runs](#comparing-device-spans-across-runs). |
 | `k=v ...` | optional per-span attributes (e.g. `ntensor=4`); a parser that doesn't recognize one ignores it. |
 
+Program Chip Swimlane saves the root `chip.run` span's `(pid, inv)` in
+`metadata.collection.host_invocation` when Host timing is enabled. This pair
+identifies the call even if a successor launches before the prior call's
+diagnostics reach disk. A Kernel replay has no new Host call. Each execution
+has its own `metadata.collection.execution_end.sequence` within the device
+execution service.
+
+A `chip.run.joined_launch` span belongs to the successor. Its `p_inv`
+attribute names the predecessor in the same process. Join the two roots by
+`(pid, p_inv)` and `(pid, inv)` respectively. A fresh prepare attempt has a
+new invocation even if the scheduler retries the same lease.
+
 `chip.run.runner_run.device_boundaries` is a Host-clock point carrying device
 counter readings in its attributes. New logs tag it `clk=host`; the parser also
 recognizes old logs that tagged this point `clk=dev` so its absolute Host `ts`
@@ -370,7 +382,7 @@ What the namespace guarantees, in both directions:
 | Guarantee | What holds |
 | --------- | ---------- |
 | **Visible in** | `--swimlane`, on the emitting pid/tid. This is the only view that renders external spans. |
-| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. `inv` is our native run epoch and no public surface exposes it, so admitting external spans would collapse every one of them into a single forged invocation. |
+| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
 | **Cannot affect** | lane naming, lane splitting, or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
 | **Process label** | a process that emitted only external spans is labelled `external producer <name> (pid=N)`, with no `simpler` prefix. A producer emitting into one of our processes — the common case for a caller of the public API — leaves that process labelled as ours. |
 
@@ -667,18 +679,20 @@ finalize, the point a successor's launch becomes admissible, and no other span
 marks that boundary. `node.post_fence_retirement` covers the L3 orchestrator's
 `release_run` tail for the same reason.
 
-The identity is `run_id / dispatch_id / run_epoch / slot_id / generation`. Each
-field means one thing: `run_id` and `dispatch_id` are zero on the direct-chip
-lane, which allocates neither, and `run_epoch` is a per-process monotonic counter
-that is always set — so it is what orders runs when the other two are absent.
-`NativeDispatchIdentity.sequence` makes that choice in the parser, where it is
-visible, rather than in the record.
+The root carries `run_id`, `dispatch_id`, `slot_id`, `generation` and the
+runner address `ctx`. The overlap check groups a worker's runs by `(pid, ctx)`.
+Scheduled runs use `dispatch_id` for FIFO order. Direct submission assigns a
+generation across slots under the lane mutex and emits a `chip.direct_submit`
+point with `ctx`, `slot_id` and `generation` before prepare. This point has
+`inv=0`. A caller-supplied slot generation alone cannot establish submission
+order. The check rejects missing or ambiguous direct submission evidence and
+mixed sources of order within a worker.
 
 ```bash
 python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
-Per adjacent run on one child process, the command requires `bind(N+1)` to
+For adjacent runs on one worker, the command requires `bind(N+1)` to
 **overlap** `runner_run(N)` — the intervals intersect — and `runner_run(N+1)` not
 to start before `claim_release(N)`. It exits nonzero on a missing identity, a
 missing span, or an ordering violation.

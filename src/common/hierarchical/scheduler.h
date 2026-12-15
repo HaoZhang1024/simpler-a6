@@ -97,6 +97,7 @@ public:
     struct Config {
         Ring *ring;  // owns slot state storage; Scheduler reads via ring->slot_state(id)
         ReadyQueue *ready_sub_queue;
+        DirectedSubReadyQueues *targeted_sub_queues{nullptr};
         NextLevelReadyQueues *ready_next_level_queues;
         WorkerManager *manager;  // not owned — Scheduler calls manager for dispatch
         std::shared_ptr<SchedulerTransportProgress> transport_progress;
@@ -219,7 +220,9 @@ private:
 
     void try_consume(TaskSlot slot);
     void dispatch_ready(bool scan_preparable);
-    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared);
+    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare = false);
+    bool use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const;
+    void release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result);
     void dispatch_preparable_next_level_singles();
     void stage_preparable_run(RunId run_id);
     NextLevelGroupDispatchResult dispatch_next_level_group(const std::optional<RunId> &run_snapshot);
@@ -228,6 +231,7 @@ private:
         bool verify_group_barrier
     );
     void dispatch_sub_ready(const std::optional<RunId> &run_snapshot);
+    void dispatch_targeted_sub_ready(const std::optional<RunId> &run_snapshot);
     void update_reservation_stall(const NextLevelGroupDispatchResult &dispatch_result);
     std::optional<std::chrono::steady_clock::time_point> reservation_stall_deadline() const;
 };

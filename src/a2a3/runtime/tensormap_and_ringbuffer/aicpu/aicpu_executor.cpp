@@ -623,8 +623,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             const bool launch_entry = entry_view.source == static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
             const bool args_admitted = launch_entry ?
                                            simpler::tmr::admit_launch_entry(
-                                               *runtime, entry_view, entry.entry_identity,
-                                               get_platform_run_result_epoch(), &launch_entry_storage_
+                                               *runtime, entry_view, entry.entry_identity, &launch_entry_storage_
                                            ) :
                                            entry_view.source == static_cast<uint32_t>(EntryArgsSource::Descriptor) &&
                                                runtime->get_entry_args_source() == EntryArgsSource::Descriptor;
@@ -1170,11 +1169,18 @@ void AicpuExecutor::reset_entry_state() {
 
 void AicpuExecutor::deinit(Runtime *runtime) {
     // Onboard's aligned control prefix is local, not a GM Runtime allocation.
-    // The resident descriptor remains the simulator contract. Shared worker
-    // state still needs the original cache maintenance on every completion.
+    // The resident descriptor remains the simulator contract.
     const auto view = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
     if (view.runtime_descriptor_bytes == 0) cache_invalidate_range(runtime, sizeof(runtime->dev));
-    cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
+    // Before resetting the retirement state, maintain any lines not covered by
+    // the retiring threads. An incomplete or failed retirement proves no prefix.
+    if (view.runtime_descriptor_bytes == 0 || !sched_ctx_.active_workers_clean_invalidated()) {
+        cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
+    } else if (const int32_t active = sched_ctx_.cores_total_num(); active < RUNTIME_MAX_WORKER) {
+        // Reports and gates occupy separate arrays, each with an unused suffix.
+        const void *unused[] = {runtime->get_workers() + active, runtime->get_teardown_gates() + active};
+        cache_invalidate_ranges(unused, 2, (RUNTIME_MAX_WORKER - active) * sizeof(Handshake));
+    }
 
     sched_ctx_.deinit();
 

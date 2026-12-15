@@ -80,18 +80,14 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
 }
 
 void SchedulerContext::poll_peer_cancellation(int32_t thread_idx, SharedMemoryHeader *header) {
-    const uint64_t result_base = get_platform_run_result_base();
-    const uint64_t epoch = get_platform_run_result_epoch();
-    if (result_base != 0 && epoch != 0) {
-        auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(result_base);
-        cache_invalidate_range(&storage->peer_cancel_epoch, sizeof(storage->peer_cancel_epoch));
-        if (__atomic_load_n(&storage->peer_cancel_epoch, __ATOMIC_ACQUIRE) == epoch) {
-            latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_PEER_RUN_FAILED);
-            const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
-            int32_t expected = SIMPLER_ERROR_NONE;
-            header->orch_error_code.compare_exchange_strong(expected, prior, std::memory_order_acq_rel);
-        }
-    }
+    const auto *flag = aicpu_peer_cancel_flag();
+    if (flag == nullptr) return;
+    cache_invalidate_range(flag, sizeof(*flag));
+    if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) == 0) return;
+    latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_PEER_RUN_FAILED);
+    const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
+    int32_t expected = SIMPLER_ERROR_NONE;
+    header->orch_error_code.compare_exchange_strong(expected, prior, std::memory_order_acq_rel);
 }
 
 LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime) {
@@ -795,10 +791,7 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
         const uint64_t reg_addr = core_exec_states_[core_id].reg_addr;
         if (reg_addr == 0) continue;
         claimed_ids[count] = core_id;
-        targets[count] = {
-            reg_addr, &runtime->get_teardown_gates()[core_id], &runtime->get_workers()[core_id].retired_epoch,
-            get_platform_run_result_epoch()
-        };
+        targets[count] = {reg_addr, &runtime->get_teardown_gates()[core_id], &runtime->get_workers()[core_id].exit_ack};
         ++count;
     }
     if (count == 0) return 0;
@@ -810,17 +803,27 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
     // metadata before a unique retirement claimant can enter this helper.
     const uint64_t deadline = platform_aicore_exit_deadline();
     const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
-    const void *reports[PLATFORM_MAX_CORES];
-    size_t report_count = 0;
+    static_assert(sizeof(Handshake) == sizeof(AicoreTeardownControl));
+    static_assert(
+        sizeof(RuntimeSharedState) == RUNTIME_MAX_WORKER * (sizeof(Handshake) + sizeof(AicoreTeardownControl))
+    );
+    const void *lines[PLATFORM_MAX_CORES * 2];
+    size_t line_count = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!released[i]) continue;
-        Handshake *report = &runtime->get_workers()[claimed_ids[i]];
+        const int32_t core_id = claimed_ids[i];
+        Handshake *report = &runtime->get_workers()[core_id];
         aicore_invalidate_retired_report(report);
-        reports[report_count++] = report;
+        lines[line_count++] = report;
+        lines[line_count++] = &runtime->get_teardown_gates()[core_id];
     }
-    if (report_count != 0) {
-        // The cancellation drain relies on RELEASED only after cache writeback completes.
-        cache_flush_ranges(reports, report_count, sizeof(Handshake));
+    if (line_count != 0) {
+        // Clean-invalidate each released worker's Handshake and teardown-gate
+        // lines before publishing RELEASED: writes back the cleared report and
+        // drops both dirty/stale AICPU lines so neither cancellation drain,
+        // deinit(), nor shared-state buffer reallocation sees stale bytes. Its
+        // dsb sy + isb and the release stores below order everything here.
+        cache_invalidate_ranges(lines, line_count, sizeof(Handshake));
 
         // Only the claimant sets RELEASED, with both claim bits already set.
         // If a non-claimant can set another state bit, use fetch_or to preserve it.
@@ -831,7 +834,6 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
             __atomic_store_n(&retirement_state_[claimed_ids[i]], kReleasedState, __ATOMIC_RELEASE);
         }
     }
-    wmb();
     if (rc != 0) {
         int32_t expected = 0;
         retirement_error_.compare_exchange_strong(expected, rc, std::memory_order_acq_rel);
@@ -860,7 +862,6 @@ int32_t SchedulerContext::retire_all_cores(Runtime *runtime) {
 
 void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result) {
     result = {};
-    result.run_epoch = get_platform_run_result_epoch();
     result.core = -1;
     result.expected_cores = cores_total_num_;
     result.core_error = retirement_error();
@@ -1021,10 +1022,6 @@ void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup
 // =============================================================================
 void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
     Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
-    // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
-    // native program launch, so only a report stamped with it is this run's;
-    // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
-    const uint64_t report_epoch = get_platform_run_result_epoch();
     const int32_t total = cores_total_num_;
     const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(tidx) * total) / nthreads);
     const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(tidx + 1) * total) / nthreads);
@@ -1078,7 +1075,7 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
         for (int32_t i = lo; i < hi; i++) {
             if (core_serviced[i]) continue;
             Handshake *hank = &all_handshakes[i];
-            if (!aicore_report_accepted(hank, report_epoch)) {
+            if (!aicore_report_accepted(hank)) {
                 SPIN_WAIT_HINT();
                 continue;
             }
@@ -1159,10 +1156,6 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // set instead of a contiguous slice.
 void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads) {
     Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
-    // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
-    // native program launch, so only a report stamped with it is this run's;
-    // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
-    const uint64_t report_epoch = get_platform_run_result_epoch();
     const int32_t aic_n = cores_total_num_ / PLATFORM_CORES_PER_BLOCKDIM;
 
     int32_t owned[RUNTIME_MAX_WORKER];
@@ -1196,7 +1189,7 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
             int32_t i = owned[k];
             if (core_serviced[i]) continue;
             Handshake *hank = &all_handshakes[i];
-            if (!aicore_report_accepted(hank, report_epoch)) {
+            if (!aicore_report_accepted(hank)) {
                 SPIN_WAIT_HINT();
                 continue;
             }

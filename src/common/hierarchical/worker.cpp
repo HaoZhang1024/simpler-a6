@@ -160,18 +160,22 @@ Worker::~Worker() {
     if (initialized_) close();
 }
 
-void Worker::add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
+void Worker::add_worker(
+    WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_cohort_prepare
+) {
     if (initialized_) throw std::runtime_error("Worker: add_worker after init");
     if (type == WorkerType::NEXT_LEVEL) {
-        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets);
+        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare);
     } else manager_.add_sub(mailbox, mailbox_bytes, child_pid);
 }
 
 void Worker::add_next_level_worker(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_cohort_prepare
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_next_level_worker after init");
-    manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets);
+    manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare);
 }
 
 void Worker::add_remote_l3_socket(
@@ -211,7 +215,7 @@ void Worker::add_mpi_group_mailbox(
 void Worker::add_remote_l3_mpi(
     int32_t worker_id, uint64_t session_id, const std::string &transport_name,
     const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-    int32_t remote_worker_level, bool stage_l3_host_buffers
+    int32_t remote_worker_level, bool stage_l3_host_buffers, bool stage_l2_host_none
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_remote_l3_mpi after init");
     const bool subworker = remote_worker_level == 0;
@@ -226,7 +230,7 @@ void Worker::add_remote_l3_mpi(
         std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s, deferred_progress);
     transport->expect_hello_ready(remote_worker_level == 2, stage_l3_host_buffers);
     auto endpoint = std::make_unique<RemoteL3Endpoint>(
-        worker_id, session_id, transport_name, std::move(transport), kind, stage_l3_host_buffers
+        worker_id, session_id, transport_name, std::move(transport), kind, stage_l3_host_buffers, stage_l2_host_none
     );
     if (subworker) {
         manager_.add_sub_endpoint(std::move(endpoint));
@@ -276,14 +280,17 @@ void Worker::init() {
     );
     ready_next_level_queues_.reset(manager_.next_level_worker_ids());
     orchestrator_.init(
-        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_, [this] {
+        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_,
+        [this] {
             scheduler_.notify_ready();
-        }
+        },
+        &targeted_sub_queues_
     );
 
     Scheduler::Config cfg;
     cfg.ring = &allocator_;
     cfg.ready_sub_queue = &ready_sub_queue_;
+    cfg.targeted_sub_queues = &targeted_sub_queues_;
     cfg.ready_next_level_queues = &ready_next_level_queues_;
     cfg.manager = &manager_;
     cfg.transport_progress = transport_progress_;

@@ -90,6 +90,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     RunPreparationRefused,
     RuntimeEnv,
     TaskArgs,
+    TaskCompletion,
     TaskHandle,
     TaskState,
     TensorArgType,
@@ -194,6 +195,7 @@ __all__ = [
     "TensorArgType",
     "TensorTransfer",
     "TaskArgs",
+    "TaskCompletion",
     "TaskHandle",
     "RemoteAddressSpace",
     "RemoteBufferHandle",
@@ -823,6 +825,7 @@ class _RemoteTaskArgsStorage:
 
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
+_TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
 _REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
 
@@ -913,6 +916,19 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
+    """Copy local argument descriptors or return None for unsupported bindings.
+
+    Keep buffers and resources named by scalars alive until the last replay
+    completes. A snapshot does not retain them. Never reuse orch.alloc() or
+    worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
+    """
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        if self in _REMOTE_TASK_ARGS_STORAGE:
+            return None
+        return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
+
+
 def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
     """Append a domain context scalar, resolved on the target chip at submission."""
     if not isinstance(domain, CommDomainHandle):
@@ -932,6 +948,7 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
 TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
+TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
 
 def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:
@@ -1190,6 +1207,7 @@ class CommDomainHandle:
         "requested_window_size",
         "memory_source",
         "_host_mappings",
+        "_fabric_windows",
         "_ccu_register_fn",
         "_ccu_registrations",
         "_ccu_registration_lock",
@@ -1227,6 +1245,7 @@ class CommDomainHandle:
         self.name = name
         self.memory_source = memory_source
         self._host_mappings = []
+        self._fabric_windows: tuple[tuple[bytes, int, int], ...] = ()
         self._ccu_register_fn = None
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()
@@ -1897,16 +1916,14 @@ class ChipWorker:
                 be published for a run that never launched or that later failed
                 on the device.
 
-                With args dump enabled this also moves that run's argument
-                *content*: its payload file and its manifest are finished in
-                the background, so the payload file may still be growing when a
-                reader opens it, and the manifest is what publication produces.
-                Each run owns an exclusive `args.e<epoch>.bin`, the manifest
-                names it through the `bin_file` field readers already use, and
-                nothing is deleted — a reused output prefix accumulates files. A
-                run that dies without an observed device fence is **not**
-                recovered on this path, which the default path does do; see
-                docs/dfx/args-dump.md.
+                Device collectors share `recording_N/execution_M/` under the
+                output prefix. Args Dump finishes writing the payload in the
+                background before publishing `args_dump/args_dump.json`.
+                Read the published manifest's `bin_file` field to locate the
+                optional `args.bin` in the same directory.
+                Reusing a prefix preserves earlier executions. A run that dies
+                without an observed device fence cannot be recovered on this
+                path. See docs/dfx/args-dump.md for the default path.
             dfx_session: The name this option shipped under, accepted as an
                 alias. Giving both spellings different values is an error.
             disable_pgo: Defaults to False. Set True to bypass online Calendar
@@ -2152,7 +2169,7 @@ class ChipWorker:
                     expected = 1
                     shapes, strides = tensor.shapes, tensor.strides
                     for dim in range(len(shapes) - 1, -1, -1):
-                        if strides[dim] != expected:
+                        if shapes[dim] != 1 and strides[dim] != expected:
                             raise ValueError(f"ChipWorker.run: argument {i} requires contiguous H2D storage")
                         expected *= shapes[dim]
                 registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
@@ -2221,9 +2238,9 @@ class ChipWorker:
     def _prepare_native_run_with_pipeline_lease(self, callable_id, args, slot_id, generation, config=None, **kwargs):
         """Prepare one native run without crossing its device launch fence.
 
-        The lease generation is validated during admission. The returned
-        token's unique prepare epoch is authoritative for subsequent
-        launch/poll/wait/finalize calls on this ChipWorker.
+        Admission validates the lease generation. Pass the returned handle
+        to launch, poll, wait and finalize on this ChipWorker. Its read-only
+        identity remains available for diagnostics after finalization.
         Keep every tensor backing buffer referenced by ``args`` alive until
         finalize returns.
         """
@@ -2381,10 +2398,13 @@ class ChipWorker:
     def runtime_slot_count(self):
         return self._impl.runtime_slot_count
 
-    @property
-    def runtime_buffer_addrs(self):
-        """Address of each opaque host native-run storage buffer, in slot order."""
-        return list(self._impl.runtime_buffer_addrs)
+    def runtime_buffer_addr(self, run):
+        """Return this native run's host storage address, or zero when unavailable.
+
+        The diagnostic snapshot does not retain the storage. Keep the run
+        alive and exclude finalization while using the address.
+        """
+        return int(self._impl.runtime_buffer_addr(run))
 
     def arena_bank_gm_heap_base(self, bank_id):
         """Committed GM heap base of one arena bank, or 0 when uncommitted."""

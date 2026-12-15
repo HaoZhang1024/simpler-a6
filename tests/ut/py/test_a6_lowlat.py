@@ -19,45 +19,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support/a6_calendar"))
 try:
     import lowlat
-    import lowlat_compare
 finally:
     sys.path.pop(0)
 
 
 class LowlatTest(unittest.TestCase):
-    def test_handoff_arms_use_the_same_workload_and_check_each_route(self):
-        rows, edges, links = lowlat.schedule()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name, mode in lowlat.ARMS.items():
-                folder = root / name
-                folder.mkdir()
-                lowlat.write_inputs(folder, rows, 1, False, mode)
-                self.assertIn(f"VALUE {mode}\nVALIDATE_ZERO", (folder / "rank0.txt").read_text())
-                for file in ("schedule.bin", "run0/window.bin", "run0/1.bin", "run0/2.bin"):
-                    self.assertEqual((folder / file).read_bytes(), (root / "B" / file).read_bytes())
-        raw = capture(rows)
-        events = raw["calendar_task_events"]["records"]
-        for name, counts in [("B", (0, 43, 0)), ("C", (39, 0, 4)), ("D", (39, 4, 0))]:
-            set_routes(events, name, links)
-            result = lowlat.audit(raw, edges)
-            report = lowlat_compare.check_routes(name, raw, result)
-            self.assertEqual(tuple(report["counts"]), counts)
-            self.assertEqual(report["mean_us"], 0.75)
-        events[-1]["threshold"] += 1
-        with self.assertRaisesRegex(ValueError, "threshold"):
-            lowlat_compare.check_routes("D", raw, lowlat.audit(raw, edges))
-        events.pop()
-        with self.assertRaisesRegex(ValueError, "missing"):
-            lowlat_compare.check_routes("D", raw, lowlat.audit(raw, edges))
-        set_routes(events, "B", links)
-        with self.assertRaisesRegex(ValueError, "barrier"):
-            lowlat_compare.check_routes("C", raw, lowlat.audit(raw, edges))
-        set_routes(events, "C", links)
-        next(e for e in events if e.get("wait_source") == "hardware_barrier")["wait_source"] = "none"
-        with self.assertRaisesRegex(ValueError, "barrier"):
-            lowlat_compare.check_routes("C", raw, lowlat.audit(raw, edges))
-
     def test_field_summary_distinguishes_graph_and_projection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -69,6 +35,9 @@ class LowlatTest(unittest.TestCase):
                     pgo=False,
                     board={"device": 0, "soc": "Ascend960"},
                     revision="rev",
+                    package="package",
+                    warmup=lowlat.WARMUP[name],
+                    l0_us={"aicore_us": 500, "device_us": 700},
                     action=name,
                     rounds=rounds,
                     checks=[
@@ -87,7 +56,11 @@ class LowlatTest(unittest.TestCase):
                     data.update(
                         executions=30171,
                         dependencies=2233,
-                        projection_pairs=43,
+                        projection_pairs=129,
+                        kernel_window_us=600,
+                        projection_hscb_members=0,
+                        projection_members=2580,
+                        wait_sources={"none": 2580},
                         projection_hscb_pairs=0,
                         projection_first_start_mean_us=0.75,
                         projection_first_start_p50_us=0.7,
@@ -98,7 +71,7 @@ class LowlatTest(unittest.TestCase):
                     )
                 (folder / "feedback.json").write_text(json.dumps(data))
             result = lowlat.summary(root)
-            self.assertIn("0/43", result)
+            self.assertIn("0/129", result)
             self.assertIn("0.750 / 0.700 / 0.950", result)
             self.assertIn("87/88", result)
             data["board"]["device"] = 1
@@ -170,40 +143,6 @@ class LowlatTest(unittest.TestCase):
             lowlat.audit(raw, edges)
 
 
-def set_routes(events, name, links):
-    events[:] = [e for e in events if e["kind"] == "kernel_end"]
-    events.append(dict(kind="hscb_wait_satisfied", task_id=1, worker_id=0, run_epoch=1, group=0, threshold=1))
-    if name != "B":
-        events.extend(
-            dict(kind="handoff_wait_barrier", run_epoch=1, task_id=1, worker_id=w)
-            for w in range(108)
-            for _ in range(39)
-        )
-    receivers = {b: i for i, (_, b) in enumerate(links, 1)}
-    rest = [1, 2, 21, 40]
-    for e in list(events):
-        i = receivers.get(e["task_id"])
-        if not i:
-            continue
-        if name != "B" and i not in rest:
-            e["wait_source"] = "hardware_barrier"
-        elif name != "C":
-            e["wait_source"] = "direct_cnt_notify"
-            events.append(
-                dict(
-                    kind="hscb_wait_satisfied",
-                    task_id=e["task_id"],
-                    worker_id=e["worker_id"],
-                    block_index=e["block_index"],
-                    run_epoch=1,
-                    group=0,
-                    threshold=32 * (i if name == "B" else rest.index(i) + 1),
-                )
-            )
-        else:
-            e["wait_source"] = "periodic_counter"
-
-
 def capture(rows):
     members, events = [], []
     for task, row in enumerate(rows):
@@ -212,13 +151,12 @@ def capture(rows):
                 worker = block % 54 + (54 if row.kind == 1 or lane else 0)
                 start = (task + 1) * 1000 + lane
                 end = start + 249
-                members.append([worker, task, 0, start, end, end, 1, block, row.blocks])
+                members.append([worker, task, 0, start, end, end, block, row.blocks])
                 events.append(
                     dict(
                         kind="kernel_end",
                         task_id=task,
                         worker_id=worker,
-                        run_epoch=1,
                         block_index=block,
                         block_count=row.blocks,
                         kernel_start_cycles=start,
@@ -227,7 +165,7 @@ def capture(rows):
                         wait_source="none",
                     )
                 )
-    events.append(dict(kind="hscb_wait_satisfied", task_id=22, worker_id=0, run_epoch=1, group=0, threshold=32))
+    events.append(dict(kind="hscb_wait_satisfied", task_id=22, worker_id=0, block_index=0, group=0, threshold=32))
     return {
         "chip_swimlane_level": 2,
         "metadata": dict(

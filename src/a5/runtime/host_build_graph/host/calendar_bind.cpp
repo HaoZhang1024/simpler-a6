@@ -106,10 +106,6 @@ bool bind_range_calendar(
     const std::vector<bool> &completes_on_return
 ) {
     auto header = image.load<CalendarRangeHeader>(0);
-    if (image.requires_synchronous_calls &&
-        (completes_on_return.size() != layout.task_count ||
-         std::find(completes_on_return.begin(), completes_on_return.end(), false) != completes_on_return.end()))
-        return false;
     if (image.completion.tasks.size() != layout.task_count || notifications.size() != header.notify_slots_count)
         return false;
     if (image.completion.slot_count > notifications.size() ||
@@ -121,7 +117,7 @@ bool bind_range_calendar(
         if (calendar_counter_add_command(notifications[i]) == 0) return false;
         image.store(header.notify_slots_offset + static_cast<uint32_t>(i * sizeof(uint64_t)), notifications[i]);
     }
-    if (header.boundary_count != 0) {
+    if (header.boundary_count != 0 || header.graph_order_offset != 0) {
         if (notifications.empty() || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
             return false;
         header.progress_notify = notifications.back();
@@ -132,9 +128,6 @@ bool bind_range_calendar(
     if constexpr (CALENDAR_USE_HSCB) {
         if (image.hscb_executable.size() != layout.task_count) return false;
         hscb_groups = calendar_hscb_groups(image, completes_on_return, control->hscb_group_count);
-        if (image.dedicated_mix_slot != UINT32_MAX &&
-            (image.dedicated_mix_slot >= hscb_groups.size() || !hscb_groups[image.dedicated_mix_slot]))
-            return false;
     }
     auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
     for (size_t task_id = 0; task_id < image.completion.tasks.size(); ++task_id) {

@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for CallConfig and ChipWorker state machine."""
 
+import contextlib
 import ctypes
 import json
 import logging
@@ -268,7 +269,9 @@ def kernel_symbol_runtime(tmp_path_factory):
         sentinels = source.with_suffix(".sentinels.cpp")
         library = source.with_suffix(".so")
         size = (
-            "0" if early_failure == "size" else ("sizeof(NativeRunDescriptor) + 24" if progress else "sizeof(uint64_t)")
+            "kNativeRunPrepareReleaseBytes - 1"
+            if early_failure == "size"
+            else ("sizeof(NativeRunDescriptor) + 24" if progress else "kNativeRunPrepareReleaseBytes")
         )
         alignment = "3 * alignof(uint64_t)" if early_failure == "alignment" else "alignof(uint64_t)"
         releasable = (
@@ -276,6 +279,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         )
         source.write_text(
             '#include "runtime_c_api.h"\n'
+            '#include "native_run_storage_tag.h"\n'
             "#include <cstdlib>\n"
             "#include <cstdio>\n"
             "#include <memory>\n"
@@ -663,7 +667,57 @@ def kernel_symbol_runtime(tmp_path_factory):
                     """)
                 )
 
-        if shared_storage:
+        if shared_storage and borrowed:
+            with source.open("a", encoding="utf-8") as output:
+                output.write(
+                    textwrap.dedent("""
+                    #include "native_storage.h"
+                    #include <csignal>
+                    #include <unistd.h>
+                    static int references, refusal, interrupt_at;
+                    extern "C" void test_interrupt(int point) { interrupt_at = point; }
+                    static void interrupt_once(int point) {
+                        if (interrupt_at == point) {
+                            interrupt_at = 0;
+                            std::raise(SIGINT);
+                        }
+                    }
+                    static void *owner;
+                    static CallerStorageReleaseFn drop;
+                    static void *address;
+                    extern "C" int test_references() { return references; }
+                    extern "C" void test_refuse(int value) { refusal = value; }
+                    extern "C" void *test_storage(int generation, int device) {
+                        static SimplerNativeStorage storage;
+                        storage = {0x8000, 64, static_cast<uint64_t>(getpid()),
+                                   static_cast<uint64_t>(generation), device, &references,
+                                   [](void *p) noexcept { ++*static_cast<int *>(p); },
+                                   [](void *p) noexcept { --*static_cast<int *>(p); }};
+                        return &storage;
+                    }
+                    int device_adopt_caller_buffer_ctx(DeviceContextHandle, void *base, size_t logical,
+                            size_t physical, CallerStorageReleaseFn release, void *value) {
+                        if (refusal || owner || logical != 64 || physical != 64 ||
+                            base != reinterpret_cast<void *>(0x8000)) return -79;
+                        address = base; drop = release; owner = value;
+                        interrupt_once(1);
+                        if (interrupt_at == 3) {
+                            refusal = 1;
+                            interrupt_once(3);
+                        }
+                        return 0;
+                    }
+                    int device_free_caller_buffer_ctx(DeviceContextHandle, void *base) {
+                        if (refusal == 2) return -79;
+                        if (refusal || !owner || base != address) return PTO_RUNTIME_ERR_INVALID_STATE;
+                        int status = drop(owner, base);
+                        if (status == 0) owner = nullptr;
+                        interrupt_once(2);
+                        return status;
+                    }
+                """)
+                )
+        elif shared_storage:
             with source.open("a", encoding="utf-8") as output:
                 output.write(
                     "int device_adopt_caller_buffer_ctx(DeviceContextHandle, void *, size_t, size_t, "
@@ -711,6 +765,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                 f'std::fprintf(stderr, "unexpected runtime leaf: {symbol}\\n"); std::abort(); }}\n'
                 for symbol in (*unused_symbols, *_KERNEL_LIFECYCLE_SYMBOLS)
                 if symbol not in missing
+                and not (shared_storage and borrowed and symbol == "device_free_caller_buffer_ctx")
                 and not (comm_admission and symbol in comm_symbols)
                 and not (memory and symbol in memory_symbols)
                 and not (progress and symbol in progress_symbols)
@@ -745,6 +800,47 @@ def kernel_symbol_runtime(tmp_path_factory):
         return library
 
     return build
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses LD_PRELOAD to interpose C++ allocations")
+def test_leased_submit_translates_unadmitted_allocation_failure(tmp_path, kernel_symbol_runtime):
+    source = Path(__file__).resolve().parents[1] / "cpp/support/chip_run_allocation_fault.cpp"
+    library = tmp_path / "libchip_run_allocation_fault.so"
+    subprocess.run(["c++", "-std=c++17", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    program = """
+import ctypes, os, sys
+import _task_interface as native
+
+arm = ctypes.CDLL(sys.argv[1]).fail_chip_run_allocation_after
+arm.argtypes = [ctypes.c_int]
+arm.restype = None
+worker = native._ChipWorker()
+worker.init(sys.argv[2], os.devnull, os.devnull, "", 0)
+args, config = native.ChipStorageTaskArgs(), native.CallConfig()
+submit = worker._submit_chip_run_materialized
+try:
+    for fail_after in (0, 1):
+        arm(fail_after)
+        try:
+            submit(0, args, config, 0, 2, 17, 41, 0, 1, False)
+        except MemoryError as exc:
+            assert type(exc) is native._UnadmittedAllocationError, type(exc)
+        else:
+            raise AssertionError("leased submission unexpectedly succeeded")
+finally:
+    arm(-1)
+    worker.finalize()
+"""
+    preload = os.pathsep.join(filter(None, (str(library), os.environ.get("LD_PRELOAD"))))
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(library), str(kernel_symbol_runtime())],
+        env=dict(os.environ, LD_PRELOAD=preload),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.fixture(params=[1, 2], ids=["serial-grant1", "staged-grant2"])
@@ -1444,9 +1540,7 @@ class TestWorkerNativeChip:
                 f"facts={facts}"
             )
             assert "507018" in outcomes["second"]
-            original_identity = re.search(
-                r"\(run_id=1 slot=0 generation=1 dispatch_id=1 run_epoch=[1-9]\d*\)", outcomes["first"]
-            )
+            original_identity = re.search(r"\(run_id=1 slot=0 generation=1 dispatch_id=1\)", outcomes["first"])
             assert original_identity is not None
             assert original_identity.group() in outcomes["second"]
         finally:
@@ -2011,6 +2105,38 @@ class TestWorkerNativeChip:
             assert not captured[0].initialized
             assert captured[0]._execution_environment is None
 
+    @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+    @pytest.mark.parametrize(
+        ("platform", "generation", "grant", "expected_depth"),
+        [
+            ("a2a3", 77, 2, 2),
+            ("a2a3", 77, 1, 1),
+            ("a2a3", None, 2, 1),
+            ("a5", 77, 2, 1),
+        ],
+    )
+    def test_direct_worker_launch_depth(
+        self, monkeypatch, kernel_symbol_runtime, runtime, platform, generation, grant, expected_depth
+    ):
+        import simpler.worker as worker_module  # noqa: PLC0415
+
+        from simpler_setup import runtime_builder  # noqa: PLC0415
+
+        host = kernel_symbol_runtime(borrowed=True, memory=True, progress=grant == 2)
+        bins = SimpleNamespace(host_path=host, aicpu_path=os.devnull, aicore_path=os.devnull)
+        monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
+        monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
+        worker = Worker(level=2, device_id=0, platform=platform, runtime=runtime)
+        try:
+            worker.init(borrowed_context_generation=generation)
+            native = worker._chip_worker
+            assert native is not None
+            assert native.pipeline_depth == grant
+            assert native.launch_depth == expected_depth
+            assert native.supports_joined_native_launch == (expected_depth > 1)
+        finally:
+            worker.close()
+
     def test_direct_worker_owns_native_chip_without_public_wrapper(self, monkeypatch, kernel_symbol_runtime):
         import simpler.worker as worker_module  # noqa: PLC0415
 
@@ -2121,7 +2247,10 @@ class TestPublicWorkerBorrowed:
             options = {"finalize_failures": options}
         budget = options.get("budget", 0)
         runtime = kernel_symbol_runtime(
-            borrowed=True, finalize_failures=options.get("finalize_failures", 0), workspace=bool(budget)
+            borrowed=True,
+            finalize_failures=options.get("finalize_failures", 0),
+            workspace=bool(budget),
+            shared_storage=options.get("storage", False),
         )
         observer = ctypes.CDLL(str(runtime))
         bins = SimpleNamespace(
@@ -2150,6 +2279,207 @@ class TestPublicWorkerBorrowed:
             observer.test_validation(0)
             observer.test_caller_validation(0)
             worker.close()
+
+    def test_invalid_native_storage_does_not_reserve_source(self, owner):
+        worker, _, _ = owner
+        with pytest.raises((TypeError, ValueError), match="capsule"):
+            worker.register_device_storage(object(), address=0x8000, nbytes=64)
+        Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location).close()
+
+    @pytest.fixture
+    def register_storage(self, owner):
+        worker, _, observer = owner
+        observer.test_storage.restype = ctypes.c_void_p
+        capsule = ctypes.pythonapi["PyCapsule_New"]
+        capsule.restype = ctypes.py_object
+        capsule.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+
+        def register(generation=77, device=0, size=64):
+            token = capsule(observer.test_storage(generation, device), b"simpler.NativeStorage", None)
+            return worker.register_device_storage(token, address=0x8000, nbytes=size)
+
+        return register
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_interrupted_adoption(self, owner, register_storage):
+        _, _, observer = owner
+        observer.test_interrupt(1)
+        with pytest.raises(KeyboardInterrupt):
+            register_storage()
+        assert observer.test_references() == 0
+        register_storage().close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    @pytest.mark.parametrize("boundary", ["unlock", "return"])
+    @pytest.mark.parametrize("busy", [False, True])
+    def test_native_storage_interrupted_wrap_delivery(self, owner, register_storage, boundary, busy):
+        worker, _, observer = owner
+        source = worker.device_location._source
+        wrap_code = source.wrap.__func__.__code__
+        fired = False
+
+        def interrupt(frame, event, value):
+            nonlocal fired
+            if fired or frame.f_code is not wrap_code or source._lock.locked():
+                return
+            if boundary == "unlock":
+                if event != "c_return" or value != source._lock.__exit__:
+                    return
+            elif event != "return" or value is None:
+                return
+            fired = True
+            if busy:
+                observer.test_refuse(1)
+            signal.raise_signal(signal.SIGINT)
+
+        previous = sys.getprofile()
+        handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            try:
+                with pytest.raises(KeyboardInterrupt) as failure:
+                    sys.setprofile(interrupt)
+                    register_storage()
+            finally:
+                sys.setprofile(previous)
+                signal.signal(signal.SIGINT, handler)
+                observer.test_refuse(0)
+            assert fired
+            assert worker._active_ops == 0 and not worker._lease_depth
+            assert observer.test_references() == int(busy)
+            if busy:
+                assert isinstance(failure.value.__cause__, RuntimeError)
+                (identity,) = source._records
+                assert not source.live(identity)
+            replacement = register_storage()
+            assert observer.test_references() == 1
+            replacement.close()
+            assert observer.test_references() == 0
+        finally:
+            for identity in tuple(source._records):
+                source.close(identity)
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    @pytest.mark.parametrize("busy", [False, True])
+    def test_native_storage_interrupted_lease_exit(self, owner, register_storage, monkeypatch, busy):
+        worker, _, observer = owner
+        lease = worker._operation_lease
+
+        @contextlib.contextmanager
+        def interrupted(api, **kwargs):
+            with lease(api, **kwargs):
+                yield
+            if api == "register_device_storage":
+                if busy:
+                    observer.test_refuse(1)
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_operation_lease", interrupted)
+            with pytest.raises(KeyboardInterrupt) as failure:
+                register_storage()
+        assert worker._active_ops == 0 and not worker._lease_depth
+        assert observer.test_references() == int(busy)
+        if busy:
+            assert isinstance(failure.value.__cause__, RuntimeError)
+            observer.test_refuse(0)
+        replacement = register_storage()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_interrupted_rollback_retries_on_registration(self, owner, register_storage):
+        worker, _, observer = owner
+        observer.test_interrupt(3)
+        with pytest.raises(KeyboardInterrupt) as failure:
+            register_storage()
+        assert isinstance(failure.value.__cause__, RuntimeError)
+        assert observer.test_references() == 1
+        with pytest.raises(ValueError, match="overlap"):
+            Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location)
+        observer.test_refuse(0)
+        replacement = register_storage()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_unconfirmed_release_blocks_reuse(self, owner, register_storage):
+        worker, _, observer = owner
+        source = register_storage()
+        observer.test_refuse(2)
+        with pytest.raises(RuntimeError, match="failed with code"):
+            source.close()
+        observer.test_refuse(0)
+        with pytest.raises(ValueError, match="released"):
+            source.to_descriptor()
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            source.close()
+        with pytest.raises(ValueError, match="overlap"):
+            register_storage()
+        assert observer.test_references() == 1
+        # Simulate the runtime's final sweep of the retained owner.
+        worker._chip_worker.free(0x8000)
+        source.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_interrupted_release(self, owner, register_storage):
+        worker, handle, observer = owner
+        source = register_storage()
+        args = TaskArgs()
+        args.add_tensor(Tensor(source, shapes=(4,), dtype=DataType.FLOAT32))
+        observer.test_interrupt(2)
+        with pytest.raises(KeyboardInterrupt):
+            source.close()
+        assert observer.test_references() == 0
+        with pytest.raises(ValueError, match="released"):
+            source.to_descriptor()
+        with pytest.raises(ValueError, match="released"):
+            worker.prepare_submission(handle, args, caller_stream=0x1234)
+        replacement = register_storage()
+        source.close()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
+
+    @pytest.mark.parametrize("owner", [{"storage": True}], indirect=True)
+    def test_native_storage_lifetime(self, owner, register_storage):
+        worker, _, observer = owner
+        register = register_storage
+        for invalid in ({"generation": 76}, {"device": 1}, {"size": 32}):
+            with pytest.raises(ValueError, match="storage"):
+                register(**invalid)
+        observer.test_refuse(1)
+        with pytest.raises(RuntimeError, match="adoption"):
+            register()
+        assert observer.test_references() == 0
+        observer.test_refuse(0)
+        source = register()
+        assert observer.test_references() == 1
+        observer.test_validation(-88)
+        with pytest.raises(ExecutionContextRefused):
+            source.close()
+        observer.test_validation(0)
+        assert not source.closed and observer.test_references() == 1
+        with pytest.raises(ValueError, match="overlap"):
+            register()
+        with pytest.raises(ValueError, match="overlap"):
+            Buffer.wrap(address=0x8010, nbytes=16, location=worker.device_location)
+        observer.test_refuse(1)
+        with pytest.raises(RuntimeError, match="in use"):
+            worker.release_buffer(source)
+        assert not source.closed and observer.test_references() == 1
+        observer.test_refuse(0)
+        worker.release_buffer(source)
+        assert observer.test_references() == 0
+        replacement = register()
+        assert source.identity != replacement.identity
+        source.close()
+        assert observer.test_references() == 1
+        replacement.close()
+        assert observer.test_references() == 0
 
     def test_init_and_source_identity_use_the_borrowed_environment(self, owner):
         worker, _, observer = owner
@@ -3531,6 +3861,7 @@ class TestMailboxConfigRoundtrip:
         cfg.enable_chip_swimlane = 3
         cfg.enable_core_swimlane = enable_l0
         cfg.core_swimlane_ring_size_mib = 128 if enable_l0 else 0
+        cfg.calendar_pgo_mode = "graph_only"
         cfg.enable_dump_args = 2
         cfg.enable_pmu = 5
         cfg.enable_dep_gen = True
@@ -3552,20 +3883,24 @@ class TestMailboxConfigRoundtrip:
             int(cfg.enable_dep_gen),
             int(cfg.enable_scope_stats),
             cfg.core_swimlane_ring_size_mib,
+            cfg.calendar_pgo_mode,
+            0,
             *cfg.runtime_env.ring_task_window,
             *cfg.runtime_env.ring_heap,
             *cfg.runtime_env.ring_dep_pool,
             cfg.output_prefix.encode(),
         )
 
-        assert _CFG_FMT.size == 1152
+        assert _CFG_FMT.size == 1160
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.core_swimlane_ring_size_mib,)
-        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 32) == (16, 32, 128, 256)
+        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 32) == (cfg.calendar_pgo_mode,)
+        assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 40) == (16, 32, 128, 256)
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.aicpu_thread_num == 2
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_core_swimlane is enable_l0
         assert decoded.core_swimlane_ring_size_mib == cfg.core_swimlane_ring_size_mib
+        assert decoded.calendar_pgo_mode == 1
         assert decoded.enable_dump_args == 2
         assert decoded.enable_pmu == 5
         assert decoded.enable_dep_gen is True
@@ -3604,11 +3939,13 @@ class TestMailboxConfigRoundtrip:
         source = CallConfig()
         source.enable_core_swimlane = True
         source.core_swimlane_ring_size_mib = 128
+        source.calendar_pgo_mode = "graph_only"
         source.output_prefix = "/tmp/out"
         decoded = _unpack_config(_pack_config(source))
         assert decoded is not None
         assert decoded.enable_core_swimlane
         assert decoded.core_swimlane_ring_size_mib == 128
+        assert decoded.calendar_pgo_mode == 1
 
     def test_rank_directory_covers_every_diagnostic(self):
         # rankN/dN separates one ChipWorker child's artifacts from its siblings',
@@ -3636,6 +3973,8 @@ class TestMailboxConfigRoundtrip:
                 int(cfg.enable_dep_gen),
                 int(cfg.enable_scope_stats),
                 cfg.core_swimlane_ring_size_mib,
+                cfg.calendar_pgo_mode,
+                0,
                 *cfg.runtime_env.ring_task_window,
                 *cfg.runtime_env.ring_heap,
                 *cfg.runtime_env.ring_dep_pool,

@@ -198,15 +198,8 @@ extern "C" int joined_native_launch_supported_impl(void) {
 }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // Every diagnostic producer this runtime admits can hold two runs open.
-    // Argument dumping is admitted only on the AICore-scheduler route.
-    // Every producer stamps the run epoch its AICPU op
-    // was launched with onto the buffer it publishes, and settles that run's
-    // own accounting into the terminal bank its pipeline slot reserves, so the
-    // host tells the two apart by identity rather than by arrival order.
-    //
-    // AicoreLifecycle initializes and settles each run's diagnostics across
-    // its init and shutdown partitions.
+    // Each recording owns a terminal bank through collection. Argument
+    // dumping is available only on the AICore scheduler route.
     return 1;
 }
 
@@ -451,9 +444,9 @@ static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
 
 namespace {
 
-extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime) noexcept {
+extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime, uint64_t recording_key) noexcept {
     try {
-        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime);
+        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime, recording_key);
     } catch (...) {
         return false;
     }
@@ -513,8 +506,6 @@ typedef void (*OrchestrationFinishFunc)();
 // pointer in CallableArtifacts::host_orch_func_ptr. Owned for the callable's
 // lifetime alongside host_dlopen_handle.
 struct HostOrchEntryPoints {
-    using MixPolicy = uint32_t (*)(const ChipTaskArgs &);
-    MixPolicy mix_policy{nullptr};
     OrchestrationEntryFunc entry{nullptr};
     OrchestrationBindFunc bind{nullptr};
     // Releases the per-bind registry before its orchestration context is unbound.
@@ -1048,12 +1039,6 @@ int32_t run_host_orchestration(
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
     // arguments and runtime outputs are DEVICE tensors and cannot be read here.
     const auto *entry_points = reinterpret_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
-    if (entry_points->mix_policy != nullptr) {
-        const auto mode = entry_points->mix_policy(orch_l2);
-        if (mode > static_cast<uint32_t>(simpler::percounter::MixHandoff::Combined))
-            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        plan.mix_handoff = static_cast<simpler::percounter::MixHandoff>(mode);
-    }
     if (entry_points->bind == nullptr || entry_points->finish == nullptr) {
         LOG_ERROR("host-orch: orch .so bind/finish callbacks were not resolved");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1228,10 +1213,10 @@ int32_t run_host_orchestration(
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
-        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        " estimated_host_bytes=%" PRIu64 " fallback=%u placement_cache_hit=%u",
         total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
         heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
-        heap_stats.fell_back_to_raw ? 1u : 0u
+        heap_stats.fell_back_to_raw ? 1u : 0u, heap_stats.placement_cache_hit ? 1u : 0u
     );
     LOG_INFO(
         "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
@@ -1253,8 +1238,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         void *staging = nullptr;
         size_t capacity = 0;
         api->get_retained_temp_buffer(&staging, &capacity);
-        // Device addresses are baked into the callback's graph. Its stamped
-        // slot excludes trim, so this is a current-epoch reference, never a grow.
+        // The saved graph embeds device addresses, so its staging must stay in place across retries.
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
         const int rc = api->acquire_retained_temp(plan->staging_bytes, &staging, &capacity);
         if (rc != 0) {
@@ -1399,11 +1383,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         auto *eps = new HostOrchEntryPoints{};
-        if constexpr (simpler::percounter::CALENDAR_USE_HSCB) {
-            eps->mix_policy =
-                reinterpret_cast<HostOrchEntryPoints::MixPolicy>(dlsym(handle, "a6_calendar_mix_handoff_policy"));
-            dlerror();  // The policy export is optional.
-        }
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
         eps->finish = reinterpret_cast<OrchestrationFinishFunc>(finish_sym);

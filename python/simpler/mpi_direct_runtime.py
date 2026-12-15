@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
+from .buffer_export import _ExternalExportsActive
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import (
@@ -37,7 +38,12 @@ from .mpi_direct_protocol import (
     _gate_recv,
     _gate_send,
 )
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, load_runtime_manifest_data
+from .mpi_direct_topology import (
+    MpiDirectExecutorSpec,
+    MpiDirectTopology,
+    load_runtime_manifest_data,
+    supports_a3_direct_mpi,
+)
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES
 
 COMMAND_REQUEST_TAG = int(MpiDirectTag.COMMAND_REQUEST)
@@ -469,6 +475,9 @@ class MpiDirectControllerContext:
         for worker in reversed(self._workers):
             try:
                 worker.close()
+            except _ExternalExportsActive:
+                self._closed = False
+                raise
             except BaseException as exc:  # noqa: BLE001
                 close_errors.append(exc)
         if not self._progress.draining_failure and not self._hub.all_routes_shutdown:
@@ -980,11 +989,14 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "nested_mpi_chip": spec.level == 2 and spec.parent_rank != topology.controller_rank,
         "mpi_nested_python_subworkers": spec.level == 3
         and any(child.level == 0 for child in topology.children_of(spec.rank)),
+        "mpi_worker_path": topology.worker_path(spec.rank),
     }
     dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []
     fatal_error: BaseException | None = None
     try:
+        if spec.level == 3:
+            worker._retired_forwarded_exports = {}
         kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
         if parent_progress is not None:
             kwargs["forward_mapped_host"] = True
@@ -995,7 +1007,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
-        if spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "tensormap_and_ringbuffer":
+        if spec.level == 2 and supports_a3_direct_mpi(spec.platform, spec.runtime):
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001

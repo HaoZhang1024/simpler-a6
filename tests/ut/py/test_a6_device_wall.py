@@ -39,7 +39,7 @@ def test_saved_matches_l2_thread_markers_without_cross_core_clock_subtraction(tm
             begin = 2**55 + run * 1_000_000
             line += f" clk=dev dev_id=3 dev_start_cycle={begin} dev_end_cycle={begin + 90000} dev_cnt_hz=1000000000"
             if run:
-                path = rank / f"run{run}/chip_swimlane_records.json"
+                path = rank / f"run{run}/recording_0/execution_1/chip_swimlane_records.json"
                 raw = json.loads(path.read_text())
                 raw["aicpu_lifecycle_records"] = [
                     {"ready_publish_start_cycles": begin + 40000},

@@ -78,7 +78,7 @@ def frozen_round(folder, name, allocation_ids):
             start = task * 10_000 + 200 * (block // 54)
             for lane in active:
                 worker = block % 54 + (54 if lane else 0)
-                timings.append([worker, task, 0, start, start + 100, 0, 1, block, blocks])
+                timings.append([worker, task, 0, start, start + 100, 0, block, blocks])
     raw = {
         "aicore_tasks": timings,
         "metadata": {"core_types": ["aic"] * 54 + ["aiv"] * 54, "clock_freq_hz": 1_000_000_000},
@@ -88,7 +88,8 @@ def frozen_round(folder, name, allocation_ids):
         "case": name,
         "source": {"tasks": len(source_tasks), "task_ids": list(source_tasks), "stages": stages},
     }
-    path = folder / "chip_swimlane_records.json"
+    path = folder / "recording_0/execution_1/chip_swimlane_records.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(raw), encoding="utf-8")
     return path, case, graph, runtime
 

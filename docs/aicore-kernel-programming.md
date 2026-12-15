@@ -160,8 +160,9 @@ cooperative polling or deferred completion for waits that require cancellation.
 For A2/A3 TMR ChipWorkers directly managed by the same local L3 Worker, a
 failed task requests cancellation of the other active tasks in that L3 run.
 The parent checks each mailbox entry's identity before publishing the request.
-The native wait forwards it with the invocation epoch; AICPU periodically
-checks it even while scheduling makes progress. An old epoch is ignored.
+The native wait sets the cancellation flag in the active invocation's private
+result storage. AICPU polls it even while scheduling makes progress. After a
+cancellation attempt the runner discards the storage at last use.
 The peer reports runtime error 108 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
 an earlier local error already owns the primary result. This is a runtime
 status, not an additional value accepted by `report_kernel_error`.
@@ -233,13 +234,16 @@ Calling `get_async_ctx` without enabling deferred completion reports
 
 ### External ordering constraints on A5 HBG
 
-Ordinary tasks that depend on ordering outside the local DAG (for example,
-publishing or synchronously polling a remote signal) must use
-`args.launch_spec.set_phase_anchor(true)`. The Host preserves their submitted
-position relative to Graph invocations in cold and trained calendars.
-This attribute is independent of deferred completion and does not order
-tasks within the same phase; express local dependencies using DAG edges.
-Tasks recorded inside a Graph already remain inside that invocation.
+Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
+for a remote signal, including tasks recorded inside a Graph. Mark both ends
+when the local DAG cannot express their ordering. In a phase with an anchor,
+the planner keeps partial barriers justified by DAG dependencies and skips
+optional waits between independent branches. This includes collecting Cube
+returns across Vector lanes and aligning a Cube exit with an unrelated MIX.
+For ordinary tasks the anchor also preserves submission order relative to
+Graph invocations in cold and trained calendars. Use DAG edges for local
+dependencies. A synchronous task can need an anchor even when `may_defer`
+is false.
 
 ### Logical vs physical block_dim
 

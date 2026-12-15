@@ -118,7 +118,7 @@ def check(worker, buffers, tensors, base, cores, path, split, *, placements=None
     ends = [(e["task"], e["block"]) for e in events[1:] if e["kind"] == 5]
     assert sorted(starts) == sorted(ends) and len(starts) == len(set(starts))
     assert (path / "deps.json").is_file()
-    return events[0]["epoch"]
+    return events[0]["pe_start_ns"]
 
 
 def config_for(path):
@@ -128,13 +128,14 @@ def config_for(path):
     return config
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("split", [False, True])
 def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
         handle = worker.register(build_counter(st_platform))
-        epochs = []
+        starts_ns = []
         for repeat, base in enumerate((0, 17)):
             args, buffers, tensors = prepare(worker, base, split)
             for reuse in range(2):
@@ -143,7 +144,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
                         copy_to(worker, buffer, tensor)
                 path = tmp_path / f"{repeat}-{reuse}"
                 worker.run(handle, args, config_for(path))
-                epochs.append(check(worker, buffers, tensors, base, DEFAULT_CORES, path, split))
+                starts_ns.append(check(worker, buffers, tensors, base, DEFAULT_CORES, path, split))
             for buffer in buffers:
                 release_view(worker, buffer)
             # Clearing the case's placement cursors leaves the Worker's SRAM windows alive.
@@ -152,7 +153,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
             persisted = torch.empty_like(tensors[0])
             worker.copy_from(persisted, counter_address)
             torch.testing.assert_close(persisted, tensors[0])
-        assert len(set(epochs)) == 4
+        assert starts_ns[0] > 0 and starts_ns == sorted(starts_ns)
         worker.unregister(handle)
     finally:
         worker.close()
@@ -168,6 +169,7 @@ def prepare_values(base):
     ]
 
 
+@pytest.mark.manual(["wsesim"])
 def test_counter_wait_timeout_and_close(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_counter_probe", 0b110)
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
@@ -225,6 +227,7 @@ def test_counter_pending_runs_and_device_isolation(tmp_path, st_platform):
             worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_counter_rejects_round_target_overflow(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:

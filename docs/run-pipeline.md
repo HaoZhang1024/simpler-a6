@@ -38,9 +38,9 @@ The resource contract classifies storage by its data flow and ownership:
   Run retirement and memory pressure never release this allocation; context
   teardown releases it after retained models and in-flight uses have ended.
   The HBG execution arena can grow when a graph needs more writable storage.
-- `REPORTED` storage holds device-written results for host observation. The
-  result pool keys ownership by run epoch; no runtime contract declares this
-  resource class yet.
+- `REPORTED` storage holds device-written results for host observation.
+  Each live call owns its result lease through last use. The pool retains
+  one idle region for reuse.
 - `EXEC_HANDLE` names an execution stream, independent of the pipeline slot.
 
 HBG Program and Kernel modes pool their GM heap within each context and deliver
@@ -142,6 +142,24 @@ execution. At a granted depth of two, run N can be executing while run N+1 is
 prepared; run N+2 blocks before its host callback until an admission slot is
 free. Whole-run FIFO admission and queued device waits keep the device segments
 ordered even when several submitted runs await host finalization.
+
+On A2/A3 TMR, a Kernel successor may retain an already initialized arena image
+while one predecessor is active. Preparation records the exact image identity
+and cache generation; it does not upload into the predecessor's live arena.
+Launch must acquire an ordered claim naming the predecessor's owner and full
+run identity. It rechecks the image and generation before submission. A revoked
+initialization proof refuses a joined launch; only an exclusively owned arena
+can be refreshed. A replaced image is refused even after the predecessor retires.
+This does not enable arena reuse on A5 or HBG, or concurrent device execution.
+
+On A2/A3, Kernel joined-launch readiness follows its context-owned hidden
+streams, not the Program stream pool. Stream readiness alone grants no storage ownership:
+borrowed buffers must still have registered native owners and retained loans
+through completion and error cleanup. Framework adapters own any framework
+storage references and release callbacks; retaining a Python tensor wrapper is
+not a substitute for registering its storage with the native owner table.
+Captured submissions keep their caller-ordered publication and retained-model
+lifetime contract; the eager reuse check does not relax it.
 
 The op-execute watchdog is not a reason to avoid queueing. It counts execution
 time, not time spent waiting behind another operation: on a2a3, three two-second

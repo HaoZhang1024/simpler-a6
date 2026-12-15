@@ -32,8 +32,10 @@ Rules:
 
 - `magic` and `version` are validated before reading payload fields.
 - `session_id` protects against stale frames from prior sessions.
-- `worker_id` must match the logical NEXT_LEVEL worker selected by the
-  parent scheduler.
+- `worker_id` must match the logical endpoint selected by the parent scheduler.
+  Direct MPI uses the same endpoint protocol for dedicated ranks declared with
+  `role: "subworker"` in an L4 deployment. Each becomes a level-0 MPI rank
+  with its own command lane. `MPI_SUB_CONTROL` carries Python registrations.
 - For parent-to-runner command requests, `sequence` is monotonic per endpoint
   on the ordered command lane. This includes `TASK`, state-changing `CONTROL`,
   and `SHUTDOWN`.
@@ -69,9 +71,11 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v6 encodes the following `CallConfigWire` fields in order.
-Every TASK carries both the L0 switch and the per-physical-subcore ring size.
-A size of zero leaves the size unspecified. Positive sizes are expressed in MiB.
+SLR3 v7 encodes the following `CallConfigWire` fields in order.
+Every TASK carries the L0 switch, the per-physical-subcore ring size, and the
+per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
+`2 = disabled`). A ring size of zero leaves the size unspecified; positive
+sizes are expressed in MiB.
 
 ```text
 aicpu_thread_num: int32
@@ -82,16 +86,18 @@ enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
 core_swimlane_ring_size_mib: int32
+calendar_pgo_mode: int32
 output_prefix: string(max=1024)
 ```
 
 The local codec implementation in `src/common/hierarchical/remote_wire.*`
 encodes these fields explicitly and rejects drift through decode-time bounds
 checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
-Mailbox task protocol v8 stores `enable_core_swimlane` at byte offset 8 and
-`core_swimlane_ring_size_mib` at byte offset 28. This moves `runtime_env` from offset
-24 to 32 and shifts `output_prefix` by eight bytes. The v7 and v8 mailbox
-layouts are incompatible.
+Local mailbox task protocol v10 stores `enable_core_swimlane` at byte offset 8,
+`core_swimlane_ring_size_mib` at byte offset 28, `calendar_pgo_mode` at byte
+offset 32, four reserved bytes at offset 36, and `runtime_env` (8-byte aligned)
+at byte offset 40 within `CallConfig`. The [local run-state entry](../worker-manager.md#34-frame-layout)
+holds the protocol version and dispatch identity separately from the request frame.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
@@ -174,7 +180,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire` in SLR3 v6 contains:
+`RemoteTaskArgsWire` in SLR3 v7 contains:
 
 ```text
 tensor_count: uint32
@@ -292,6 +298,9 @@ Rules:
   that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
   `TensorArgType`. The receiving L3 advertises this support in HELLO and
   restores both values before invoking its orchestration.
+  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  `NONE` so its Host graph can read a staged control tensor. The CHIP
+  signature supplies the copy direction and the corresponding wire tag.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.
@@ -574,6 +583,30 @@ cannot be confirmed, that worker/hashid pair enters a cleanup-uncertain state
 and is unusable for the current session.
 
 ### Remote Buffer Export and Import Controls
+
+Direct MPI shares an L2 device allocation with another process on its host:
+
+- `ALLOC_SHARED_L2_DEVICE_BUFFER` takes a `uint64` size and returns four `uint64`
+  fields (buffer id, generation, VMM shareable handle, extent) plus a `uint32` device id.
+- `LEASE_L2_DEVICE_BUFFER` takes `uint64` buffer id, generation and token, then a
+  byte (1 for retain, 0 for release). L2 validates the allocation and token.
+  On timeout the transport discards the late L2 reply. Release the exact token
+  after consumer access and unmapping finish, even when retain was unconfirmed.
+  An unconfirmed release keeps the allocation pinned until the release succeeds.
+
+`RETIRE_L3_DEVICE_EXPORT` carries a `uint64` token, `uint8` operation (RETIRE=0,
+ACK=1), then the exact buffer descriptor. L3 relays retirement to L2 without a run;
+allocation teardown stays with L3. Unlike L2 release, a timed-out forwarded
+command keeps its original sequence and reply until an identical retry drains it.
+A terminal MPI session cannot supply missing proof. L4 retains worker/token/descriptor and phase
+through pending replies; `close()` keeps the route available for matching retry.
+A confirmed rejection consumes the command. Only one call per identity is in flight;
+matched cleanup needing bookkeeping returns retry, and job failure reports unknown.
+Successful RETIRE persists ACK with that identity before sending it. Normal L3 releases
+must complete this handshake too. ACK discards only matching history with no active
+lease. Lost ACK replies retry ACK alone. Repeated ACK can confirm history is absent,
+not that a stranger token was retired. API return ends replay eligibility and keeps
+acknowledged history bounded; unknown results retain their records.
 
 Remote buffer export/import uses owner-stable identity plus importer-local
 mapping ids. Public Python handles remain opaque; raw transport keys, HCOMM

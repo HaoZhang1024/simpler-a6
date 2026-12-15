@@ -123,13 +123,11 @@ def verify_a0_round(path):
     raw = read_json(path)
     events = raw["calendar_task_events"]
     rows = events["records"]
-    epoch = raw["aicore_tasks"][0][6]
     ends = Counter(row["task_id"] for row in rows if row["kind"] == "kernel_end")
     if (
         raw["metadata"].get("platform") != "a6"
         or events["dropped"] != 0
         or events.get("unmatched_deferred_updates") != 0
-        or any(row["run_epoch"] != epoch for row in rows)
         or ends != dict(enumerate(MEMBERS))
         or span["executions"] != EXECUTIONS
     ):
@@ -138,7 +136,6 @@ def verify_a0_round(path):
     if peer or events.get("hscb_group_count") or events.get("hscb_terminal"):
         raise ValueError(f"A0 trace shows a peer or HSCB route: {sorted(set(peer))}")
     return {
-        "epoch": epoch,
         "members": MEMBERS,
         "gaps_us": span["handoff_us"],
         "layout": span["placement_sha256"],
@@ -167,7 +164,7 @@ def one_job(package, libs, device, output, report, save, arm, level):
     if arm == "A0":
         run["cntnotify_bind_slots"] = _verify_a0_logs(rank)
     if level == 2:
-        formal = sorted((rank / "run1").glob("chip_swimlane_records*.json"))
+        formal = sorted((rank / "run1").glob("recording_*/execution_*/chip_swimlane_records.json"))
         if len(formal) != 1:
             raise ValueError(f"Expected one formal L2 capture under {rank / 'run1'}, got {len(formal)}")
         run["formal_trace"] = str(formal[0].relative_to(output))

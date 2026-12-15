@@ -31,10 +31,12 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from multiprocessing import shared_memory
 from typing import Any, Callable
+
+from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _DeviceLeaseReplyPending
 
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
 from .buffer import (
@@ -48,6 +50,13 @@ from .buffer import (
     mint_owner_instance_id,
     remote_backing_identity,
     wrap_fork_inherited,
+)
+from .buffer_export import (
+    _EXTERNAL_BORROW_TOKEN_BASE,
+    _MPI_ALLOC_REPLY,
+    _MPI_LEASE_REQUEST,
+    _REMOTE_EXPORT_RETIRE,
+    BufferExport,
 )
 from .callable_identity import (
     CallableHandle,
@@ -76,6 +85,7 @@ from .global_comm_domain import (
     encode_domain_buffer_refs,
     resolve_global_comm_capability,
 )
+from .mpi_direct_topology import supports_mpi_l2_host_none
 from .remote_l3_limits import FRAME_HEADER_BYTES
 from .remote_l3_protocol import (
     FEATURE_TASK_CANCEL,
@@ -119,7 +129,15 @@ from .remote_l3_protocol import (
     read_frame,
     send_frame,
 )
-from .task_interface import CallConfig, ChipCallable, TaskArgs, TensorArgType, get_element_size
+from .task_interface import (
+    CallConfig,
+    ChipCallable,
+    RunPreparationRefused,
+    TaskArgs,
+    TensorArgType,
+    TensorTransfer,
+    get_element_size,
+)
 from .worker import Worker, _level_capture_prefix, _NoBufferConsumerError
 
 sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
@@ -163,6 +181,26 @@ class _RemoteBufferEntry:
     # describes it; ``_import_wire_buffer`` builds one at IMPORT_BUFFER and it is stored here.
     wire: Buffer | None = None
     borrowed_domain: tuple[int, int] | None = None
+    export_leases: dict[int, BufferExport] = field(default_factory=dict)
+    last_export_token: int = 0
+
+    def change_export_lease(self, token: int, *, retain: bool) -> None:
+        owner = self.owner
+        if owner is None or not isinstance(self.data, Buffer) or self.data.identity not in owner._vmm_buffers:
+            raise ValueError("Direct MPI lease requires a live exportable allocation")
+        if token < _EXTERNAL_BORROW_TOKEN_BASE:
+            raise ValueError("invalid Direct MPI export token")
+        exported = self.export_leases.get(token)
+        if retain:
+            if token <= self.last_export_token:
+                raise ValueError("Direct MPI retain requires a new export token")
+            self.last_export_token = token
+            owner._export_buffer(self.data, partial(self.export_leases.__setitem__, token))  # noqa: SLF001
+        elif exported is not None:
+            # The owner ledger is authoritative if interrupted between either pair of updates.
+            if exported.token in owner._buffer_exports:  # noqa: SLF001
+                owner.release_export(exported)
+            del self.export_leases[token]
 
     def wire_buffer(self) -> Buffer:
         """The owner-side ``Buffer`` every task arg over this backing views.
@@ -663,7 +701,7 @@ def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], N
     return first_error
 
 
-def _materialize_task_args(
+def _materialize_task_args(  # noqa: PLR0912 -- inline and resident Host buffers have separate owners
     args: RemoteTaskArgsWire,
     buffers: dict[tuple[int, ...], _RemoteBufferEntry],
     worker_id: int,
@@ -673,6 +711,7 @@ def _materialize_task_args(
     resolve_domain_context: Callable[[Any], int] | None = None,
     release_inline_buffer: Callable[[Buffer], None] | None = None,
     forward_mapped_host: bool = False,
+    chip_host_none: bool = False,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -705,8 +744,12 @@ def _materialize_task_args(
             l3_args = None
             if desc.address_space == RemoteAddressSpace.HOST_INLINE:
                 l3_args = decode_host_inline_l3_args(desc.flags, tensor.buffer.address_space)
-                if l3_args is not None and not forward_mapped_host:
-                    raise ValueError("staged Host argument metadata requires a nested Direct MPI L3")
+                if (
+                    l3_args is not None
+                    and not forward_mapped_host
+                    and not (chip_host_none and l3_args[1] == TensorTransfer.NONE)
+                ):
+                    raise ValueError("staged Host argument metadata requires a nested Direct MPI L3 or HBG L2")
                 writeback = bool(desc.flags & HOST_INLINE_WRITEBACK)
                 writeback_size += desc.nbytes * writeback
                 if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
@@ -920,8 +963,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     if task_admission_closed and control.control_name not in (
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
+                        ControlName.LEASE_L2_DEVICE_BUFFER,
+                        ControlName.RETIRE_L3_DEVICE_EXPORT,
                     ):
-                        raise RuntimeError("remote L2 accepts only global domain cleanup after a task failure")
+                        raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
                     if control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
                         digest, kind, registry, target = _prepare_register_callable(control.command_bytes, manifest)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
@@ -1044,24 +1089,66 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
-                    elif control.control_name == ControlName.ALLOC_L2_DEVICE_BUFFER:
+                    elif control.control_name in (
+                        ControlName.ALLOC_L2_DEVICE_BUFFER,
+                        ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER,
+                    ):
                         if inner_worker.level != 2:
                             raise ValueError("device allocation requires an L2 endpoint")
                         (nbytes,) = struct.unpack("<Q", control.command_bytes)
-                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=False)
+                        exportable = control.control_name == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
+                        if exportable and not isinstance(manifest.get("mpi_worker_path"), str):
+                            raise ValueError("shared allocation requires a Direct MPI L2")
+                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=exportable)
                         buffer_id = next_buffer_id
                         next_buffer_id += 1
                         generation = 1
                         buffers[_buffer_key(buffer_id, generation)] = _RemoteBufferEntry(
                             buf, nbytes, generation, RemoteAddressSpace.REMOTE_DEVICE, owner=inner_worker
                         )
+                        if exportable:
+                            allocation = inner_worker._vmm_buffers[buf.identity]
+                            result = _MPI_ALLOC_REPLY.pack(
+                                buffer_id,
+                                generation,
+                                allocation.shareable_handle,
+                                allocation.mapping_bytes,
+                                allocation.device_id,
+                            )
+                        else:
+                            result = struct.pack("<QQ", buffer_id, generation)
                         _control_result_reply(
                             conn,
                             manifest,
                             header.sequence,
                             control.control_name,
                             control.control_version,
-                            struct.pack("<QQ", buffer_id, generation),
+                            result,
+                        )
+                    elif control.control_name == ControlName.LEASE_L2_DEVICE_BUFFER:
+                        if inner_worker.level != 2 or not isinstance(manifest.get("mpi_worker_path"), str):
+                            raise ValueError("lease operations require a Direct MPI L2")
+                        buffer_id, generation, token, retain = _MPI_LEASE_REQUEST.unpack(control.command_bytes)
+                        entry = buffers.get(_buffer_key(buffer_id, generation))
+                        if entry is None or entry.released or retain not in (0, 1):
+                            raise ValueError("invalid Direct MPI device lease request")
+                        if task_admission_closed and retain:
+                            raise RuntimeError("remote L2 cannot retain new device buffer exports after a task failure")
+                        entry.change_export_lease(token, retain=bool(retain))
+                        _control_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
+                        if inner_worker.level != 3 or not isinstance(manifest.get("mpi_worker_path"), str):
+                            raise ValueError("forwarded retirement requires a Direct MPI L3 endpoint")
+                        token, operation = _REMOTE_EXPORT_RETIRE.unpack_from(control.command_bytes)
+                        if operation not in (0, 1):
+                            raise ValueError("forwarded retirement operation must be RETIRE (0) or ACK (1)")
+                        inner_worker._retire_forwarded_device_export(  # noqa: SLF001
+                            token, control.command_bytes[_REMOTE_EXPORT_RETIRE.size :], acknowledge=bool(operation)
+                        )
+                        _control_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.ALLOC_REMOTE_BUFFER:
                         if len(control.command_bytes) != 8:
@@ -1127,6 +1214,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if entry is not None:
                             if entry.borrowed_domain is not None:
                                 raise ValueError("FREE_REMOTE_BUFFER cannot free a borrowed communication domain slice")
+                            if entry.export_leases:
+                                raise ValueError("external buffer exports must retire before free")
                             entry.released = True
                             entry.close(unlink=True)
                             buffers.pop(key)
@@ -1502,7 +1591,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         header.sequence,
                         control_name,
                         control_version,
-                        1,
+                        _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1,
                         _format_remote_error(f"remote worker_id={worker_id} control sequence={header.sequence}", exc),
                     )
                 continue
@@ -1537,7 +1626,15 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     ),
                     release_inline_buffer=release_inline_buffer,
                     forward_mapped_host=forward_mapped_host,
+                    chip_host_none=(
+                        inner_worker.level == 2
+                        and isinstance(manifest.get("mpi_worker_path"), str)
+                        and supports_mpi_l2_host_none(
+                            str(manifest.get("platform", "")), str(manifest.get("runtime", ""))
+                        )
+                    ),
                 )
+                task_returned = False
                 try:
                     task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
                     with (
@@ -1551,6 +1648,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         else:
                             with task_scope(task_args) if task_scope is not None else contextlib.nullcontext():
                                 inner_worker.run(orch_fn, task_args, task.config)
+                    task_returned = True
                     # Hook-owned invocation state can outlive the Python graph
                     # callback. Retire it only after Worker.run drains the DAG;
                     # a failed/uncertain run retains it until worker shutdown.
@@ -1559,11 +1657,18 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     host_writeback = b"".join(
                         ctypes.string_at(backing.base, backing.nbytes) for backing in host_writebacks
                     )
-                except BaseException:
+                except BaseException as exc:
+                    # The L2 has already rolled back a refused preparation. A task
+                    # error reply preserves command channels on this and sibling ranks.
+                    if terminate_endpoint and not task_returned and isinstance(exc, RunPreparationRefused):
+                        terminate_endpoint = False
                     if terminate_endpoint:
-                        if inner_worker._global_node_domains:  # noqa: SLF001
-                            # Leave the command loop available for coordinated
-                            # unmap and release while refusing further tasks.
+                        if (
+                            inner_worker._global_node_domains  # noqa: SLF001
+                            or inner_worker._buffer_exports  # noqa: SLF001
+                            or any(entry.export_leases for entry in buffers.values())
+                        ):
+                            # Keep the release path open until the caller drops its mappings.
                             task_admission_closed = True
                             terminate_endpoint = False
                         else:

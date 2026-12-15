@@ -19,6 +19,7 @@
 
 #include "common/chip_swimlane_extension.h"
 #include "common/calendar_phase_exchange.h"
+#include "common/device_run_result.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
@@ -38,6 +39,12 @@ struct RegionBanks {
 
 enum class SchedulerStorageKind { Execution, Profiling };
 enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
+enum class CalendarPgoMode : int32_t { Default = 0, GraphOnly = 1, Disabled = 2 };
+
+inline constexpr bool is_valid_calendar_pgo_mode(int32_t mode) noexcept {
+    return mode >= static_cast<int32_t>(CalendarPgoMode::Default) &&
+           mode <= static_cast<int32_t>(CalendarPgoMode::Disabled);
+}
 
 enum class CallableHostStateKind { CalendarCache, GraphConfigStructures };
 using HostCallableStateFactory = std::shared_ptr<void> (*)();
@@ -254,22 +261,15 @@ struct HostApiOps {
     void (*host_phase_pool_finish)(
         void *runner_ctx, uint32_t pipeline_slot, uint64_t submitted_tasks, uint64_t invocation_id
     );
-    // One host-side JSON section this run produced. `run_epoch` is the
+    // One host-side JSON section this run produced. `recording_key` is the
     // publication's identity: a retaining collector keeps one bucket per open
     // run and the section goes into this run's, because a predecessor publishes
     // after its successor has been admitted and no shared slot belongs to
     // either of them then.
     bool (*publish_chip_swimlane_extension)(
-        void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value,
+        void *runner_ctx, uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value,
         size_t json_size
     );
-    // This live call's device-published result payload, or nullptr when absent
-    // or unpublished for its own `run_epoch`. The platform retains a call's
-    // result across pipeline-slot reuse; another epoch's payload is not this
-    // call's result. The platform validates the common result header, while
-    // the payload layout belongs to the runtime. See common/device_run_result.h
-    // for what "absent" does and does not mean.
-    const void *(*get_run_result)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out);
     // Declare which caller device allocations this run produces. Taken from the orchestration
     // signature, which is the only place the direction of an argument is known, so a runtime that
     // gives a caller device tensor an output direction says so here. Holding an allocation is not
@@ -298,7 +298,7 @@ struct HostApiOps {
     // An unpublished host plan survives native prepare attempts on the same slot.
     // Optional: only automatic onboard admission can park a managed commit.
     std::shared_ptr<void> (*get_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot);
-    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, std::shared_ptr<void> plan);
+    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, std::shared_ptr<void> plan);
     // Replaces this slot's pending launch metadata with owned immutable values.
     // Ordinary caller buffers are copied. A platform-owned final-packet image
     // acquired above may instead transfer shared ownership and is then sealed.
@@ -326,7 +326,7 @@ struct HostApiOps {
 
 /**
  * One run's binding of the immutable function table to a runner and that run's
- * slot/bank selection and epoch. Constructed per run and passed by const
+ * slot and bank selection. Constructed per run and passed by const
  * pointer into the runtime impls; a callback reaches its runner and resources
  * through the bound members instead of a thread-local.
  */
@@ -338,6 +338,8 @@ public:
 
     void set_calendar_phase_group(const CalendarPhaseGroup *group) { calendar_phase_group_ = group; }
     const CalendarPhaseGroup *calendar_phase_group() const { return calendar_phase_group_; }
+    void set_calendar_pgo_mode(CalendarPgoMode mode) { calendar_pgo_mode_ = mode; }
+    CalendarPgoMode calendar_pgo_mode() const { return calendar_pgo_mode_; }
 
     UrmaRunLease urma;
 
@@ -378,32 +380,26 @@ public:
     // Native runs supply their own selection before bind. Registration and
     // prewarm callers without a run retain the runner-query fallback.
     HostApi(
-        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
+        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
-        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous
+        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous,
+        CalendarPgoMode pgo_mode = CalendarPgoMode::Default
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
         banks_(banks),
-        run_epoch_(run_epoch),
         ops_(ops),
         diagnostics_(diagnostics),
         acquire_split_staging_(split_staging),
-        calendar_feedback_mode_(feedback_mode) {}
+        calendar_feedback_mode_(feedback_mode),
+        calendar_pgo_mode_(pgo_mode) {}
 
-    // Compatibility constructor for callers whose regions share one bank.
+    // All regions share the same bank.
     HostApi(
-        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, uint64_t run_epoch, const HostApiOps *ops,
+        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, const HostApiOps *ops,
         std::optional<DiagnosticConfig> diagnostics = std::nullopt
     ) noexcept :
-        HostApi(
-            runner_ctx, pipeline_slot, RegionBanks{arena_bank, arena_bank, arena_bank}, run_epoch, ops, diagnostics
-        ) {}
-
-    // The epoch this run was given. Runtimes that build their own swimlane
-    // record streams stamp it into each row: per-task tokens restart every run,
-    // so a row without it cannot be attributed once one file holds several runs.
-    uint64_t run_epoch() const { return run_epoch_; }
+        HostApi(runner_ctx, pipeline_slot, RegionBanks{arena_bank, arena_bank, arena_bank}, ops, diagnostics) {}
 
     int acquire_scheduler_notifications(
         SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
@@ -499,8 +495,7 @@ public:
                                                    ops_->get_prepare_plan(runner_ctx_, pipeline_slot_);
     }
     void set_prepare_plan(std::shared_ptr<void> plan) const {
-        if (ops_->set_prepare_plan != nullptr)
-            ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, run_epoch_, std::move(plan));
+        if (ops_->set_prepare_plan != nullptr) ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, std::move(plan));
     }
     std::shared_ptr<void> acquire_callable_host_state(
         int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
@@ -602,19 +597,17 @@ public:
     /**
      * Publish one host-side JSON section as this run's.
      *
-     * The run epoch travels with it, taken from this instance rather than from
-     * the runner: a runner serves every run and a retained predecessor
-     * publishes while its successor is already admitted, so only the caller's
-     * own identity says whose section this is.
+     * The recording key identifies the owner even when a successor has been
+     * admitted before this section is copied.
      */
     bool publish_chip_swimlane_extension(
-        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size, uint64_t recording_key
     ) const noexcept {
-        if (ops_->publish_chip_swimlane_extension == nullptr || !chip_swimlane_extension_section_is_valid(section) ||
-            json_value == nullptr)
+        if (recording_key == 0 || ops_->publish_chip_swimlane_extension == nullptr ||
+            !chip_swimlane_extension_section_is_valid(section) || json_value == nullptr)
             return false;
         try {
-            return ops_->publish_chip_swimlane_extension(runner_ctx_, run_epoch_, section, json_value, json_size);
+            return ops_->publish_chip_swimlane_extension(runner_ctx_, recording_key, section, json_value, json_size);
         } catch (...) {
             return false;
         }
@@ -631,12 +624,13 @@ public:
     void set_observed_run_status(int32_t code) noexcept { observed_run_status_ = code; }
     std::optional<int32_t> observed_run_status() const noexcept { return observed_run_status_; }
 
+    // Directly mapped results remain owned by the execution through its last host observation.
+    void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
+
     const void *run_result(size_t *bytes_out) const noexcept {
-        if (ops_->get_run_result == nullptr) {
-            if (bytes_out != nullptr) *bytes_out = 0;
-            return nullptr;
-        }
-        return ops_->get_run_result(runner_ctx_, pipeline_slot_, run_epoch_, bytes_out);
+        const bool published = result_region_ != nullptr && device_run_result_published(*result_region_);
+        if (bytes_out != nullptr) *bytes_out = published ? result_region_->payload_bytes : 0;
+        return published ? result_region_->payload : nullptr;
     }
 
     /**
@@ -674,6 +668,7 @@ public:
 
 private:
     std::optional<int32_t> observed_run_status_;
+    const DeviceRunResultRegion *result_region_{nullptr};
     /**
      * This run's identity for the caller-buffer table: its pipeline slot, offset so it is never
      * zero. The lane ends its declarations and device borrows after physical
@@ -685,10 +680,10 @@ private:
     void *runner_ctx_{nullptr};
     uint32_t pipeline_slot_{0};
     RegionBanks banks_{};
-    uint64_t run_epoch_{0};
     const HostApiOps *ops_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;
+    CalendarPgoMode calendar_pgo_mode_{CalendarPgoMode::Default};
     const CalendarPhaseGroup *calendar_phase_group_{nullptr};
 };

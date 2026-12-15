@@ -45,7 +45,7 @@ struct NativeRunContext {
         config(config_in),
         descriptor(descriptor_in),
         host_api(
-            runner_in, descriptor_in.pipeline_slot, banks, descriptor_in.run_epoch, host_api_ops,
+            runner_in, descriptor_in.pipeline_slot, banks, host_api_ops,
             HostApi::DiagnosticConfig{0, config_in.enable_pmu > 0}
         ),
         trace_hid(trace_hid_in) {
@@ -80,7 +80,6 @@ struct NativeRunContext {
     long long trace_start_ns{0};
     long long runner_trace_start_ns{0};
     int completion_rc{-1};
-    bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};
     // Captured while the actual arguments exist, before physical retirement
@@ -110,10 +109,10 @@ struct NativeRunContext {
 
     bool peer_cancel_sent{false};
     int poll_peer_cancel() {
-        if (!active_execution || !active_execution->prepared || peer_cancel_sent) return 0;
+        if (physical_complete || peer_cancel_sent || !active_execution || !active_execution->prepared) return 0;
         const int32_t *request = active_execution->prepared->peer_cancel_request;
         if (!request || !__atomic_load_n(request, __ATOMIC_ACQUIRE)) return 0;
-        const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
+        const int rc = runner->request_peer_cancel(*active_execution);
         if (rc == 0) peer_cancel_sent = true;
         return rc;
     }
@@ -129,35 +128,7 @@ struct NativeRunContext {
     }
 
     NativeRunIdentity identity() const {
-        return NativeRunIdentity{
-            descriptor.run_epoch, descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot
-        };
-    }
-
-    /**
-     * This run's whole published identity, by value.
-     *
-     * Separate from `identity()` because that one carries what later phase
-     * calls address the run by, and has no field for `run_id` — which a reader
-     * joining an artifact to the submission that produced it needs. The
-     * acceptance sink and its value are deliberately absent: they are the
-     * caller's pointer and sentinel, and belong to `publish_acceptance` alone.
-     */
-    NativeRunArtifactIdentity artifact_identity() const {
-        NativeRunArtifactIdentity snapshot{};
-        snapshot.run_id = descriptor.run_id;
-        snapshot.dispatch_id = descriptor.dispatch_id;
-        snapshot.generation = descriptor.generation;
-        std::memcpy(
-            snapshot.owner_instance_id, descriptor.provenance.owner_instance_id, sizeof(snapshot.owner_instance_id)
-        );
-        snapshot.pipeline_slot = descriptor.pipeline_slot;
-        snapshot.chip_rank = descriptor.provenance.chip_rank;
-        snapshot.capture_index = descriptor.provenance.capture_index;
-        snapshot.task_slot = descriptor.provenance.task_slot;
-        snapshot.group_index = descriptor.provenance.group_index;
-        snapshot.group_size = descriptor.provenance.group_size;
-        return snapshot;
+        return NativeRunIdentity{descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot};
     }
 };
 

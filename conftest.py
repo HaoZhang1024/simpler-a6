@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ import tempfile
 import time
 import typing
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from pathlib import Path
 
 # Make simpler's TIMING and NUL levels acceptable to pytest's `--log-level` validator.
@@ -59,7 +61,7 @@ from simpler_setup import test_coverage as _test_coverage  # noqa: E402
 from simpler_setup import test_environments as _test_environments  # noqa: E402
 from simpler_setup.log_config import DEFAULT_LOG_LEVEL, configure_logging  # noqa: E402
 from simpler_setup.platform_info import ARCHS  # noqa: E402
-from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
+from simpler_setup.pto_isa import ensure_pto_isa_root, prepared_pto_isa_root  # noqa: E402
 from simpler_setup.scene_test import (  # noqa: E402
     SceneTestLevel,
     clear_compile_cache,
@@ -113,12 +115,8 @@ class DevicePool:
     def __init__(self, device_ids: list[int]):
         self._available = list(device_ids)
 
-    def allocate(self, n: int = 1) -> list[int]:
-        if n > len(self._available):
-            return []
-        allocated = self._available[:n]
-        self._available = self._available[n:]
-        return allocated
+    def allocate(self, n: int = 1, *, aligned: bool = False) -> list[int]:
+        return _ps.allocate_devices(self._available, n, aligned=aligned)
 
     def release(self, ids: list[int]) -> None:
         self._available.extend(ids)
@@ -262,6 +260,11 @@ def pytest_addoption(parser):
         default="all",
         help="Coverage partition selected by this invocation; CI passes it explicitly",
     )
+    parser.addoption(
+        "--require-direct-mpi",
+        action="store_true",
+        help="Fail a selected Direct MPI skip unless its platform and reason match a declared coverage exception",
+    )
     parser.addoption("--platform", action="store", default=None, help="Target platform (e.g., a2a3sim, a2a3)")
     parser.addoption("--device", action="store", default="0", help="Device ID or range (e.g., 0, 4-7)")
     parser.addoption(
@@ -342,14 +345,13 @@ def pytest_addoption(parser):
         "--core-swimlane-ring-size-mib",
         type=int,
         default=0,
-        help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
-        "Zero inherits the worker size (initially 32).",
+        help="A5 Core Swimlane ring payload in MiB per physical sub-core. Zero inherits the worker size (initially 4).",
     )
     parser.addoption(
         "--enable-core-swimlane",
         action="store_true",
         default=False,
-        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/core_swimlane/raw/). "
+        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/recording_N/execution_M/core_swimlane/). "
         "Independent of --enable-chip-swimlane; not implied by any chip-swimlane level.",
     )
     parser.addoption(
@@ -386,8 +388,8 @@ def pytest_addoption(parser):
         "--enable-scope-stats",
         action="store_true",
         default=False,
-        help="Enable per-scope peak collection and emit <output_prefix>/scope_stats/scope_stats.jsonl "
-        "(per-scope ring-fill peaks).",
+        help="Write per-scope ring-fill peaks to "
+        "<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl.",
     )
     parser.addoption(
         "--enable-swimlane-overhead",
@@ -668,14 +670,34 @@ def _configure_ascend_logs(config) -> None:
     config.add_cleanup(patch.undo)
 
 
+def _prepare_session_pto_isa(config) -> None:
+    """A5 queue jobs consume the checkout prepared before device allocation."""
+    required = config.getoption("--require-pto-isa")
+    allocated = config.getoption("--platform") == "a5" and os.environ.get("TASK_DEVICE")
+    if allocated and not required:
+        return
+    try:
+        if allocated:
+            prepared_pto_isa_root()
+        else:
+            ensure_pto_isa_root(verbose=True)
+    except OSError as e:
+        if required:
+            pytest.exit(f"PTO-ISA required but unavailable: {e}", returncode=pytest.ExitCode.USAGE_ERROR)
+        print(f"[pytest] PTO-ISA pre-clone skipped: {e}", file=sys.stderr)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """Register custom markers and apply global config."""
     config.addinivalue_line("markers", "platforms(list): supported execution platforms")
     config.addinivalue_line("markers", "ut_arches(*arches): architectures a Python unit test covers")
+    config.addinivalue_line("markers", "direct_mpi: test launches a real Direct MPI job")
     config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
     config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
-    config.addinivalue_line("markers", "device_count(n): number of NPU devices needed")
+    config.addinivalue_line(
+        "markers", "device_count(n, aligned=False): request n devices, optionally in one n-aligned contiguous block"
+    )
     config.addinivalue_line(
         "markers", "manual(platforms=None): test runs only when --manual is include or only on selected platforms"
     )
@@ -747,24 +769,7 @@ def pytest_configure(config):
     log_level = config.getoption("--log-level", default=None)
     configure_logging(log_level or DEFAULT_LOG_LEVEL)
 
-    # Pre-clone / refresh PTO-ISA up front so scene-test children inherit the
-    # pinned managed checkout resolved from pto_isa.pin.
-    # Pre-clone is an optimization, not a requirement: jobs that don't actually
-    # need PTO-ISA (e.g. pytest tests/ut on a runner without SSH keys) must not
-    # be aborted when the eager clone fails. If an actual scene test later needs
-    # PTO-ISA, scene_test.py's lazy path will re-raise the original error.
-    #
-    # --require-pto-isa flips that: callers that know PTO-ISA is mandatory
-    # (CI scene-test jobs) want the session to die here rather than fan out
-    # into device subprocesses that each re-attempt the clone.
-    try:
-        # Eager clone only — do not export PTO_ISA_ROOT into the ambient env
-        # (#1403). Downstream host builds receive the path via -DPTO_ISA_ROOT=.
-        ensure_pto_isa_root(verbose=True)
-    except OSError as e:
-        if config.getoption("--require-pto-isa"):
-            pytest.exit(f"PTO-ISA required but unavailable: {e}", returncode=pytest.ExitCode.USAGE_ERROR)
-        print(f"[pytest] PTO-ISA pre-clone skipped: {e}", file=sys.stderr)
+    _prepare_session_pto_isa(config)
 
     timeout = config.getoption("--pto-session-timeout")
     if timeout and timeout > 0:
@@ -989,6 +994,7 @@ class _ResourceJob(typing.NamedTuple):
     # ``--runtime``.
     runtime: str | None
     device_count: int
+    aligned_devices: bool = False
 
 
 def _collect_st_runtimes(items, level=None):
@@ -1076,6 +1082,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
             label=item.name,
             runtime=runtime,
             device_count=dev_count,
+            aligned_devices=dev_marker.kwargs.get("aligned", False),
         )
     jobs.extend(standalone_by_nodeid.values())
 
@@ -1191,6 +1198,8 @@ def _resource_child_command(spec, device_ids, platform, manual_mode, cfg, *, sel
     if platform:
         command.extend(["--platform", platform])
     command.extend(["--manual", manual_mode])
+    if cfg.getoption("--require-direct-mpi", default=False):
+        command.append("--require-direct-mpi")
     command.extend(_test_environments.environment_argv(cfg))
     owns_receipt = selectors is None
     if selectors is None:
@@ -1467,6 +1476,7 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
                 _ps.Job(
                     label=label,
                     device_count=spec.device_count,
+                    aligned_devices=spec.aligned_devices,
                     build_cmd=_build,
                     cwd=str(cwd),
                     nodeid=spec.nodeid,
@@ -1851,14 +1861,29 @@ _ST_CALL_EXCINFO = "_st_call_excinfo"
 
 # hookwrapper (not the 8.0+ `wrapper=True`) so this works across the whole
 # declared pytest range (test extra pins only `pytest>=6.0`). We stash
-# call.excinfo for the side effect and don't touch the result.
-@pytest.hookimpl(hookwrapper=True)
+# call.excinfo before the L2 fixture finalizes.
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_makereport(item, call):
     if call.when == "call":
         for index, (key, _) in enumerate(item.user_properties):
             if key == "simpler_executed":
                 item.user_properties[index] = (key, "true")
-    yield
+    outcome = yield
+    report = outcome.get_result()
+    if item.config.getoption("--require-direct-mpi") and item.get_closest_marker("direct_mpi"):
+        expected_failure = hasattr(report, "wasxfail")
+        allowed_skip = False
+        if report.skipped and not expected_failure and call.excinfo is not None:
+            reason = _test_coverage.declared_skip_reason(
+                item, item.config.getoption("--platform"), item.config.getoption("--test-environment")
+            )
+            allowed_skip = isinstance(call.excinfo.value, pytest.skip.Exception) and str(call.excinfo.value) == reason
+        if (report.skipped or expected_failure) and not allowed_skip:
+            reason = report.wasxfail if expected_failure else report.longrepr
+            if expected_failure:
+                del report.wasxfail
+            report.outcome = "failed"
+            report.longrepr = f"Required Direct MPI test did not run successfully: {report.nodeid}: {reason}"
     # A fixture that depends on st_worker may dispatch during setup. Preserve
     # that error before st_worker's teardown finalizer decides whether its
     # Worker can return to the session pool; its retirement decision consumes
@@ -2051,6 +2076,44 @@ def st_platform(request):
     if not p:
         pytest.skip("--platform required for ST tests")
     return p
+
+
+@pytest.fixture(scope="session")
+def require_mpi():
+    """Return a matching launcher, with optional native and Worker.init requirements."""
+
+    @cache
+    def require(*, native: bool = False, default_mpich: bool = False) -> str:
+        from simpler.mpi_direct_runtime import _import_mpi, _native_progress_type  # noqa: PLC0415
+        from simpler.mpi_direct_supervisor import _detect_launcher_family, _mpi_vendor_family  # noqa: PLC0415
+
+        launcher = shutil.which("mpirun")
+        if launcher is None:
+            pytest.skip("Direct MPI requires mpirun on PATH")
+        assert launcher is not None
+        try:
+            mpi = _import_mpi()
+            vendor = mpi.get_vendor()[0]
+            if _detect_launcher_family(launcher) != _mpi_vendor_family(vendor):
+                raise RuntimeError(f"MPI launcher does not match mpi4py vendor {vendor}")
+            if default_mpich and (sys.platform != "linux" or vendor != "MPICH"):
+                raise RuntimeError("The default Direct MPI launch path requires Linux with MPICH")
+            if native and _native_progress_type().library_version().strip() != mpi.Get_library_version().strip():
+                raise RuntimeError("Simpler and mpi4py must use the same MPI library")
+        except (OSError, RuntimeError) as exc:
+            pytest.skip(f"Direct MPI prerequisites unavailable: {exc}")
+        return launcher
+
+    return require
+
+
+@pytest.fixture
+def network1_mpi():
+    local_ip = os.environ.get("NETWORK1_LOCAL_IP")
+    rank_python = os.environ.get("NETWORK1_MPI_PYTHON")
+    if not local_ip or not rank_python:
+        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required for Direct MPI Network1 tests")
+    return local_ip, rank_python
 
 
 @pytest.fixture(scope="session")
@@ -2395,10 +2458,11 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 def st_device_ids(request, device_pool, _l2_worker_pool):
     """Allocate device IDs. Use @pytest.mark.device_count(n) to request multiple."""
     marker = request.node.get_closest_marker("device_count")
-    n = marker.args[0] if marker else 1
-    ids = device_pool.allocate(n)
+    n = int(marker.args[0]) if marker and marker.args else 1
+    aligned = marker.kwargs.get("aligned", False) if marker else False
+    ids = device_pool.allocate(n, aligned=aligned)
     if not ids:
-        pytest.fail(f"need {n} devices")
+        pytest.fail(f"need {n} aligned devices" if aligned else f"need {n} devices")
     # Standalone/manual Worker tests can be selected into the same direct
     # pytest process as SceneTestCase classes. A pooled ChipWorker owns the
     # physical device, so retire it before handing that id to an independent

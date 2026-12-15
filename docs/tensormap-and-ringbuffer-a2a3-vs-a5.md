@@ -282,22 +282,27 @@ See the completion and dispatch sources above and [A5 orchestration][a5-orch].
 ### Normal and fatal AICore retirement
 
 Both runtimes use a dedicated fatal latch, per-core retirement ownership,
-grouped EXIT signaling with a shared ACK deadline, register close/readback/drain,
-and an isolated GM return gate. AICore waits for that gate before returning;
-a timed-out, unacknowledged core is not released and requires host recovery.
+grouped EXIT signaling with a shared ACK deadline and an isolated GM return
+gate. AICore waits for that gate before returning. An unacknowledged core
+remains unreleased and requires host recovery.
 
-Stamped A2/A3 TMR confirms retirement with a Core-owned 64-bit GM epoch ACK.
-The Core clears that ACK before its startup report, including replay of the same
-prepared epoch, and publishes it after observing EXIT and completing preceding
-writes. It then only polls the separate CPU-owned post-close release epoch.
-A2/A3 HBG, unstamped A2/A3 TMR and A5 HBG/TMR use a reserved COND nonce chosen
+A2/A3 TMR uses a Core-owned GM `exit_ack`. The Core clears that word before
+publishing its startup report, including on replay, and sets it after observing
+EXIT and completing preceding writes.
+
+A5 HBG Calendar cores clear `Handshake::retired_lifecycle` before publishing
+their startup reports. Active cores write back the work-window endpoints
+before polling for EXIT. Each accepted core echoes the observed EXIT word in
+`retired_lifecycle`. AICPU releases only matching cores and skips register
+window closure and readback.
+
+A2/A3 HBG, A5 TMR and non-calendar A5 HBG use a reserved COND nonce chosen
 to differ from the target physical core's retained value. Those cores complete
-preceding writes, echo the request once, then only poll the GM post-close gate.
-A5 HBG accepts EXIT before the request arrives by waiting for the request;
-its early-failure paths wait for current AICPU EXIT before reading the reused
-control. AICPU clears the entire 64-byte control before READY or EXIT.
-The retirement paths keep exclusive ownership, the shared deadline and
-close/readback/drain/release ordering; a silent core is not released.
+preceding writes and echo the request once.
+
+On register paths, AICPU closes each acknowledged window, reads it back
+and drains the close. All paths use a separate CPU-owned `post_close_release`
+gate for each core.
 See [the freshness contract](hardware/cache-coherency.md#exit-acknowledgement-freshness).
 
 The AICPU initializes the gate tail before handshake. Host descriptor copies
@@ -330,13 +335,15 @@ and records initialization on the cache entry. Matching initialized entries omit
 metadata staging, without requiring a completed user run. Cache invalidation or
 replacement clears that proof. Observed execution errors and ineligible or ordered
 publications revoke readiness. A lane-managed run that omitted a cached arena upload
-while no native run was active revalidates that image after acquiring its execution
-claim and before submission.
+with no active native run, or an A2/A3 Kernel successor that retained the image
+with one predecessor in another slot, revalidates that image after acquiring its
+execution claim and before submission.
 The prepared run records the cache entry generation along with the image addresses
 and size. Replacement or invalidation advances the generation, including replacement
 that keeps the same addresses and size. Revoking readiness preserves the generation.
-If an earlier result observer revoked readiness, the launch synchronously initializes
-the same image again under its exclusive claim. An invalid identity or failed copy,
+If an earlier result observer revoked readiness, a joined Kernel successor releases
+its claim and stays prepared. After the predecessor retires, an ordinary launch
+synchronously initializes the same image under its exclusive claim. An invalid identity or failed copy,
 including capture refusal during the refresh, refuses launch before any user work is
 submitted. The caller must finalize and prepare again. Capture refusal during prepare
 preserves ordinary publication. A fresh synchronous initialization does not depend
@@ -359,18 +366,17 @@ An enqueued image is not evidence that a captured graph has executed. The defaul
 image is approximately 24.7 MB per run; the run retains a host snapshot and pinned
 upload storage through its existing resource lifetime.
 
-The two construct that ordering differently, because their stream shapes differ.
-A5 aggregates, so a successor's AICPU payload enters one stream's FIFO behind
-the predecessor's whole-operator boundary record. A2/A3 keeps the AICPU and
-AICore streams distinct — the AICPU Run kernel spins in the handshake until the
-AICore workers publish, so the two must be dispatched concurrently — and splits
-the ordering across them: the successor's AICore stream takes an event wait on
-the predecessor's whole-operator boundary, while the successor's AICPU op is
-ordered by the AICPU stream's own FIFO behind the predecessor's payload, its
-own-AICore-boundary wait, its whole-operator marker and its boundary record. The
-own-AICore wait is queued *after* the AICPU payload for the handshake reason
-above, and a predecessor that published no whole-operator boundary is refused as
-a join target.
+On both A2/A3 and A5, a joined successor waits on the predecessor's
+whole-operator boundary on the successor's AICPU stream (the caller stream
+when supplied). The two runs need not share a FIFO. The successor records
+proof of wait consumption on that same stream before the entry fork orders
+its AICore work. A predecessor without a whole-operator boundary is not a
+valid join target.
+
+The wait for a run's **own** AICore completion is separate. It follows the
+AICPU payload and precedes the whole-operator boundary record on the AICPU
+stream. On A2/A3 the AICPU Run kernel needs the AICore workers to publish
+during the handshake, so the two kernels must be able to run concurrently.
 
 Both therefore read failure details only from the run's own retained published
 result. A missing or short result leaves the execution error intact rather than

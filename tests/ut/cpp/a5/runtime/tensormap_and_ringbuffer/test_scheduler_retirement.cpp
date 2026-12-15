@@ -105,6 +105,9 @@ public:
         for (int i = 0; i < kCores; ++i)
             context.core_exec_states_[i].reg_addr = i + 1;
     }
+    static uint64_t reg_addr(const SchedulerContext &context, int worker) {
+        return context.core_exec_states_[worker].reg_addr;
+    }
     static void start_assignment(SchedulerContext &context, int owner) { context.core_trackers_[owner].init(1); }
     static bool fatal(const SchedulerContext &context) { return context.fatal_shutdown_started_.load(); }
     static void fail_handshake(SchedulerContext &context) { context.handshake_failed_.store(true); }
@@ -141,7 +144,6 @@ protected:
     std::unique_ptr<Runtime> runtime = std::make_unique<Runtime>();
 
     void SetUp() override {
-        set_platform_run_result(0, 0);
         nonce_batches = 0;
         retirement_batches = 0;
         deadlines = 0;
@@ -159,6 +161,15 @@ protected:
         runtime->dev.serial_orch_sched = false;
         ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
     }
+    Handshake *open_assigned_cores() {
+        SchedulerRetirementTestPeer::open_cores(*context);
+        context->assign_own_clusters(0);
+        context->assign_own_clusters(1);
+        auto *workers = runtime->get_workers();
+        for (int i = 0; i < kCores; ++i)
+            workers[i].aicore_done = i + 1;
+        return workers;
+    }
     void expect_once() {
         for (int i = 0; i < kCores; ++i)
             EXPECT_EQ(retirements[i].load(), 1) << "core " << i;
@@ -169,8 +180,6 @@ class SchedulerHandshakeCursors : public SchedulerRetirement,
                                   public testing::WithParamInterface<bool> {};
 
 TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayloadPublication) {
-    constexpr uint64_t epoch = 17;
-    set_platform_run_result(0, epoch);
     std::array<uint64_t, kCores> regs{};
     auto *workers = runtime->get_workers();
     for (int i = 0; i < kCores; ++i) {
@@ -178,7 +187,6 @@ TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayload
         regs[physical_id] = physical_id + 1;
         workers[i].physical_core_id = physical_id;
         workers[i].aicore_done = i + 1;
-        workers[i].report_epoch = epoch;
         workers[i].task = 0;
         reports_by_physical_id[physical_id] = &workers[i];
     }
@@ -197,6 +205,50 @@ TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayload
     EXPECT_EQ(workers[0].task, 0u);
     for (int physical_id = 0; physical_id < kCores; ++physical_id)
         EXPECT_EQ(start_cursors[physical_id], physical_id == kCores - 1 ? 0 : 1);
+}
+
+TEST_P(SchedulerHandshakeCursors, ReplayWaitsForNewReportsAtTheSameAddress) {
+    const bool owned = GetParam();
+    runtime->dev.serial_orch_sched = !owned;
+    std::array<uint64_t, kCores> regs{};
+    auto *workers = runtime->get_workers();
+    for (int replay = 0; replay < 2; ++replay) {
+        SCOPED_TRACE(replay);
+        const auto physical_id = [replay](int i) {
+            return replay == 0 ? i : kCores - 1 - i;
+        };
+        ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+        for (int i = 0; i < kCores; ++i) {
+            // The next Core has not started yet. A captured launch reuses the previous report storage.
+            ASSERT_FALSE(aicore_report_accepted(&workers[i])) << "worker " << i;
+            const int id = physical_id(i);
+            regs[id] = id + 1;
+            reports_by_physical_id[id] = &workers[i];
+            workers[i].physical_core_id = id;
+            workers[i].core_type = i < 2 ? CoreType::AIC : CoreType::AIV;
+            workers[i].aicore_done = i + 1;
+        }
+        if (owned) {
+            for (int owner = 0; owner < 2; ++owner) {
+                context->handshake_owned_clusters(runtime.get(), owner, 2);
+                context->assign_own_clusters(owner);
+            }
+        } else {
+            for (int thread = 0; thread < 3; ++thread)
+                context->handshake_partition(runtime.get(), thread, 3);
+            ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
+        }
+        ASSERT_FALSE(context->handshake_failed());
+        for (int i = 0; i < kCores; ++i) {
+            EXPECT_EQ(SchedulerRetirementTestPeer::reg_addr(*context, i), regs[physical_id(i)]);
+        }
+        ASSERT_EQ(context->shutdown(0), 0);
+        ASSERT_EQ(context->shutdown(1), 0);
+        for (int i = 0; i < kCores; ++i) {
+            EXPECT_EQ(workers[i].aicore_done, 0u);
+        }
+        context->deinit();
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(ContiguousAndOwnedClusters, SchedulerHandshakeCursors, testing::Bool());
@@ -272,22 +324,22 @@ TEST_F(SchedulerRetirement, IdleStallSnapshotDoesNotReadRegisters) {
 }
 
 TEST_F(SchedulerRetirement, EmergencyUsesOneBatchAndDeadlineAcrossOwners) {
-    SchedulerRetirementTestPeer::open_cores(*context);
-    context->assign_own_clusters(0);
-    context->assign_own_clusters(1);
+    auto *workers = open_assigned_cores();
     silent_core = true;
     EXPECT_EQ(context->retire_all_cores(), -1);
+    for (int i = 0; i < kCores; ++i)
+        EXPECT_EQ(workers[i].aicore_done, i == 0 ? 1u : 0u) << "worker " << i;
     expect_once();
     EXPECT_EQ(retirement_batches.load(), 1);
     EXPECT_EQ(deadlines.load(), 1);
 }
 
 TEST_F(SchedulerRetirement, OverlappingCoreSetsAreClaimedIndependently) {
-    SchedulerRetirementTestPeer::open_cores(*context);
-    context->assign_own_clusters(0);
-    context->assign_own_clusters(1);
+    auto *workers = open_assigned_cores();
     const int32_t subset[] = {0, 3, 0};
     EXPECT_EQ(context->retire_cores(subset, 3), 0);
+    for (int i = 0; i < kCores; ++i)
+        EXPECT_EQ(workers[i].aicore_done, (i == 0 || i == 3) ? 0u : i + 1u) << "worker " << i;
     EXPECT_EQ(context->retire_all_cores(), 0);
     expect_once();
     EXPECT_EQ(retirement_batches.load(), 2);
@@ -527,7 +579,6 @@ TEST_F(SchedulerRetirement, InitializationClearsRequestAndReleaseForEveryCore) {
 }
 
 TEST_F(SchedulerRetirement, NativeRetirementUsesNonceAfterAssignment) {
-    set_platform_run_result(0, 42);
     SchedulerRetirementTestPeer::open_cores(*context);
     context->assign_own_clusters(0);
     context->assign_own_clusters(1);

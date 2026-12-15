@@ -21,7 +21,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import NamedTuple
 
-from hscb_limits import _clock, _member_timings
+from hscb_limits import _check_board, _clock, _member_timings, _read_prepared, _round_trace
+from hscb_pair import l0_samples
 from hscb_smoke import NATIVE_RUNNER, device_lock, native_host_arch, verify_host_elf
 from peer_ipc0 import fingerprint, identify_board, read_json, run_native
 from run_full_wave import HERE, REPO, RUNTIME
@@ -44,9 +45,8 @@ OPERATIONS = {
     "clear_lm_head_signals": 8,
 }
 COMM_BLOCKS = ((), (40, 60), (7,), (8,), (8,), (64,), (1,), (1,), (1,))
-PASSES = {"normal": (0, 3), "l2": (2, 1), "drop": (0, 1)}
-ARMS = {"B": 1, "C": 2, "D": 3}
-COMPARISONS = {name: (2, 3) for name in ARMS}
+PASSES = {"normal": (0, 10), "l2": (2, 3), "drop": (0, 1)}
+WARMUP = {"normal": 1, "l2": 0, "drop": 0}
 
 
 class Row(NamedTuple):
@@ -173,15 +173,15 @@ def audit(raw, dependencies):
         "calendar",
     ) or Counter(meta["core_types"]) != {"aic": 54, "aiv": 54}:
         raise ValueError("Expected the 54C + 54V A6 L2 calendar")
-    if events["dropped"] or events["unmatched_deferred_updates"] or len({e["run_epoch"] for e in records}) != 1:
+    if events["dropped"] or events["unmatched_deferred_updates"] or not records:
         raise ValueError("Incomplete Lowlat L2 events")
     timings = _member_timings(raw)
     if set(timings) != set(range(len(rows))) or len(raw["aicore_tasks"]) != EXECUTIONS:
         raise ValueError("Incomplete Lowlat execution set")
     members = defaultdict(list)
-    for worker, task, _, _, _, _, epoch, block, count in raw["aicore_tasks"]:
-        if epoch != records[0]["run_epoch"] or not 0 <= worker < 108 or count != rows[task].blocks:
-            raise ValueError("Worker, block count or epoch mismatch")
+    for worker, task, _, _, _, _, block, count in raw["aicore_tasks"]:
+        if not 0 <= worker < 108 or count != rows[task].blocks:
+            raise ValueError("Worker or block count mismatch")
         members[task].append((block, worker))
     for task, row in enumerate(rows):
         actual = Counter((b, meta["core_types"][w]) for b, w in members[task])
@@ -212,6 +212,15 @@ def audit(raw, dependencies):
             e.get("wait_source", "none") for e in ends_only if e["task_id"] in projections
         ),
         "projection_hscb_pairs": sum(b in waits for _, b in links),
+        "projection_hscb_members": len(
+            {
+                (e["task_id"], e["worker_id"], e["block_index"])
+                for e in records
+                if e["kind"] == "hscb_wait_satisfied" and e["task_id"] in projections
+            }
+        ),
+        "projection_members": sum(len(timings[b]) for b in projections),
+        "kernel_window_us": (max(ends.values()) - min(starts.values())) * us,
         "projection_first_start_mean_us": statistics.mean(gaps),
         "projection_first_start_p50_us": statistics.median(gaps),
         "projection_first_start_p95_us": sorted(gaps)[(95 * len(gaps) - 1) // 100],
@@ -247,7 +256,7 @@ def compile_case(bundle, runner):
     host = bundle / "orchestration.so"
     host.write_bytes(compiler.compile_orchestration(RUNTIME, str(SOURCE / "schedule.cpp")))
     verify_host_elf(host, native_host_arch())
-    spec = ["7 1 3 3 0 0 0 0", "2"]
+    spec = ["6 1 3 3 0 0 0", "2"]
     for kid, (source, core) in enumerate((("cube.cpp", "aic"), ("vector.cpp", "aiv"))):
         elf = compiler.compile_incore(
             str(SOURCE / source), core_type=core, pto_isa_root=str(REPO / "build/pto-isa"), extra_include_dirs=includes
@@ -260,7 +269,7 @@ def compile_case(bundle, runner):
         [runner, "--assemble-orchestration", "kernels.txt", host.name, "callable.bin"], cwd=bundle, check=True
     )
     layout = json.loads(subprocess.check_output([runner, "--describe-layout", bundle / "callable.bin"]))
-    if layout["signature"] != [1, 3, 3, 0, 0, 0, 0] or len(layout["kernels"]) != 2:
+    if layout["signature"] != [1, 3, 3, 0, 0, 0] or len(layout["kernels"]) != 2:
         raise ValueError("Invalid Lowlat callable")
     image = (bundle / "callable.bin").read_bytes()
     for kid, core in enumerate(("aic", "aiv")):
@@ -273,24 +282,23 @@ def compile_case(bundle, runner):
             raise ValueError(f"Wrong executable or completion contract for {core}")
 
 
-def write_inputs(bundle, rows, rounds, drop, policy=0):
+def write_inputs(bundle, rows, rounds, drop):
     data = pack(rows)
     (bundle / "schedule.bin").write_bytes(data)
     (bundle / "zero.bin").write_bytes(b"\x00")
     (bundle / "rank0.txt").write_text(
         "\n".join(
             [
-                "DSV41_LOWLAT_V2",
+                "DSV41_LOWLAT_V1",
                 "1 0",
                 "3",
                 f"HOST 2 {len(data)} 1 {len(data) // 4} RAW schedule.bin",
                 f"DEVICE 2 {EXECUTIONS * 4} 1 {EXECUTIONS} REPEAT zero.bin",
                 f"DEVICE 2 {WORDS * 4} 1 {WORDS} RAW run0/window.bin",
-                "4",
+                "3",
                 f"VALUE {len(rows)}",
                 "VALUE 0",
                 "VALUE 0",
-                f"VALUE {policy}",
                 "VALIDATE_ZERO 0",
                 "",
             ]
@@ -312,7 +320,7 @@ def files(root):
     }
 
 
-def prepare(root):
+def prepare(root, shared=None):
     from source_python import select_checkout  # noqa: PLC0415
 
     select_checkout()
@@ -328,7 +336,14 @@ def prepare(root):
         verify(target)
         print("Verified existing Lowlat package", target)
         return
-    _, receipt, tools = build_tools(native_host_arch())
+    if shared is None:
+        _, receipt, tools = build_tools(native_host_arch())
+    else:
+        record = _read_prepared(shared)
+        if record["checkout_revision"] != revision():
+            raise ValueError("The shared runner comes from a different checkout")
+        receipt = record["runtime_receipt"]
+        tools = {k: shared / k for k in record["files"] if k.startswith(("bin/", "lib/"))}
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp) / "prepared"
         for name, path in tools.items():
@@ -336,10 +351,10 @@ def prepare(root):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, dest)
         compile_case(stage / "local", stage / NATIVE_RUNNER)
-        for name, (_, rounds) in {**PASSES, **COMPARISONS}.items():
+        for name, (_, rounds) in PASSES.items():
             bundle = stage / name
             shutil.copytree(stage / "local", bundle)
-            write_inputs(bundle, rows, rounds, name == "drop", ARMS.get(name, 0))
+            write_inputs(bundle, rows, WARMUP[name] + rounds, name == "drop")
         build = {"runtime": receipt, "revision": revision(), "inputs": files(SOURCE), "files": files(stage)}
         (stage / "build.json").write_text(json.dumps(build, indent=2))
         stage.rename(target)
@@ -363,25 +378,48 @@ def verify(target):
 
 
 def report_l2(folder):
-    (path,) = (folder / "rank0/run0").glob("chip_swimlane_records*.json")
-    graph = read_json(path.parent / "deps.json")
-    edges = {(int(e["pred"]), int(e["succ"])) for e in graph["edges"]}
-    summary = audit(read_json(path), edges)
-    (folder / "handoffs.json").write_text(json.dumps(summary, indent=2) + "\n")
-    summary["projection_pairs"] = len(summary.pop("projection_links"))
-    return summary
+    captures = []
+    for i in range(PASSES["l2"][1]):
+        path = _round_trace(folder / "rank0", i)
+        graph = read_json(path.parents[2] / "deps.json")
+        edges = {(int(e["pred"]), int(e["succ"])) for e in graph["edges"]}
+        captures.append(audit(read_json(path), edges))
+    (folder / "handoffs.json").write_text(json.dumps(captures, indent=2) + "\n")
+    gaps = [link["gap_us"] for c in captures for link in c["projection_links"]]
+    return {
+        "executions": captures[0]["executions"],
+        "dependencies": captures[0]["dependencies"],
+        "hscb_groups": [c["hscb_groups"] for c in captures],
+        "hscb_waits": [c["hscb_waits"] for c in captures],
+        "kernel_window_us": statistics.mean(c["kernel_window_us"] for c in captures),
+        "projection_pairs": len(gaps),
+        "projection_hscb_pairs": sum(c["projection_hscb_pairs"] for c in captures),
+        "projection_members": sum(c["projection_members"] for c in captures),
+        "projection_hscb_members": sum(c["projection_hscb_members"] for c in captures),
+        "projection_first_start_mean_us": statistics.mean(gaps),
+        "projection_first_start_p50_us": statistics.median(gaps),
+        "projection_first_start_p95_us": sorted(gaps)[(95 * len(gaps) - 1) // 100],
+        "projection_wait_sources": sum((c["projection_wait_sources"] for c in captures), Counter()),
+        "wait_sources": sum((c["wait_sources"] for c in captures), Counter()),
+    }
 
 
 def run(root, name, feedback):
     target = root / "prepared"
     build = verify(target)
     folder = root / name
-    level, rounds = COMPARISONS[name] if name in ARMS else PASSES[name]
-    feedback.update(revision=build["revision"], action=name, rounds=rounds)
-    if name in ARMS:
-        feedback["package"] = fingerprint(target / "build.json")
+    level, rounds = PASSES[name]
+    warmup = WARMUP[name]
+    feedback.update(
+        revision=build["revision"],
+        action=name,
+        rounds=rounds,
+        warmup=warmup,
+        package=fingerprint(target / "build.json"),
+    )
     with device_lock():
         board = identify_board(target / "bin/cntnotify_probe")
+        _check_board(board)
         feedback["board"] = board
         result = run_native(
             target / NATIVE_RUNNER,
@@ -391,16 +429,28 @@ def run(root, name, feedback):
             board["device"],
             folder,
             level=level,
-            warmup=0,
+            warmup=warmup,
+            disable_pgo=True,
             rounds=rounds,
         )
-    if result["execution"] != "lowlat_no_pgo" or result["rounds"] != rounds:
+    if (
+        result["execution"] != "lowlat"
+        or result["rounds"] != rounds
+        or result["warmup"] != warmup
+        or result["pgo_enabled"] is not False
+    ):
         raise ValueError("Missing Lowlat PGO bypass or round count")
     feedback.update(pgo=False, checks=[])
-    for i in range(rounds):
+    for i in range(warmup + rounds):
         captured = folder / "rank0" / f"run{i}"
         stamps, window = (array("i", (captured / f"{index}.bin").read_bytes()) for index in (1, 2))
-        feedback["checks"].append(observe(stamps, window, i, name == "drop"))
+        checked = observe(stamps, window, i, name == "drop")
+        if i >= warmup:
+            feedback["checks"].append(checked)
+    if name == "normal":
+        samples = l0_samples(folder / "rank0", warmup, rounds)
+        feedback["l0_us"] = {key: statistics.mean(row[key] for row in samples) for key in ("aicore_us", "device_us")}
+        feedback["samples"] = samples
     if name == "l2":
         feedback.update(report_l2(folder))
 
@@ -410,9 +460,9 @@ def summary(root):
     for name, data in reports.items():
         if not data["passed"] or data["action"] != name or data["rounds"] != PASSES[name][1]:
             raise ValueError(f"Check {name}/feedback.json before reporting")
-        if data["pgo"] or len(data["checks"]) != data["rounds"]:
+        if data["warmup"] != WARMUP[name] or data["pgo"] or len(data["checks"]) != data["rounds"]:
             raise ValueError(f"Unexpected PGO setting or incomplete round checks for {name}")
-    if len({(r["revision"], r["board"]["soc"], r["board"]["device"]) for r in reports.values()}) != 1:
+    if len({(r["revision"], r["package"], r["board"]["soc"], r["board"]["device"]) for r in reports.values()}) != 1:
         raise ValueError("The three passes must use the same device and revision")
     normal, l2, drop = reports["normal"], reports["l2"], reports["drop"]["checks"][0]
     first = normal["checks"][0]
@@ -421,11 +471,15 @@ def summary(root):
         [
             f"- DS4.1 Lowlat · {normal['revision'][:10]} · {board['soc']} · device {board['device']} · PGO off",
             f"- 正常 {normal['rounds']} 轮通过，每轮 {first['stamps_checked']} 条记录、{first['packets_checked']} 包",
-            f"- L2 通过，{l2['executions']} 个成员、{l2['dependencies']} 条依赖，"
+            f"- L0 AICore / Device 均值 {normal['l0_us']['aicore_us']:.3f} / {normal['l0_us']['device_us']:.3f} µs",
+            f"- L2 {l2['rounds']} 轮，窗口均值 {l2['kernel_window_us']:.3f} µs，"
+            f"每轮 {l2['executions']} 个成员、{l2['dependencies']} 条依赖，"
             f"整图 HSCB {l2['hscb_groups']} 组、{l2['hscb_waits']} 条等待满足事件",
             f"- O-A → O-B 均值 / P50 / P95 为 {l2['projection_first_start_mean_us']:.3f} / "
             f"{l2['projection_first_start_p50_us']:.3f} / {l2['projection_first_start_p95_us']:.3f} µs，"
             f"O-B 中观察到 HSCB 等待的交接为 {l2['projection_hscb_pairs']}/{l2['projection_pairs']}",
+            f"- O-B 成员 HSCB 等待覆盖 {l2['projection_hscb_members']}/{l2['projection_members']}，"
+            f"全图等待标签 {json.dumps(l2['wait_sources'], sort_keys=True)}",
             f"- O-B 各等待标签的成员数 {json.dumps(l2['projection_wait_sources'], sort_keys=True)}",
             f"- 丢通知通过，来源 1 计数 {drop['mesh_source_1']}/88，缺 {drop['missing_stamps']} 条执行记录，"
             f"{drop['first_mesh_timeouts']} 个块报告超时，末尾清理戳 {drop['cleanup_stamp']}",
@@ -435,7 +489,7 @@ def summary(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", *PASSES, *ARMS, "report"))
+    parser.add_argument("action", choices=("prepare", *PASSES, "report"))
     parser.add_argument("root", type=Path)
     args = parser.parse_args()
     root = args.root.resolve()

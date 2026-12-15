@@ -14,14 +14,16 @@
 
 // Local linkage keeps the register writes specific to this ISA object.
 static inline __aicore__ void init_incore_registers() {
-    set_atomic_none();
 #if defined(SIMPLER_PLATFORM_A6)
+    set_atomic_none();
     set_mask_norm();
 #endif
     constexpr uint64_t single_copy = (1ULL << 21) | 1ULL;
     constexpr uint64_t pmu_enable = 1ULL;
     constexpr uint64_t fp_saturation = 1ULL << 48;
     constexpr uint64_t default_ctrl = (1ULL << 60) | (1ULL << 3);
+    // This write also clears CTRL[8:6] (atomic mode). Only the PMU and
+    // saturation settings are inherited from the previous kernel.
     set_ctrl((get_ctrl() & (fp_saturation | pmu_enable)) | default_ctrl);
 #if !defined(SIMPLER_PLATFORM_A6)
     set_st_atomic_cfg(0b00100100);

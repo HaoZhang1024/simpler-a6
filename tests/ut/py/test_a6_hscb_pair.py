@@ -32,7 +32,7 @@ def trace(runtime="percounter", *, peer=True, hscb=True):
             for role in roles:
                 c = b + (54 if role == "aiv" else 0)
                 start = 1000 * (t + 1) + b
-                rows.append([c, t, 0, start, start + 100, 0, 7, b, blocks])
+                rows.append([c, t, 0, start, start + 100, 0, b, blocks])
     common = {"run_epoch": 7, "token": 51, "block_index": 0}
     events = []
     if runtime == "percounter" and peer:
@@ -89,7 +89,8 @@ class HscbPairTest(unittest.TestCase):
                     if missing and n == 1:
                         continue
                     dest = rank / f"run{n}"
-                    dest.mkdir()
+                    dest = dest / "recording_0/execution_1"
+                    dest.mkdir(parents=True)
                     (dest / "chip_swimlane_records.json").write_text(json.dumps(trace(runtime, peer=peer, hscb=hscb)))
             else:
                 delta = -1000 if libraries == self.args.hscb else 0
@@ -170,7 +171,7 @@ class HscbPairTest(unittest.TestCase):
         sink = {"task_id": 5, "group": 0, "target": 434, "observed": 434}
         events.update(hscb_group_count=1, hscb_terminal=[sink], unmatched_deferred_updates=0)
         raw["aicpu_lifecycle_records"] = [{"sinks_observed_cycles": 8000}]
-        events["records"].extend({"run_epoch": row[6], "worker_id": row[0], "task_id": row[1],
+        events["records"].extend({"run_epoch": 7, "worker_id": row[0], "task_id": row[1],
                                   "kind": "kernel_end", "cycles": row[4]} for row in raw["aicore_tasks"])
         path = self.args.bundle / "own.json"
         path.write_text(json.dumps(raw))

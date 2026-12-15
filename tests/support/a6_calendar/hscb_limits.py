@@ -34,7 +34,7 @@ from hscb_smoke import (
     verify_round,
 )
 from peer_ipc0 import fingerprint, identify_board, read_json, run_native
-from run_full_wave import CLUSTERS, REPO, RUNTIME, STAGES, initial_and_expected
+from run_full_wave import CLUSTERS, REPO, RUNTIME, STAGES, _capture_file, initial_and_expected
 
 WARMUP = 1
 ROUNDS = 10
@@ -187,7 +187,7 @@ def _member_timings(raw):
     """Join the kernel events to the independently validated worker/block layout."""
     members = {
         (task, worker, block, count): (start, end)
-        for worker, task, _, start, end, _, _, block, count in raw["aicore_tasks"]
+        for worker, task, _, start, end, _, block, count in raw["aicore_tasks"]
     }
     stages = defaultdict(list)
     for row in raw["calendar_task_events"]["records"]:
@@ -225,7 +225,7 @@ def _compare_summaries(actual, models):
 
 def analyze_trace(path):
     proof = verify_round(path)
-    deps = read_json(path.parent / "deps.json")
+    deps = read_json(path.parents[2] / "deps.json")
     if {(edge["pred"], edge["succ"]) for edge in deps["edges"]} != {(str(pred), str(succ)) for pred, succ in EDGES}:
         raise ValueError(f"{path.parent}: expected exactly the six-stage chain dependencies")
     raw = read_json(path)
@@ -326,6 +326,7 @@ def _verify_numeric(folder, device, level, warmup, rounds, case):
     required = {
         "passed": True,
         "numerical_validation": True,
+        "pgo_enabled": True,
         "snapshot_inputs": True,
         "isolated_case": True,
         "original_kernels": case["kernel_count"],
@@ -350,11 +351,7 @@ def _verify_numeric(folder, device, level, warmup, rounds, case):
 
 
 def _round_trace(rank, run):
-    folder = rank / f"run{run}"
-    paths = sorted(folder.glob("chip_swimlane_records*.json"))
-    if len(paths) != 1:
-        raise ValueError(f"{folder}: expected exactly one L2 trace, got {len(paths)}")
-    return paths[0]
+    return _capture_file(rank / f"run{run}")
 
 
 def _clock(raw):
@@ -369,7 +366,7 @@ def read_replay_task_map(path, source):
     # original SUBMIT and DUMMY records are nodes of the scheduling model.
     expected = set(source["task_ids"])
     task_map = {}
-    for line in (path.parent / "source-task-map.txt").read_text().splitlines():
+    for line in (path.parents[2] / "source-task-map.txt").read_text().splitlines():
         original, task = map(int, line.split())
         if original not in expected:
             continue
@@ -386,14 +383,12 @@ def _validate_model_members(path, raw, case):
     core_types = raw["metadata"]["core_types"]
     tasks = defaultdict(Counter)
     seen = set()
-    epochs = set()
-    for worker, task, _, start, end, _, epoch, block, blocks in raw["aicore_tasks"]:
+    for worker, task, _, start, end, _, block, blocks in raw["aicore_tasks"]:
         if not 0 <= worker < len(core_types) or not 0 <= block < blocks or not 0 < start < end:
             raise ValueError(f"{path}: invalid AICore worker timing")
         if (task, worker, block) in seen:
             raise ValueError(f"{path}: duplicate AICore member")
         seen.add((task, worker, block))
-        epochs.add(epoch)
         tasks[task][block, core_types[worker], blocks] += 1
     expected = {}
     for stage in case["source"]["stages"]:
@@ -402,9 +397,8 @@ def _validate_model_members(path, raw, case):
         expected[task_map[stage["source_task_id"]]] = Counter(
             (block, role, blocks) for block in range(blocks) for role in roles
         )
-    if len(seen) != case["source"]["executions"] or tasks != expected or len(epochs) != 1:
+    if len(seen) != case["source"]["executions"] or tasks != expected:
         raise ValueError(f"{path}: physical members differ from the prepared replay plan")
-    return epochs.pop()
 
 
 def analyze_model_trace(path, case):
@@ -419,14 +413,10 @@ def analyze_model_trace(path, case):
     ):
         raise ValueError(f"{path}: expected a full A6 L2 HBG calendar trace")
     hz = _clock(raw)
-    epoch = _validate_model_members(path, raw, case)
+    _validate_model_members(path, raw, case)
     events = raw["calendar_task_events"]
     rows = events["records"]
-    if (
-        events["dropped"] != 0
-        or events.get("unmatched_deferred_updates") != 0
-        or any(row["run_epoch"] != epoch for row in rows)
-    ):
+    if events["dropped"] != 0 or events.get("unmatched_deferred_updates") != 0:
         raise ValueError(f"{path}: truncated or inconsistent calendar events")
     timings = _member_timings(raw)
     groups = events.get("hscb_group_count", 0)
@@ -449,7 +439,6 @@ def analyze_model_trace(path, case):
         "kernel_window_cycles": end - start,
         "timing_us": {"kernel_window": (end - start) * 1_000_000 / hz},
         "proof": {
-            "epoch": epoch,
             "members": sum(map(len, timings.values())),
             "hscb_group_count": groups,
             "hscb_waits": sorted(waits),
@@ -716,7 +705,7 @@ def main(argv=None):
     grid_cmd = commands.add_parser("grid", help="replay optional fixed-worker and typed-capacity models from L2")
     grid_cmd.add_argument("output", type=Path)
     grid_cmd.add_argument("--solver-seconds", type=float, default=3, help="maximum seconds per L2 round")
-    single = commands.add_parser("trace", help="analyze a raw L2 JSON and its sibling deps.json on CPU")
+    single = commands.add_parser("trace", help="analyze a raw L2 JSON and the run’s deps.json on CPU")
     single.add_argument("capture", type=Path)
     args = parser.parse_args(argv)
     try:

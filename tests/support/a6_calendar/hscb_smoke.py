@@ -172,7 +172,6 @@ def verify_round(path):
     raw = read_json(path)
     events = raw["calendar_task_events"]
     rows = events["records"]
-    epoch = raw["aicore_tasks"][0][6]
     members = [blocks * len(roles) for blocks, roles in STAGES]
     expected = {(i, 0, target) for i, target in enumerate(accumulate(members[:-1]), 1)}
     waits = {(r["task_id"], r["group"], r["threshold"]) for r in rows if r["kind"] == "hscb_wait_satisfied"}
@@ -182,7 +181,6 @@ def verify_round(path):
         raw["metadata"].get("platform") != "a6"
         or events["dropped"] != 0
         or events.get("unmatched_deferred_updates") != 0
-        or any(r["run_epoch"] != epoch for r in rows)
         or ends != dict(enumerate(members))
     ):
         raise ValueError(f"Incomplete A6 L2 {path}: kernel_end={ends}, dropped={events['dropped']}")
@@ -196,7 +194,6 @@ def verify_round(path):
     if not any(r.get("sinks_observed_cycles", 0) > 0 for r in lifecycle):
         raise ValueError(f"Missing AICPU sink observation in {path}")
     return {
-        "epoch": epoch,
         "members": members,
         "waits": sorted(waits),
         "terminal": terminal,
@@ -234,7 +231,7 @@ def runs(package, output, feedback, save):
                 run["native_error"] = str(exc)
                 save()
             for i in range(rounds):
-                paths = list((folder / f"rank0/run{i}").glob("chip_swimlane_records*.json"))
+                paths = list((folder / f"rank0/run{i}").glob("recording_*/execution_*/chip_swimlane_records.json"))
                 if len(paths) == 1:
                     try:
                         run["captures"].append(verify_round(paths[0]))

@@ -8,6 +8,16 @@ For orchestration-defined groups and reusable in-kernel `group.sync()`, see
 There is no AICPU component or WSE-specific Python binding. Applications use the
 ordinary `Worker`, `Buffer`, `TaskArgs`, `CallConfig` and `RunHandle` interfaces.
 
+The Host joins the PE threads, checks their return codes and verifies the
+completed task count against the graph. The native call keeps its completion
+status through finalization. After the PE threads finish and the host joins
+them, a late peer cancellation has no effect on the result or on a subsequent
+poll. A successor may reuse the execution slot after
+physical retirement, while each outstanding call keeps the context open for
+late observation and output delivery. WSE does not publish a separate AICPU
+result record. The scheduler and Group services keep their own execution
+identity for graph validation and coordination.
+
 ## Build and test
 
 From the repository root, use a project-local virtual environment and the same
@@ -146,7 +156,7 @@ For example, run the cross-core exchange with all three enabled.
 
 ```sh
 python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
-    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
+    --platform wsesim --manual include --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
 ```
 
 Memory and Sync use the AArch64 DynamoRIO SDK. Set `DYNAMORIO_ROOT` to the installed SDK or put its
@@ -208,6 +218,11 @@ for the last participant from time taken to resume after release. At level 3,
 the additional PE detail track shows individual checks and blocking waits.
 
 Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
+The simulator records the monotonic time when it starts the PEs as
+`pe_start_ns` in that file, `calendar.json` and `chip_swimlane_records.json`.
+When local submissions share a capture directory, each retained PE recording
+has its own filename. The merged trace lists each filename and start time in
+`metadata.recordings`. Two recordings can have the same start time.
 
 ## Implementation boundary
 

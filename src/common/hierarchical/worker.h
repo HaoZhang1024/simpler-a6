@@ -87,10 +87,13 @@ public:
     // the Python child loop.
     // `child_pid` is the forked child servicing `mailbox`, or -1 when the
     // caller owns no waitable child.
-    void
-    add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1);
+    void add_worker(
+        WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
+    );
     void add_next_level_worker(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
     );
 
     // Register a REMOTE_L3 endpoint only after its session runner completed
@@ -107,7 +110,7 @@ public:
     void add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
         const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false
+        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
     );
 
     void set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress);
@@ -264,9 +267,9 @@ public:
     }
     std::vector<ControlResult> broadcast_control_all(
         WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
-        double timeout_s
+        double timeout_s, const std::vector<int32_t> &selected = {}
     ) {
-        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s);
+        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s, selected);
     }
 
 private:
@@ -288,6 +291,7 @@ private:
     // FIFO whose head launches only when every requested worker is idle.
     NextLevelReadyQueues ready_next_level_queues_;
     ReadyQueue ready_sub_queue_;
+    DirectedSubReadyQueues targeted_sub_queues_;
     Orchestrator orchestrator_;
     std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;

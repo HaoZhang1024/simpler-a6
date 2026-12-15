@@ -21,6 +21,7 @@
 #include <vector>
 #include "call_config.h"
 #include "runtime_c_api.h"
+#include "native_run_storage_tag.h"
 #include "task_args.h"
 #include "capture_capacity_observer.h"
 
@@ -56,7 +57,7 @@ public:
     CallConfig config{};
     std::vector<Model> models;
     volatile int32_t accepted = 0;
-    uint64_t epoch = 0;
+    uint64_t sequence = 0;
     bool tmr;
     int device;
     void *input = nullptr;
@@ -198,12 +199,18 @@ public:
                 current.runtime_env.ring_heap[ring] = workspace_bytes / RUNTIME_ENV_RING_COUNT;
         }
         NativeRunDescriptor descriptor{};
-        descriptor.generation = descriptor.run_epoch = descriptor.dispatch_id = ++epoch;
+        descriptor.generation = descriptor.dispatch_id = ++sequence;
         descriptor.accepted_state = &accepted;
         descriptor.accepted_value = 1;
         accepted = 0;
         const int rc = simpler_prepare_caller_run(context, model.run, 0, &args, &current, &descriptor);
-        if (rc != 0) model.run = nullptr;
+        if (rc != 0) {
+            // A terminal refusal must already have rolled back its own resources.
+            uint64_t tag = 0;
+            std::memcpy(&tag, model.run, sizeof(tag));
+            require(tag == kNativeRunPrepareReleasedMagic, "refused-prepare-released");
+            model.run = nullptr;
+        }
         return rc;
     }
     void record(Model &model) {

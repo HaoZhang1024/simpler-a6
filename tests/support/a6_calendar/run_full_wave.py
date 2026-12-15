@@ -60,7 +60,7 @@ def initial_and_expected():
     return initial, expected
 
 
-def _focused_handoff(raw, source, epoch, stages, us_per_tick):
+def _focused_handoff(raw, source, stages, us_per_tick):
     events = raw.get("calendar_task_events")
     if not isinstance(events, dict) or events.get("dropped") != 0:
         raise ValueError(f"{source} lacks a complete calendar event stream for t3->t4")
@@ -68,8 +68,6 @@ def _focused_handoff(raw, source, epoch, stages, us_per_tick):
     issued = []
     inputs_ready = []
     for row in events["records"]:
-        if row["run_epoch"] != epoch:
-            raise ValueError(f"{source} contains a calendar event from another epoch")
         if row["task_id"] == 3 and row["kind"] == "completion_issue" and row["contribution"] == 1:
             issued.append(int(row["cycles"]))
         if row["task_id"] == 4 and row["kind"] == "inputs_ready" and row["cluster_lane"] == 0:
@@ -110,19 +108,15 @@ def measure_swimlane(source, *, runtime=RUNTIME, require_completion_events=True)
         raise ValueError(f"{source} expected {EXECUTIONS} AICore records, got {len(records)}")
 
     by_stage = [[] for _ in STAGES]
-    epochs = set()
     for row in records:
-        if len(row) != 9:
+        if len(row) != 8:
             raise ValueError(f"{source} has an invalid calendar row width {len(row)}")
-        core, stage, _, begin, end, _, epoch, block, block_num = map(int, row)
+        core, stage, _, begin, end, _, block, block_num = map(int, row)
         if not (0 <= core < len(core_types) and 0 <= stage < len(STAGES) and 0 < begin <= end):
             raise ValueError(f"{source} has an invalid worker span {row}")
         if block_num != STAGES[stage][0] or not 0 <= block < block_num:
             raise ValueError(f"{source} has an invalid block index or count {row}")
-        epochs.add(epoch)
         by_stage[stage].append((block, core, begin, end))
-    if len(epochs) != 1:
-        raise ValueError(f"{source} combines multiple run epochs")
 
     stages = []
     for stage, ((blocks, roles), rows) in enumerate(zip(STAGES, by_stage)):
@@ -162,7 +156,7 @@ def measure_swimlane(source, *, runtime=RUNTIME, require_completion_events=True)
         "stages": stages,
         "worker_wall_us": (stages[-1]["last_tick"] - stages[0]["first_tick"]) * us_per_tick,
         "handoff_us": {f"t{i}->t{i + 1}": value for i, value in enumerate(gaps)},
-        "t3_to_t4": _focused_handoff(raw, source, next(iter(epochs)), stages, us_per_tick)
+        "t3_to_t4": _focused_handoff(raw, source, stages, us_per_tick)
         if require_completion_events else None,
     }
 
@@ -224,7 +218,7 @@ def _select_runtime(backend):
 
 
 def _capture_file(directory):
-    paths = sorted(directory.glob("chip_swimlane_records*.json"))
+    paths = sorted(directory.glob("recording_*/execution_*/chip_swimlane_records.json"))
     if len(paths) != 1:
         raise ValueError(f"{directory} should have exactly one raw chip swimlane, found {paths}")
     return paths[0]

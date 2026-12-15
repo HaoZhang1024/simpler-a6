@@ -154,6 +154,9 @@ bool valid_control_name(uint32_t v) {
     case ControlName::MPI_SUB_CONTROL:
     case ControlName::FLUSH_DIAGNOSTICS:
     case ControlName::ALLOC_L2_DEVICE_BUFFER:
+    case ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
+    case ControlName::LEASE_L2_DEVICE_BUFFER:
+    case ControlName::RETIRE_L3_DEVICE_EXPORT:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:
@@ -275,8 +278,9 @@ void validate_desc_against_inline_payload(
 
 }  // namespace
 
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags) {
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none
+) {
     std::vector<HostStagingRange> ranges;
     size_t inline_size = sidecar.inline_payload.size();
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
@@ -284,7 +288,7 @@ plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bo
         const Tensor &ref = args.tensor(i);
         if (!is_fork_host_buffer(ref.buffer) || (!sidecar.tensors.empty() && sidecar.tensors[index].present)) continue;
         const auto transfer = args.transfer(i);
-        if (transfer != TensorTransfer::H2D && !(use_task_tags && transfer == TensorTransfer::NONE)) {
+        if (transfer != TensorTransfer::H2D && !(allow_host_none && transfer == TensorTransfer::NONE)) {
             throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
         }
         const uint64_t size = tensor_extent_bytes(ref);
@@ -428,6 +432,7 @@ std::vector<uint8_t> encode_call_config(const CallConfig &config) {
     put_i32(out, config.enable_dep_gen);
     put_i32(out, config.enable_scope_stats);
     put_i32(out, config.core_swimlane_ring_size_mib);
+    put_i32(out, config.calendar_pgo_mode);
     put_string(out, call_config_prefix(config), MAX_STRING_BYTES, "CallConfig.output_prefix");
     return out;
 }
@@ -442,6 +447,7 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
     config.enable_dep_gen = get_i32(data, size, offset);
     config.enable_scope_stats = get_i32(data, size, offset);
     config.core_swimlane_ring_size_mib = get_i32(data, size, offset);
+    config.calendar_pgo_mode = get_i32(data, size, offset);
     std::string prefix = get_string(data, size, offset, MAX_STRING_BYTES, "CallConfig.output_prefix");
     ensure(prefix.size() < sizeof(config.output_prefix), "remote_wire: CallConfig.output_prefix is too long");
     std::memset(config.output_prefix, 0, sizeof(config.output_prefix));

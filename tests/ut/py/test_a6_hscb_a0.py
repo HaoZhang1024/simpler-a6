@@ -33,15 +33,15 @@ def trace(arm, *, moved=False, peer=False, terminal=434):
             for role in roles:
                 core = block + (54 if role == "aiv" else 0) + int(moved and task == 4)
                 start = (task + 1) * 1000 + block
-                workers.append([core, task, len(workers), start, start + 100, 0, 7, block, blocks])
-                events.append({"run_epoch": 7, "task_id": task, "kind": "kernel_end", "cycles": start + 100})
+                workers.append([core, task, len(workers), start, start + 100, 0, block, blocks])
+                events.append({"task_id": task, "kind": "kernel_end", "cycles": start + 100})
     section = {"records": events, "dropped": 0, "unmatched_deferred_updates": 0}
     if peer and arm == "A0":
-        events.append({"run_epoch": 7, "task_id": 3, "kind": "peer_dmb_published", "cycles": 4200})
+        events.append({"task_id": 3, "kind": "peer_dmb_published", "cycles": 4200})
     if arm == "B":
         for task, threshold in enumerate(accumulate(comparison.MEMBERS[:-1]), 1):
             events.append(
-                {"run_epoch": 7, "task_id": task, "kind": "hscb_wait_satisfied", "group": 0, "threshold": threshold}
+                {"task_id": task, "kind": "hscb_wait_satisfied", "group": 0, "threshold": threshold}
             )
         section.update(
             hscb_group_count=1, hscb_terminal=[{"task_id": 5, "group": 0, "target": 434, "observed": terminal}]
@@ -81,8 +81,8 @@ class ComparisonTest(unittest.TestCase):
             rank = folder / "rank0"
             (rank / "host").mkdir(parents=True)
             if level == 2:
-                formal = rank / "run1"
-                formal.mkdir()
+                formal = rank / "run1/recording_0/execution_1"
+                formal.mkdir(parents=True)
                 payload = trace(arm, moved=moved and arm == "B", peer=peer, terminal=terminal)
                 (formal / "chip_swimlane_records.json").write_text(json.dumps(payload), encoding="utf-8")
             notes = []

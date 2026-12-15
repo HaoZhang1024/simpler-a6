@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -113,13 +114,18 @@ int rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes,
     return rtMemcpy(dst, capacity, src, bytes, kind);
 }
 int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind) {
-    if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
-        ++native_admission_transport::control().d2h_calls;
-        native_admission_transport::control().downloads.push_back(src);
-        native_admission_transport::control().d2h_bytes += bytes;
+    auto &control = native_admission_transport::control();
+    {
+        // The DFX reader and the caller can record transfers concurrently.
+        static std::mutex log_mutex;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
+            ++control.d2h_calls;
+            control.downloads.push_back(src);
+            control.d2h_bytes += bytes;
+        }
+        if (kind == RT_MEMCPY_HOST_TO_DEVICE) control.uploads.emplace_back(dst, src);
     }
-    if (kind == RT_MEMCPY_HOST_TO_DEVICE) native_admission_transport::control().uploads.emplace_back(dst, src);
-    const auto &control = native_admission_transport::control();
     if (control.copy_rc != 0 && (control.copy_error_bytes == 0 || control.copy_error_bytes == bytes))
         return control.copy_rc;
     if (bytes > capacity || (bytes && (!dst || !src))) return -2;
@@ -201,7 +207,12 @@ int aclrtDestroyEvent(aclrtEvent p) {
     std::free(p);
     return 0;
 }
-int aclrtRecordEvent(aclrtEvent, aclrtStream) { return 0; }
+int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
+    auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Record, stream, event});
+    return 0;
+}
 int aclrtResetEvent(aclrtEvent, aclrtStream) { return 0; }
 int aclrtQueryEventStatus(aclrtEvent, aclrtEventRecordedStatus *out) {
     *out = native_admission_transport::control().events_complete ? ACL_EVENT_RECORDED_STATUS_COMPLETE :
@@ -215,7 +226,12 @@ int aclrtEventGetTimestamp(aclrtEvent, uint64_t *out) {
     *out = 1;
     return 0;
 }
-int aclrtStreamWaitEvent(aclrtStream, aclrtEvent) { return 0; }
+int aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
+    auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Wait, stream, event});
+    return 0;
+}
 int aclrtSynchronizeStream(aclrtStream stream) { return rtStreamSynchronize(stream); }
 int aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t) { return rtStreamSynchronize(stream); }
 int aclrtGetStreamResLimit(aclrtStream, int, uint32_t *out) {
@@ -246,7 +262,11 @@ int aclrtStreamGetId(aclrtStream, int32_t *out) {
 }
 int aclmdlRICaptureThreadExchangeMode(aclmdlRICaptureMode *mode) {
     auto &c = native_admission_transport::control();
-    if (++c.capture_mode_exchanges == c.fail_capture_mode_exchange) return -872;
+    if (std::this_thread::get_id() == c.caller_thread) {
+        if (++c.capture_mode_exchanges == c.fail_capture_mode_exchange) return -872;
+    } else {
+        ++c.reader_capture_mode_exchanges;
+    }
     static thread_local auto current = ACL_MODEL_RI_CAPTURE_MODE_GLOBAL;
     std::swap(current, *mode);
     return 0;

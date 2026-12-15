@@ -59,6 +59,19 @@ def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
         Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
 
 
+def test_register_validates_callable_pgo_option():
+    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+    worker = Worker(level=2, platform="a2a3sim", runtime="host_build_graph")
+    try:
+        with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+            worker.register(target, disable_pgo=1)  # pyright: ignore[reportArgumentType] -- exercise runtime validation
+        with pytest.raises(ValueError, match="requires a ChipCallable on an A5 host_build_graph"):
+            worker.register(target, disable_pgo=True)
+        assert worker.register(target).hashid
+    finally:
+        worker.close()
+
+
 @pytest.mark.parametrize(
     ("platform", "runtime"),
     [
@@ -180,6 +193,15 @@ def args_for(buffer, *, scalar=True):
     if scalar:
         args.add_scalar(0x8000000000000001)
     return args
+
+
+def test_h2d_preserves_singleton_stride(chip, backing):
+    worker, handle = chip
+    args = TaskArgs()
+    args.add_tensor(Tensor(backing, shapes=(4, 1), strides=(1, 9), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+    worker.run(handle, args)
+    submitted = worker._impl.runs[0].tensor(0)
+    assert tuple(submitted.strides) == (1, 9)
 
 
 def test_host_view_uses_common_materializer_and_closes_import(chip, backing, monkeypatch):

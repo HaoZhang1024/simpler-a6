@@ -29,10 +29,9 @@ def capture_round(path, runtime):
     if platform != "a6" and not (platform is None and field_format):
         raise ValueError(f"Expected an A6 archive: {path}")
     result = measure_swimlane(path, runtime=runtime, require_completion_events=False)
-    epoch = raw["aicore_tasks"][0][6]
     events = calendar_events(raw)
-    epoch_rows = [e for e in events.get("records", []) if e.get("run_epoch") == epoch]
-    records = [e for e in epoch_rows if e.get("task_id") in (3, 4)]
+    rows = events.get("records", [])
+    records = [e for e in rows if e.get("task_id") in (3, 4)]
     # Keep the field build's original event names. An ordinary completion_issue does not identify its transport.
     hscb = [e for e in records if any(word in e["kind"].lower() for word in ("hscb", "scb_", "waitspr"))]
     satisfied = sorted({(e.get("group"), e.get("threshold")) for e in records
@@ -40,10 +39,10 @@ def capture_round(path, runtime):
                         and isinstance(e.get("group"), int) and e["group"] >= 0
                         and isinstance(e.get("threshold"), int) and e["threshold"] > 0})
     members = [s["members"] for s in result["stages"]]
-    checked_waits = {(e.get("task_id"), e.get("group"), e.get("threshold")) for e in epoch_rows
+    checked_waits = {(e.get("task_id"), e.get("group"), e.get("threshold")) for e in rows
                      if e.get("kind") == "hscb_wait_satisfied"}
     expected = {(task, 0, target) for task, target in enumerate(accumulate(members[:-1]), 1)}
-    return {"epoch": epoch, "runtime": runtime, "platform": platform, "members": members,
+    return {"runtime": runtime, "platform": platform, "members": members,
             "field_group0_thresholds_match": checked_waits == expected,
             "t4_waits": satisfied, "t3_t4_peer": inspect_trace(path, sources=(3,), target=4, diamond=False),
             "layout": result["placement_sha256"], "gaps_us": result["handoff_us"],
@@ -145,7 +144,7 @@ def compare(args, report, save):
         if level == 2:
             run["captures"] = []
             for n in range(rounds):
-                paths = list((rank / f"run{n}").glob("chip_swimlane_records*.json"))
+                paths = list((rank / f"run{n}").glob("recording_*/execution_*/chip_swimlane_records.json"))
                 if len(paths) != 1:
                     run.setdefault("missing_l2", []).append({"round": n, "capture_files": len(paths)})
                     save()

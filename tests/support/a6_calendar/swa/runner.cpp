@@ -258,17 +258,19 @@ int run(int argc, char **argv) {
         std::cout << "preserved_original_kernels=" << children.size() << '\n';
         return 0;
     }
-    bool materialize = false, ideal_replay = false;
+    bool materialize = false, ideal_replay = false, disable_pgo = false;
     std::string runtime_name = "host_build_graph";
     if (argc < 10) {
         std::cerr << "usage: native-runner BUNDLE RUNTIME_LIB DEVICE RANK ROOTINFO OUTPUT LEVEL WARMUP ROUNDS "
-                     "[--materialize] [--ideal-replay] [--runtime=host_build_graph|host_build_graph_hscb|percounter|"
+                     "[--materialize] [--ideal-replay] [--disable-pgo] "
+                     "[--runtime=host_build_graph|host_build_graph_hscb|percounter|"
                      "percounter_hscb|tensormap_and_ringbuffer]\n";
         return 2;
     }
     for (int i = 10; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--materialize") materialize = true;
+        else if (option == "--disable-pgo") disable_pgo = true;
         else if (option == "--ideal-replay") ideal_replay = true;
         else if (option == "--runtime=host_build_graph") runtime_name = "host_build_graph";
         else if (option == "--runtime=host_build_graph_hscb") runtime_name = "host_build_graph_hscb";
@@ -310,7 +312,7 @@ int run(int argc, char **argv) {
     std::ifstream manifest(bundle / ("rank" + std::to_string(rank) + ".txt"));
     const auto input_format = read<std::string>(manifest);
     const bool native_moe = input_format == "DSV41_MOE_V1";
-    const bool lowlat = input_format == "DSV41_LOWLAT_V2";
+    const bool lowlat = input_format == "DSV41_LOWLAT_V1";
     if (!native_moe && !lowlat && input_format != "DSV41_NATIVE_V1") throw std::runtime_error("Invalid input manifest");
     if (native_moe && (sliced || snapshot || materialize))
         throw std::runtime_error("Native MoE requires the original Host orchestration");
@@ -339,7 +341,7 @@ int run(int argc, char **argv) {
         host_runtime.string(), (libraries / runtime_name / "libaicpu_kernel.so").string(),
         (libraries / runtime_name / "aicore_kernel.o").string(),
         (libraries / "../dispatcher/libsimpler_aicpu_dispatcher.so").string(), device, &config, false, "", "", false, 0,
-        false, 0, std::nullopt, /*disable_pgo=*/lowlat
+        false, 0, std::nullopt, disable_pgo
     );
     const auto fill = find_device_memset(host_runtime);
     uint64_t comm = 0, comm_context = 0, window = 0;
@@ -534,7 +536,7 @@ int run(int argc, char **argv) {
     for (int iteration = 0; iteration < warmup + rounds + (all_levels ? 2 : 0); ++iteration) {
         const auto label = "run" + std::to_string(iteration);
         if (lowlat) {
-            if (tensor_count != 3 || scalar_count != 4 || !buffers[1].owned || !buffers[2].owned)
+            if (tensor_count != 3 || scalar_count != 3 || !buffers[1].owned || !buffers[2].owned)
                 throw std::runtime_error("Invalid Lowlat arguments");
             args.scalars_[2] = (iteration + 1) * 1000000;
             buffers[2].initial = read_binary(bundle / label / "window.bin");
@@ -575,12 +577,13 @@ int run(int argc, char **argv) {
     }
     worker.finalize();
     HostLogger::get_instance().flush();
-    const char *execution = lowlat     ? "lowlat_no_pgo" :
+    const char *execution = lowlat     ? "lowlat" :
                             native_moe ? "native_moe_host_control" :
                                          (analytical_snapshot ? "analytical_snapshot" : "replay");
     std::ofstream result(output / "result.json");
     result << "{\"passed\":true,\"device\":" << device << ",\"rank\":" << rank << ",\"runtime\":\"" << runtime_name
            << "\""
+           << ",\"pgo_enabled\":" << (disable_pgo ? "false" : "true")
            << ",\"original_kernels\":" << registered->child_count()
            << ",\"isolated_case\":" << (sliced ? "true" : "false")
            << ",\"validated_against_fused_prefix\":" << (sliced && !analytical_snapshot ? "true" : "false")

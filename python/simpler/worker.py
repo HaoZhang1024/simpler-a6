@@ -97,8 +97,12 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     RUNTIME_ENV_RING_COUNT,
     WorkerType,
     _CallArgumentSnapshot,
+    _ChipRun,
     _decode_buffer_descriptor_wire,
     _DeviceBufferInUse,
+    _DeviceLeaseControlNotSent,
+    _DeviceLeaseRejected,
+    _DeviceLeaseReplyPending,
     _emit_host_span,
     _encode_buffer_descriptor_wire,
     _mailbox_load_i32,
@@ -106,10 +110,13 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _mailbox_store_i32,
     _mailbox_store_u64,
     _MpiDirectTransportHub,
+    _publish_staged_and_wait_activate,
     _read_control_copy_request,
     _region_vmm_granularity,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
+    _UnadmittedAllocationError,
+    _worker_host_counter_map_supported,
     _worker_host_mapped_region_ack_cleanup_error,
     _worker_host_mapped_region_import_onboard,
     _worker_host_mapped_region_import_sim,
@@ -141,6 +148,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _NativeRegistration,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -153,7 +161,7 @@ from .buffer import (
     wrap_fork_inherited,
     wrap_vmm_window,
 )
-from .buffer_export import BufferExport
+from .buffer_export import BufferExport, DomainWindowExport
 from .callable_identity import (
     CALLABLE_HASH_DIGEST_BYTES,
     CallableHandle,
@@ -232,9 +240,11 @@ from .comm_provider_control import (
 from .comm_region import (
     MaterializationContext,
     MaterializationError,
+    MaterializationRefusal,
     RegionInstance,
     RegionInstanceRegistry,
     RegionInstanceState,
+    _resolve_delegated_provider_route,
     materialize_region_instance,
     project_region_allocation_spec,
     validate_single_owner_region_shape,
@@ -295,7 +305,12 @@ from .global_comm_domain import (
 )
 from .host_ddr import HostMappingRegistry
 from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, build_l4_mpi_topology
+from .mpi_direct_topology import (
+    MpiDirectExecutorSpec,
+    MpiDirectTopology,
+    build_l4_mpi_topology,
+    supports_mpi_l2_host_none,
+)
 from .mpi_direct_worker_launch import _WorkerMpiLaunch
 from .orchestrator import (
     Orchestrator,
@@ -373,6 +388,9 @@ from .worker_level import WorkerLevel
 from .worker_level import span_prefix as _span_prefix
 from .workspace_config import RdmaConfig
 
+_native_mailbox_load_i32 = _mailbox_load_i32
+_native_mailbox_store_i32 = _mailbox_store_i32
+
 # Upper bound on how long the parent waits for every chip's bootstrap mailbox
 # to leave IDLE.  Well above a realistic HCCL init (seconds) but short enough
 # that a hung child fails the suite instead of the CI job timing out.
@@ -406,14 +424,15 @@ _OFF_ERROR = 4
 _OFF_CALLABLE = 8
 _OFF_CONFIG = 16
 # Packed CallConfig wire layout — must match call_config.h byte for byte:
-# 8 int32 (aicpu_thread_num, enable_chip_swimlane, enable_core_swimlane,
-# enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats, core_swimlane_ring_size_mib) + uint64
+# 10 int32 (aicpu_thread_num, enable_chip_swimlane, enable_core_swimlane,
+# enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats,
+# core_swimlane_ring_size_mib, calendar_pgo_mode, calendar_pgo_reserved_) + uint64
 # ring sizing overrides (3 per-ring arrays of RUNTIME_ENV_RING_COUNT:
 # ring_task_window, ring_heap, ring_dep_pool) + 1024-byte NUL-terminated
 # output_prefix. Log config travels separately via ChipWorker.init(log_level) —
 # not on per-task wire.
 _RUNTIME_ENV_UINT64_FIELD_COUNT = 3 * RUNTIME_ENV_RING_COUNT
-_CFG_FMT = struct.Struct("=8i" + ("Q" * _RUNTIME_ENV_UINT64_FIELD_COUNT) + "1024s")
+_CFG_FMT = struct.Struct("=10i" + ("Q" * _RUNTIME_ENV_UINT64_FIELD_COUNT) + "1024s")
 # The generation-safe pipeline lease follows CONFIG. Args start after the
 # lease, rounded up to 8 bytes so the first
 # Tensor.data (uint64_t at OFF_ARGS+8) is 8-byte aligned, avoiding
@@ -435,7 +454,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 8
+_TASK_PROTOCOL_VERSION = 10
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -454,19 +473,17 @@ _OFF_ENTRY_ACCEPTED = 8
 _OFF_ENTRY_PREPARATION_DISPOSITION = 12
 _OFF_ENTRY_GENERATION = 16
 _OFF_ENTRY_FRAME_CONSUMED_GENERATION = 24
-_OFF_ENTRY_RUN_EPOCH = 32
-_OFF_ENTRY_PROTOCOL = 40
-_OFF_ENTRY_RUN_ID = 48
-_OFF_ENTRY_SLOT_ID = 56
-_OFF_ENTRY_LEASE_GENERATION = 64
-_OFF_ENTRY_DISPATCH_ID = 72
-_OFF_ENTRY_TASK_SLOT = 80
-_OFF_ENTRY_GROUP_INDEX = 88
-_OFF_ENTRY_GROUP_SIZE = 96
-_OFF_ENTRY_ERROR_TEXT = 104
-# Appended after the text so no field above it moves: the run-resource sets the
-# child reports it can hold, published atomically before physical END and with
-# semantic terminal. A count of identities; zero means no capacity report.
+_OFF_ENTRY_PROTOCOL = 32
+_OFF_ENTRY_RUN_ID = 40
+_OFF_ENTRY_SLOT_ID = 48
+_OFF_ENTRY_LEASE_GENERATION = 56
+_OFF_ENTRY_DISPATCH_ID = 64
+_OFF_ENTRY_TASK_SLOT = 72
+_OFF_ENTRY_GROUP_INDEX = 80
+_OFF_ENTRY_GROUP_SIZE = 88
+_OFF_ENTRY_ERROR_TEXT = 96
+# The child publishes the number of run-resource sets it can hold atomically
+# before physical END and with semantic terminal. Zero means no capacity report.
 _OFF_ENTRY_ADMISSIBLE_SETS = _OFF_ENTRY_ERROR_TEXT + MAILBOX_ERROR_MSG_SIZE
 _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
@@ -518,6 +535,7 @@ _TASK_FAILED = 10
 _ACTIVATE = 11
 _PREPARE_READY = 12
 _TASK_ENDED = 13
+_ACTIVE_PREPARE_READY = 14
 
 
 def _assert_mailbox_wire_constants() -> None:
@@ -546,6 +564,7 @@ def _assert_mailbox_wire_constants() -> None:
         "TASK_FAILED": _TASK_FAILED,
         "ACTIVATE": _ACTIVATE,
         "PREPARE_READY": _PREPARE_READY,
+        "ACTIVE_PREPARE_READY": _ACTIVE_PREPARE_READY,
     }
     dispositions = {
         "NONE": _DISPOSITION_NONE,
@@ -602,7 +621,6 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_FRAME_CONSUMED_GENERATION,
             MAILBOX_RUN_ENTRY_OFFSETS["frame_consumed_generation"],
         ),
-        "entry.run_epoch": (_OFF_ENTRY_RUN_EPOCH, MAILBOX_RUN_ENTRY_OFFSETS["run_epoch"]),
         "entry.protocol": (_OFF_ENTRY_PROTOCOL, MAILBOX_RUN_ENTRY_OFFSETS["protocol"]),
         "entry.run_id": (_OFF_ENTRY_RUN_ID, MAILBOX_RUN_ENTRY_OFFSETS["run_id"]),
         "entry.slot_id": (_OFF_ENTRY_SLOT_ID, MAILBOX_RUN_ENTRY_OFFSETS["slot_id"]),
@@ -693,17 +711,10 @@ def _validated_pending_run_depth(config: dict, level: int) -> int:
 def _validated_launch_depth(config: dict, level: int) -> int:
     """This Worker's ``launch_depth``, validated before any startup side effect.
 
-    How many runs may have their device work launched at once. One — the default — keeps a
-    successor's work off the device until its predecessor is terminal, which is what every Worker
-    did before this key existed. Two lets a staged successor's work reach the device while its
-    predecessor is still executing; the device still runs one operator at a time, ordered by a
-    queued wait for the predecessor's whole-operator completion boundary.
-
-    Not bounded by any fixed number here: a launched run holds its run-resource set for its whole
-    lifetime, so what bounds it is the grant, and the grant is checked against the child's own
-    answer once that child publishes it. Refused on a level < 3 Worker for the same reason
-    ``pending_run_depth`` is — the runs being ordered are the chip child's, and a Worker below the
-    admission FIFO owns neither.
+    The L3+ admission FIFO owns this explicit limit. Direct L2 Workers do
+    not take a user setting. On A2/A3 a borrowed L2 context requests its
+    native resource depth during initialization. At either level the chip
+    lane orders eligible successors by whole-operator completion events.
     """
     if "launch_depth" not in config:
         return 1
@@ -1034,8 +1045,10 @@ _DOMAIN_RELEASE_STATUS_RECLAIMED = 1
 _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED = 2
 _CTRL_ERR_MARKER_CLEANUP_FAILED = -9
 
-# Domain-allocation reply shm layout: 40-byte header + buffer_ptrs (u64).
+# Domain-allocation reply shm layout: 40-byte header + buffer_ptrs (u64), then
+# a presence byte and 128-byte Fabric handle. A zero presence byte means no handle.
 _DOMAIN_REPLY_HEADER = struct.Struct("<QQQQI4x")
+_DOMAIN_REPLY_FABRIC = struct.Struct("<B128s")
 # fields: committed (u64), device_ctx (u64), local_window_base (u64),
 #         actual_window_size (u64), buffer_count (u32), padding (4 bytes)
 assert _DOMAIN_REPLY_HEADER.size == 40
@@ -2212,7 +2225,7 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
     platform = str(worker._config.get("platform", ""))
     runtime = str(worker._config.get("runtime", ""))
     contexts: list[tuple[str, str]] = []
-    if platform or runtime:
+    if (platform or runtime) and getattr(worker, "_l4_mpi_deployment", None) is None:
         contexts.append((platform, runtime))
     for child in getattr(worker, "_next_level_workers", []):
         child_context = _chip_descriptor_context(child)
@@ -2222,7 +2235,7 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
         contexts.append((str(spec.platform), str(spec.runtime)))
     for rank in getattr(worker, "_mpi_rank_by_worker_id", {}).values():
         contexts.append((str(rank.spec.platform), str(rank.spec.runtime)))
-    for spec in getattr(worker, "_mpi_direct_worker_specs", []):
+    for spec in worker._mpi_chip_targets():
         contexts.append((str(spec.platform), str(spec.runtime)))
     if not contexts:
         return "", ""
@@ -2232,7 +2245,31 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
     return first
 
 
-def _build_callable_registration(worker: Worker, target, *, workers: list[int] | None = None) -> _CallableRegistration:
+@dataclass(frozen=True)
+class _ScopedSubworkerCallable:
+    """The serialized identity includes the selected workers so scopes can overlap."""
+
+    function: Callable
+    workers: tuple[int, ...]
+
+    def __call__(self, args: TaskArgs):
+        return self.function(args)
+
+
+def _build_callable_registration(
+    worker: Worker, target, *, workers: list[int] | None = None, disable_pgo: bool = False
+) -> _CallableRegistration:
+    if not isinstance(disable_pgo, bool):
+        raise TypeError("disable_pgo must be a bool")
+    if disable_pgo:
+        if (
+            not isinstance(target, ChipCallable)
+            or worker.level not in (2, 3)
+            or worker._config.get("platform") not in ("a5", "a5sim")  # noqa: SLF001
+            or worker._config.get("runtime") != "host_build_graph"  # noqa: SLF001
+        ):
+            raise ValueError("disable_pgo=True requires a ChipCallable on an A5 host_build_graph L2 or L3 Worker")
+        target = target._with_calendar_pgo_disabled()  # noqa: SLF001
     if isinstance(target, RemoteCallable):
         if workers is None or len(workers) == 0:
             raise ValueError("Worker.register(RemoteCallable): workers must be an explicit non-empty list")
@@ -2274,10 +2311,16 @@ def _build_callable_registration(worker: Worker, target, *, workers: list[int] |
             payload_digest=descriptor,
             payload=None,
         )
-    if workers is not None:
-        raise TypeError("Worker.register: workers= is only supported for RemoteCallable")
     if not callable(target):
         raise TypeError("Worker.register: non-ChipCallable target must be callable")
+    selected: tuple[int, ...] = ()
+    if workers is not None:
+        if not workers or any(type(index) is not int for index in workers) or len(set(workers)) != len(workers):
+            raise ValueError("workers must be a non-empty list of unique Subworker IDs")
+        selected = tuple(sorted(workers))
+        if not set(selected).issubset(worker._subworker_ids()):  # noqa: SLF001
+            raise ValueError("workers must name direct Subworker IDs")
+        target = _ScopedSubworkerCallable(target, selected)
     payload = _pack_py_callable_payload(target)
     descriptor = build_python_serialized_descriptor(payload)
     hashid = compute_callable_hashid(descriptor)
@@ -2290,6 +2333,7 @@ def _build_callable_registration(worker: Worker, target, *, workers: list[int] |
         digest=hashid_to_digest(hashid),
         payload_digest=descriptor,
         payload=payload,
+        eligible_worker_ids=selected,
     )
 
 
@@ -3118,6 +3162,9 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
         )
         if buffer_ptrs:
             struct.pack_into(f"<{len(buffer_ptrs)}Q", reply_buf, _DOMAIN_REPLY_HEADER.size, *buffer_ptrs)
+        fabric_handle = cw.comm_query_domain_fabric_handle(int(handle), int(allocation_id))
+        if fabric_handle:
+            _DOMAIN_REPLY_FABRIC.pack_into(reply_buf, _DOMAIN_REPLY_HEADER.size + buffer_count * 8, 1, fabric_handle)
     finally:
         reply_buf.release()
         reply_shm.close()
@@ -3871,7 +3918,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if digest in identity_table:
                         identity_refs[digest] = identity_refs.get(digest, 1) + 1
                     else:
-                        cid = _install_local_identity(registry, identity_table, identity_refs, digest, callable_obj)
+                        cid = _allocate_local_slot(registry)
                         # Self-heal when a prior unregister popped the local
                         # identity table but failed before clearing device
                         # prepared state for the reusable private slot.
@@ -3883,6 +3930,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             prepared.discard(int(cid))
                         cw.register_callable_from_blob(int(cid), callable_obj.buffer_ptr())
                         prepared.add(int(cid))
+                        # The native slot is ready before the digest can be resolved.
+                        registry[cid] = callable_obj
+                        identity_refs[digest] = 1
+                        identity_table[digest] = cid
                 finally:
                     shm_buf.release()
                     # Release the local mmap as soon as prepare returns;
@@ -4192,6 +4243,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             provenance: _DispatchProvenance
             activated: bool
             digest: bytes
+            prepare_front: bool = False
             chip_run: Any = None
             launched_published: bool = False
             ended_published: bool = False
@@ -4295,6 +4347,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     provenance=staged_provenance,
                     activated=frame_state in (_TASK_READY, _ACTIVATE),
                     digest=digest,
+                    prepare_front=frame_state == _ACTIVE_PREPARE_READY,
                 )
                 staged.pending_args = args  # type: ignore[attr-defined]
             except Exception as e:  # noqa: BLE001
@@ -4311,7 +4364,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             release_request_frame(frame_index, entry_addr, frame_generation)
             return staged
 
-        def submit_run(staged: _StagedRun) -> None:
+        def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
             _protocol, run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
             # The bytes were decoded into the wire TaskArgs while the frame was still held; those
             # tensors resolve to local bases (map-once, cached by canonical identity) and rebuild
@@ -4359,7 +4412,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
-            except RunPreparationRefused:
+                if getattr(staged, "prepare_front", False):
+                    staged.chip_run._prepare_front()
+            except (RunPreparationRefused, _UnadmittedAllocationError):
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
@@ -4371,8 +4426,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
             _write_entry_error(staged.entry_buf, 0, "")
-            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
             staged.published_disposition = disposition
+            if defer_staged_publish:
+                return
+            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
             if staged.activated:
                 activate_run(staged)
 
@@ -4531,7 +4588,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         def reject_terminal_frames():
             for frame_index in range(MAILBOX_REQUEST_FRAMES):
                 state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                if state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
+                if state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
                     staged = stage_request(frame_index, state)
                     if staged is not None:
                         fail_run(staged, shutdown_message)
@@ -4617,7 +4674,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 invalid_header: str | None = None
                 for frame_index in range(MAILBOX_REQUEST_FRAMES):
                     frame_state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                    if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
+                    if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
                         try:
                             staged = stage_request(frame_index, frame_state)
                         except _RequestHeaderInvalid as header_error:
@@ -4635,12 +4692,23 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if not activate_pending_runs():
                     break
 
-                for staged in sorted(new_runs, key=lambda run: run.identity[4]):
+                ordered_new_runs = sorted(new_runs, key=lambda run: run.identity[4])
+                fast_cohort_wait = (
+                    len(ordered_new_runs) == 1
+                    and not staged_runs
+                    and ordered_new_runs[0].prepare_front
+                    and not ordered_new_runs[0].activated
+                    and _mailbox_load_i32 is _native_mailbox_load_i32
+                    and _mailbox_store_i32 is _native_mailbox_store_i32
+                )
+                broke_on_fast_activate = False
+                for staged in ordered_new_runs:
                     if ccu_terminal_requested:
                         fail_run(staged, shutdown_message)
                         continue
+                    defer_publish = fast_cohort_wait
                     try:
-                        submit_run(staged)
+                        submit_run(staged, defer_staged_publish=defer_publish)
                     except Exception as e:  # noqa: BLE001
                         message = _format_exc(f"chip_process dev={device_id}: chip run submit", e)
                         if staged.uses_ccu:
@@ -4649,8 +4717,45 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             shutdown_message = message
                         fail_run(staged, message)
                     else:
-                        if not staged.cancelled_before_launch:
-                            staged_runs[staged.index] = staged
+                        if staged.cancelled_before_launch:
+                            continue
+                        staged_runs[staged.index] = staged
+                        if defer_publish:
+                            if staged.published_disposition != _NATIVE_PREPARED or not isinstance(
+                                staged.chip_run, _ChipRun
+                            ):
+                                _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
+                                continue
+                            direct_activate = staged.ccu_binding is None
+                            try:
+                                outcome = _publish_staged_and_wait_activate(
+                                    staged.chip_run,
+                                    mailbox_addr,
+                                    state_addr,
+                                    shutdown_addr,
+                                    staged.entry_addr,
+                                    staged.identity,
+                                    direct_activate,
+                                )
+                            except Exception as e:  # noqa: BLE001
+                                staged.activated = True
+                                if (
+                                    direct_activate
+                                    and import_registry.host_mappings is not None
+                                    and not staged.chip_run._owner_recovery_required
+                                ):
+                                    import_registry.host_mappings.release(staged.identity)
+                                shutdown_message = _format_exc(f"chip_process dev={device_id}: native activation", e)
+                                broke_on_fast_activate = True
+                                break
+                            if outcome == 2:
+                                staged.activated = True
+                                staged.native_activated = True
+                            elif outcome == 1 and not activate_pending_runs():
+                                broke_on_fast_activate = True
+                                break
+                if broke_on_fast_activate:
+                    break
 
                 if ccu_terminal_requested:
                     break
@@ -4756,7 +4861,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     # the scan before entering the stream-wide observer, which
                     # would otherwise prevent this thread from staging it.
                     if any(
-                        _mailbox_load_i32(address + _OFF_STATE) in (_TASK_READY, _PREPARE_READY, _ACTIVATE)
+                        _mailbox_load_i32(address + _OFF_STATE)
+                        in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
                         for address in frame_addrs
                     ):
                         break
@@ -4813,9 +4919,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 try:
                     if not staged.ccu_started:
                         discard_unlaunched_ccu(staged)
-                    if staged.chip_run.launched and staged.chip_run.done():
-                        publish_completed_run(staged)
-                        continue
+                    if staged.chip_run.launched:
+                        if staged.chip_run.done():
+                            publish_completed_run(staged)
+                            continue
+                    elif (
+                        import_registry.host_mappings is not None
+                        and not staged.ccu_started
+                        and not staged.chip_run._owner_recovery_required
+                    ):
+                        import_registry.host_mappings.release(staged.identity)
                 except Exception as e:  # noqa: BLE001
                     fail_run(staged, _format_exc(f"chip_process dev={device_id}: chip run completion", e))
                     continue
@@ -5053,6 +5166,8 @@ def _read_config_from_mailbox(
         dep_gen,
         scope_stats,
         core_swimlane_ring_size_mib,
+        calendar_pgo_mode,
+        _calendar_pgo_reserved,
         *ring_values,
         prefix_bytes,
     ) = _CFG_FMT.unpack_from(buf, _OFF_CONFIG)
@@ -5068,6 +5183,7 @@ def _read_config_from_mailbox(
     cfg.enable_dep_gen = bool(dep_gen)
     cfg.enable_scope_stats = bool(scope_stats)
     cfg.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
+    cfg.calendar_pgo_mode = calendar_pgo_mode
     cfg.runtime_env.ring_task_window = ring_task_window
     cfg.runtime_env.ring_heap = ring_heap
     cfg.runtime_env.ring_dep_pool = ring_dep_pool
@@ -6540,8 +6656,8 @@ class Worker:
 
     level=2: wraps the C++ ChipWorker (one NPU device).
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
-             Standalone A3 tensor-ring device workers default to Direct MPI. CPU-only L3
-             workers can opt in with l2_transport="mpi".
+             Standalone A3 tensor-ring device workers default to Direct MPI. A3
+             host-built graph and CPU-only L3 workers can opt in with l2_transport="mpi".
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
               add_worker() before init(). An L4 with deployment= declares the
@@ -6591,7 +6707,9 @@ class Worker:
         ):
             raise ValueError("deployment declares the complete placement for a level 4 Worker")
         self._l4_mpi_deployment = (
-            build_l4_mpi_topology(deployment, num_sub_workers=config.get("num_sub_workers", 0))
+            build_l4_mpi_topology(
+                deployment, num_sub_workers=config.get("num_sub_workers", 0), platform=config.get("platform")
+            )
             if deployment is not None
             else None
         )
@@ -6834,14 +6952,14 @@ class Worker:
         # ``release()`` removes them and queues a deferred backend free.
         self._live_domains: dict[str, CommDomainHandle] = {}
         self._live_global_domains: dict[str, GlobalCommDomainHandle] = {}
+        self._domain_window_exports: dict[int, tuple[DomainWindowExport, CommDomainHandle]] = {}
         self._global_node_domains: dict[int, _GlobalNodeDomainState] = {}
         self._chip_global_domain_store = _L2GlobalDomainStore()
         self._local_global_comm_inits: dict[str, GlobalCommInitCommand] = {}
         self._global_cluster_id = uuid.uuid4().hex
-        # Monotonic per-Worker counter; mixed into IPC barrier filenames so
-        # two concurrent allocations don't share a marker file.  Wraps after
-        # 2^64 allocations — far beyond any realistic Worker lifetime.
-        self._next_alloc_id: int = 0
+        # Local and global domains share one per-Worker identity space. The
+        # global wire format reserves zero, so all allocations start at one.
+        self._next_alloc_id: int = 1
         self._ccu_registration_collectives: dict[tuple[bytes, tuple[int, ...]], int] = {}
         # Cache the per-chip registrations for each communication context and callable.
         self._ccu_context_registrations: dict[tuple[Any, bytes], list[int]] = {}
@@ -7848,7 +7966,8 @@ class Worker:
                     remaining,
                     session_timeout,
                     spec.level,
-                    stage_l3_host_buffers=self._mpi_l3_stages_host(spec.worker_id),
+                    stage_l3_host_buffers=spec.level == 3 and self._mpi_l3_stages_host(spec.worker_id),
+                    stage_l2_host_none=(spec.level == 2 and supports_mpi_l2_host_none(spec.platform, spec.runtime)),
                 )
             self._remaining_until(deadline, "direct MPI L3 activation")
             self._observe_mpi_sessions()
@@ -7861,6 +7980,12 @@ class Worker:
             with self._hierarchical_start_cv:
                 self._retire_mpi_direct_session_locked()
             raise
+
+    def _mpi_chip_targets(self) -> tuple[MpiDirectExecutorSpec, ...]:
+        session = getattr(self, "_mpi_direct_session", None)
+        if session is None:
+            return ()
+        return tuple(spec for spec in self._mpi_direct_worker_specs if session.topology.device_members(spec))
 
     def _nested_mpi_subworker_parents(self) -> tuple[int, ...]:
         session = self._mpi_direct_session
@@ -7920,13 +8045,14 @@ class Worker:
             return
         assert self._worker is not None
         direct_worker_ids = {spec.worker_id for spec in self._mpi_direct_worker_specs}
+        chip_targets = self._mpi_chip_targets()
         with self._registry_lock:
             states = tuple(self._identity_registry.values())
         inner_entries = {}
         if any(state.target_namespace == "LOCAL_CHIP" for state in states):
             inner_entries = {
                 spec.worker_id: {entry["hashid"]: entry for entry in self._inner_registry_entries_for_spec(spec)}
-                for spec in self._mpi_direct_worker_specs
+                for spec in chip_targets
             }
         for state in states:
             if state.target_namespace == "REMOTE_TASK_DISPATCHER":
@@ -7938,16 +8064,18 @@ class Worker:
                 callable_kind = registration.kind
                 payloads = {worker_id: registration.payload or b"" for worker_id in targets}
             elif state.target_namespace == "LOCAL_PYTHON" and state.kind == "PYTHON_SERIALIZED":
+                if state.eligible_worker_ids:
+                    continue
                 assert state.python_payload is not None
                 for _ in range(state.ref_count):
                     self._register_nested_mpi_python(state.digest, state.python_payload)
                 continue
             elif state.target_namespace == "LOCAL_CHIP":
-                targets = tuple(spec.worker_id for spec in self._mpi_direct_worker_specs)
+                targets = tuple(spec.worker_id for spec in chip_targets)
                 target_registry = "INNER_L3_WORKER"
                 callable_kind = "CHIP_CALLABLE"
                 payloads = {}
-                for spec in self._mpi_direct_worker_specs:
+                for spec in chip_targets:
                     entry = inner_entries[spec.worker_id].get(state.digest.hex())
                     if entry is None:
                         raise RuntimeError(f"direct MPI inner chip hashid {state.hashid} was not serialised")
@@ -8912,7 +9040,14 @@ class Worker:
             self._chip_worker._validate_execution_context()
 
     @contextlib.contextmanager
-    def _operation_lease(self, api: str, *, requires_execution_context: bool = True, allow_continuation: bool = False):
+    def _operation_lease(
+        self,
+        api: str,
+        *,
+        requires_execution_context: bool = True,
+        allow_continuation: bool = False,
+        retiring_export: bool = False,
+    ):
         """Admit an operation onto a READY worker and hold a lease for its whole
         duration, so a concurrent close() drains it before teardown.
 
@@ -8928,6 +9063,8 @@ class Worker:
         Current-context validation runs outside the lifecycle lock while the
         lease pins the native tree. Only pure source-descriptor queries opt out;
         refusal releases the temporary lease before the operation body starts.
+        An existing export can retire after an ordered cleanup or delegated
+        region failure while the Worker and its control channel admit commands.
         """
         _check_domain_initializer_context(self, api)
         tid = threading.get_ident()
@@ -8942,12 +9079,13 @@ class Worker:
             if session is not None and session.job_failed is not None and session.job_failed():
                 if not (allow_continuation and self._lease_depth.get(tid, 0) > 0):
                     raise RuntimeError(f"Worker.{api}: direct MPI job is closing after a remote L2 failure")
-            if self._ordered_cleanup_error is not None:
+            if self._ordered_cleanup_error is not None and not retiring_export:
                 raise RuntimeError(
                     f"Worker.{api}: a prior run's ordered cleanup failed, so this worker's device state is "
-                    "unreclaimed and no further work is admitted; close() it"
+                    "unreclaimed and no further work is admitted. "
+                    "Retire any live buffer exports, then close() this worker"
                 ) from self._ordered_cleanup_error
-            if self._delegated_session_fatal is not None:
+            if self._delegated_session_fatal is not None and not retiring_export:
                 raise RuntimeError(
                     f"Worker.{api}: delegated-region session is fatal and no further work is admitted; "
                     "close this Worker"
@@ -9211,9 +9349,20 @@ class Worker:
         self, registry: EndpointRegistry, resolved: ResolvedRegionSpec, layout: RegionLayoutSpec
     ) -> BackendPlan | UnsupportedRegionPlan:
         self._validate_endpoint_registry(registry, resolved.members)
-        plan = BackendResolver(registry, self._get_region_access_service()).plan(resolved, layout)
+        plan = BackendResolver(registry, self._get_region_access_service(), self._supports_host_counter_map).plan(
+            resolved, layout
+        )
         self._validate_endpoint_registry(registry, resolved.members)
         return plan
+
+    def _supports_host_counter_map(self, provider_path: str) -> bool:
+        try:
+            _, device_id, platform = _resolve_delegated_provider_route(self, provider_path)
+        except MaterializationRefusal:
+            return False
+        if platform in ("a2a3sim", "a5sim"):
+            return True
+        return platform in ("a2a3", "a5") and _worker_host_counter_map_supported(device_id)
 
     def _get_region_access_service(self) -> RegionAccessService:
         service = self._region_access_service
@@ -9290,12 +9439,18 @@ class Worker:
                 return handle
         return None
 
-    def register(self, target, *, workers: list[int] | None = None) -> CallableHandle:
+    def register(self, target, *, workers: list[int] | None = None, disable_pgo: bool = False) -> CallableHandle:
         """Register a callable for dispatch and return an opaque handle.
 
+        Pass a Python function to register on all local and MPI Subworkers.
+        Supply workers=[...] to restrict the function to direct Subworker IDs.
         Integer execution slots remain private to the local target process.
         Submit APIs consume the returned handle and dispatch by its stable
         SHA-256 callable identity.
+
+        ``disable_pgo=True`` opts a ChipCallable out of Calendar PGO on an A5
+        host_build_graph L2 or L3 Worker. The option is part of the callable
+        identity. Worker-level opt-out applies to every registration.
 
         A post-init dynamic register re-validates eligibility against the
         frozen topology (``_eligible_target_need``), same as init().
@@ -9304,7 +9459,7 @@ class Worker:
             raise TypeError("Worker.register(RemoteCallable): remote L3 dispatch requires a level >= 4 parent")
         if self.level == 2 and not isinstance(target, ChipCallable):
             raise TypeError("Worker.register: level 2 only supports ChipCallable targets")
-        reg = _build_callable_registration(self, target, workers=workers)
+        reg = _build_callable_registration(self, target, workers=workers, disable_pgo=disable_pgo)
         if isinstance(target, RemoteCallable):
             if not self._remote_worker_specs and not self._mpi_l3_groups and not self._mpi_direct_worker_specs:
                 raise RuntimeError("Worker.register(RemoteCallable): add at least one remote worker first")
@@ -9349,7 +9504,7 @@ class Worker:
                 if not isinstance(target, ChipCallable):
                     with self._python_registry_guard(reg.digest):
                         return self._post_start_register_python(reg)
-                return self._post_start_register_chip(reg, target)
+                return self._post_start_register_chip(reg, reg.target)
 
         # L2 installs a NEW registration while holding the lifecycle lock, so
         # init cannot start and finish its pre-warm snapshot between the epoch
@@ -9362,8 +9517,8 @@ class Worker:
                 with self._registry_lock:
                     handle, _is_new = self._install_registration_locked(reg)
                 return handle
-        with self._operation_lease("register"):
-            return self._post_start_register_l2(reg, target)
+        with self._operation_lease("register"), self._callable_transaction_lock(reg.digest):
+            return self._post_start_register_l2(reg, reg.target)
 
     def _chip_registry_guard(self, digest: bytes):
         if self._l4_mpi_deployment is None and (self.level != 3 or not self._remote_like_worker_ids()):
@@ -9404,9 +9559,9 @@ class Worker:
         """Publish a post-READY L2 registration and pre-warm its device slot, so
         the very first ``run(handle, …)`` is a clean cache hit.
 
-        Caller holds an ``_operation_lease``. L2 has no child subtree to
-        broadcast to, so the lease covers only publication and the local
-        pre-warm.
+        Caller holds the operation lease and the digest's transaction lock.
+        Repeated registrations can reuse the slot once the native registration
+        succeeds or retry after the failed handle has been rolled back.
         """
         with self._registry_lock:
             handle, is_new = self._install_registration_locked(reg)
@@ -9422,6 +9577,10 @@ class Worker:
                 self._rollback_handle_locked(handle)
             raise
         return handle
+
+    def _subworker_ids(self) -> range:
+        first = max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
+        return range(first, first + self._config.get("num_sub_workers", 0))
 
     def _python_worker_types(self) -> list[WorkerType]:
         worker_types: list[WorkerType] = []
@@ -9446,6 +9605,7 @@ class Worker:
                 _CTRL_PY_REGISTER,
                 digest=handle.digest,
                 payload=reg.payload,
+                selected=reg.eligible_worker_ids,
             )
             errors = self._control_errors(results)
             if errors:
@@ -9454,7 +9614,7 @@ class Worker:
                     with self._registry_lock:
                         self._uncertain_hashids.add(handle.digest)
                 raise RuntimeError(self._format_register_partial_failure(handle.digest, errors, cleanup_errors))
-            if self._nested_mpi_subworker_parents():
+            if not reg.eligible_worker_ids and self._nested_mpi_subworker_parents():
                 assert reg.payload is not None
                 try:
                     self._register_nested_mpi_python(handle.digest, reg.payload)
@@ -9621,18 +9781,22 @@ class Worker:
         *,
         digest: bytes | None = None,
         payload: bytes | None = None,
+        selected: tuple[int, ...] = (),
     ) -> list[Any]:
         if not worker_types:
             return []
         assert self._worker is not None
         all_results: list[Any] = []
         for worker_type in worker_types:
+            if selected and worker_type != WorkerType.SUB:
+                continue
             results = self._worker.broadcast_control_all(
                 worker_type,
                 int(sub_cmd),
                 payload,
                 digest,
                 timeout_s=self._py_control_timeout_s,
+                **({"workers": list(selected)} if selected else {}),
             )
             all_results.extend(results)
         return all_results
@@ -9650,10 +9814,11 @@ class Worker:
         *,
         digest: bytes | None = None,
         payload: bytes | None = None,
+        selected: tuple[int, ...] = (),
         strict: bool,
     ) -> list[str]:
         errors = self._control_errors(
-            self._broadcast_py_control_results(worker_types, sub_cmd, digest=digest, payload=payload)
+            self._broadcast_py_control_results(worker_types, sub_cmd, digest=digest, payload=payload, selected=selected)
         )
         if errors and strict:
             raise RuntimeError(
@@ -9882,7 +10047,7 @@ class Worker:
         local_results: list[Any] = []
         publication_uncertain = False
         try:
-            for spec in self._mpi_direct_worker_specs:
+            for spec in self._mpi_chip_targets():
                 worker_id = spec.worker_id
                 entry = self._inner_registry_entries_for_spec(spec, digest=digest)[0]
                 payload = bytes.fromhex(entry["payload_hex"])
@@ -10093,9 +10258,10 @@ class Worker:
                     self._python_worker_types(),
                     _CTRL_PY_UNREGISTER,
                     digest=digest,
+                    selected=state.eligible_worker_ids,
                     strict=False,
                 )
-                if state.kind == "PYTHON_SERIALIZED":
+                if state.kind == "PYTHON_SERIALIZED" and not state.eligible_worker_ids:
                     for worker_id in self._nested_mpi_subworker_parents():
                         assert self._worker is not None
                         try:
@@ -10225,6 +10391,7 @@ class Worker:
                     self._python_worker_types(),
                     _CTRL_PY_UNREGISTER,
                     digest=digest,
+                    selected=state.eligible_worker_ids,
                     strict=False,
                 )
                 if errors:
@@ -10261,7 +10428,7 @@ class Worker:
             if not last_handle:
                 return
             errors = []
-            remote_chip_ids = self._mpi_direct_worker_ids
+            remote_chip_ids = [spec.worker_id for spec in self._mpi_chip_targets()]
             registry = "INNER_L3_WORKER"
         else:
             errors = self._worker.broadcast_unregister_all(digest)
@@ -10409,6 +10576,8 @@ class Worker:
         if self.level < 3:
             return None
         if namespace == "LOCAL_PYTHON":
+            if eligible_worker_ids:
+                return None if set(eligible_worker_ids).issubset(self._subworker_ids()) else "a direct Subworker"
             has_python_child = (
                 self._config.get("num_sub_workers", 0) > 0
                 or bool(self._next_level_workers)
@@ -10429,7 +10598,7 @@ class Worker:
                 session = worker._mpi_direct_session
                 if session is not None:
                     for spec in worker._mpi_direct_worker_specs:
-                        if spec.device_ids or session.topology.children_of(spec.rank):
+                        if session.topology.device_members(spec):
                             return True
                 return any(has_chip_target(child) for child in worker._next_level_workers)
 
@@ -10726,6 +10895,10 @@ class Worker:
         # budget is supported on. Validated here, before the ChipWorker exists.
         workspace_budget = self._validated_workspace_budget(platform)
         self._chip_worker = _ChipWorker()
+        assert self._chip_worker is not None
+        if platform == "a2a3" and borrowed_context_generation is not None:
+            # Native admission checks the resource grant and both runs' storage borrows.
+            self._chip_worker.configure_launch_depth(self._pipeline_depth_request)
         if platform == "a5":
             device_id = int(device_id)
             # The binding accepts a C++ int, and native init rejects negatives before loading CANN.
@@ -10751,7 +10924,6 @@ class Worker:
 
         # Pre-warm any registered ChipCallable so the first run(handle, …)
         # does not pay the H2D upload cost.
-        assert self._chip_worker is not None
         for cid, target in self._callable_registry.items():
             if isinstance(target, ChipCallable):
                 self._chip_worker.register_callable(cid, target)
@@ -10999,6 +11171,12 @@ class Worker:
             identity_snapshot = [
                 (digest, state.target, state.ref_count, state.kind, state.target_namespace)
                 for digest, state in self._identity_registry.items()
+                if state.target_namespace != "LOCAL_PYTHON" or not state.eligible_worker_ids
+            ]
+            scoped = [
+                state
+                for state in self._identity_registry.values()
+                if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids
             ]
 
         # Seed this process's logger before the first fork: the spans its own
@@ -11038,10 +11216,15 @@ class Worker:
         # An application may already have MPI and Scheduler threads from
         # another Worker. Owned MPI Workers start their CPU children by exec.
         for i in range(0 if self._mpi_subworker_specs else n_sub):
+            sub_snapshot = identity_snapshot + [
+                (state.digest, state.target, state.ref_count, state.kind, state.target_namespace)
+                for state in scoped
+                if self._subworker_ids()[i] in state.eligible_worker_ids
+            ]
             if self._owned_mpi_launch is not None:
                 from .chip_process import launch_subworker  # noqa: PLC0415
 
-                launch_subworker(self, i, identity_snapshot, deadline)
+                launch_subworker(self, i, sub_snapshot, deadline)
                 continue
             pid = os.fork()
             if pid == 0:
@@ -11049,9 +11232,9 @@ class Worker:
                 assert buf is not None
                 _close_fork_child_fds(self._config.get("fork_child_close_fds", ()))
 
-                def _setup():
+                def _setup(snapshot=sub_snapshot):
                     return _make_local_identity_tables(
-                        identity_snapshot,
+                        snapshot,
                         callable_kind=("PYTHON_SERIALIZED", "PYTHON_IMPORT"),
                         target_namespace="LOCAL_PYTHON",
                     )
@@ -11275,7 +11458,7 @@ class Worker:
         if device_ids:
             _require_matching_pids(self._chip_shms, self._chip_pids, "chip")
             for shm, pid, granted_sets in zip(self._chip_shms, self._chip_pids, self._chip_run_resource_set_counts):
-                dw.add_next_level_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid, granted_sets)
+                dw.add_next_level_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid, granted_sets, True)
 
         # Register Worker children as NEXT_LEVEL (L4+)
         if self._next_level_shms and not hasattr(dw, "add_next_level_worker_at"):
@@ -11313,7 +11496,12 @@ class Worker:
             sub_cmd = _CTRL_PY_REGISTER if state.kind == "PYTHON_SERIALIZED" else _CTRL_PY_IMPORT_REGISTER
             for _ in range(state.ref_count):
                 self._broadcast_py_control(
-                    [WorkerType.SUB], sub_cmd, digest=state.digest, payload=state.python_payload, strict=True
+                    [WorkerType.SUB],
+                    sub_cmd,
+                    digest=state.digest,
+                    payload=state.python_payload,
+                    selected=state.eligible_worker_ids,
+                    strict=True,
                 )
 
     def _await_children_ready(self, shms, pids, kind: str, deadline: float) -> None:
@@ -11739,6 +11927,7 @@ class Worker:
         part: RegionPartKind | None = None,
         worker_id: int = 0,
         expected_device_id: int | None = None,
+        map_counter: bool = False,
     ):
         expected = self._provider_import_backend_kind()
         if descriptor.backend_kind is not expected:
@@ -11774,6 +11963,8 @@ class Worker:
                 int(shareable_handle),
                 int(mapping_bytes),
                 self._owner_id,
+                selected is RegionPartKind.COUNTER and map_counter,
+                selected is RegionPartKind.COUNTER and not map_counter,
             )
         raise RuntimeError("create_worker_chip_region: unsupported import backend")
 
@@ -11796,6 +11987,7 @@ class Worker:
         *,
         part: RegionPartKind | None = None,
         expected_device_id: int | None = None,
+        map_counter: bool = False,
     ):
         del resource_id
         return self._import_provider_part(
@@ -11803,6 +11995,7 @@ class Worker:
             part=part,
             worker_id=int(worker_id),
             expected_device_id=expected_device_id,
+            map_counter=map_counter,
         )
 
     def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
@@ -12640,10 +12833,74 @@ class Worker:
     @contextlib.contextmanager
     def _domain_release_scope(self, handle: CommDomainHandle):
         with self._operation_lease("release_domain", allow_continuation=True), self._domain_serialization():
+            with self._hierarchical_start_cv:
+                if self._domain_window_has_exports_locked(handle):
+                    raise BufferError("external domain window exports must retire before release")
             self._check_domain_request(handle, allow_idle=True)
             if not handle.released and not handle._initialization_failed:
                 self._use_domain(handle, _allow_idle_request=True)
             yield
+
+    def _domain_window_has_exports_locked(self, handle: CommDomainHandle) -> bool:
+        return any(owner is handle for _, owner in self._domain_window_exports.values())
+
+    def export_comm_domain_window(self, handle: CommDomainHandle, domain_rank: int) -> DomainWindowExport:
+        """Retain one local Fabric window for a trusted process on its device's host."""
+        pending: list[tuple[DomainWindowExport, CommDomainHandle]] = []
+        try:
+            return self._export_comm_domain_window_guarded(handle, domain_rank, pending)
+        except BaseException:
+            if pending:
+                with self._hierarchical_start_cv:
+                    lease = pending[0]
+                    if self._domain_window_exports.get(lease[0].token) is lease:
+                        del self._domain_window_exports[lease[0].token]
+            raise
+
+    def _export_comm_domain_window_guarded(
+        self, handle: CommDomainHandle, domain_rank: int, pending: list[tuple[DomainWindowExport, CommDomainHandle]]
+    ) -> DomainWindowExport:
+        with (
+            self._operation_lease("export_comm_domain_window"),
+            self._domain_serialization(),
+            handle._request_lock,
+            self._hierarchical_start_cv,
+        ):
+            if self._lifecycle is not _Lifecycle.READY:
+                raise RuntimeError("export_comm_domain_window requires a ready Worker")
+            table = self._live_global_domains if handle._global else self._live_domains
+            if table.get(handle.name) is not handle or not handle.retain_after_run:
+                raise ValueError("window export requires a live retained communication domain owned by this Worker")
+            handle._require_live()
+            self._check_domain_request(handle, allow_idle=True)
+            member = handle.member(operator.index(domain_rank))
+            if not handle._fabric_windows:
+                raise ValueError("window export requires an A3 Fabric communication domain")
+            fabric_handle, mapping_bytes, device_id = handle._fabric_windows[member.domain_rank]
+            self._export_sequence += 1
+            exported = DomainWindowExport(
+                handle.ref.owner_instance_id,
+                handle.domain_id,
+                handle.generation,
+                member.domain_rank,
+                self._export_sequence,
+                device_id,
+                fabric_handle,
+                mapping_bytes,
+                handle.requested_window_size,
+            )
+            lease = (exported, handle)
+            pending.append(lease)
+            self._domain_window_exports[exported.token] = lease
+            return exported
+
+    def release_comm_domain_window(self, exported: DomainWindowExport) -> None:
+        """Retire a window lease after external accesses, registration and mapping are closed."""
+        with self._hierarchical_start_cv:
+            lease = self._domain_window_exports.get(exported.token)
+            if lease is None or lease[0] != exported:
+                raise ValueError("no matching live domain window export")
+            del self._domain_window_exports[exported.token]
 
     def _get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
         with self._operation_lease("get_domain", allow_continuation=True), self._domain_serialization():
@@ -12733,7 +12990,8 @@ class Worker:
                 assert host_name is not None
                 host_names[chip] = host_name
             req_size += _CTRL_SHM_NAME_BYTES
-        reply_size = _DOMAIN_REPLY_HEADER.size + buffer_count * 8
+        fabric_offset = _DOMAIN_REPLY_HEADER.size + buffer_count * 8
+        reply_size = fabric_offset + _DOMAIN_REPLY_FABRIC.size
         # Precompute worker → dense rank for O(1) lookup in the staging /
         # context loops below (and again in _release_domain_handle).  Without
         # this, `workers.index(chip_idx)` makes the hot path quadratic.
@@ -12826,6 +13084,8 @@ class Worker:
                         allocation_id=allocation_id,
                     )
 
+                    fabric_windows = []
+                    device_ids = self._config["device_ids"]
                     for chip_idx in workers:
                         reply_buf = reply_shms[chip_idx].buf
                         assert reply_buf is not None
@@ -12842,6 +13102,9 @@ class Worker:
                         ptrs: list[int] = []
                         if buffer_count:
                             ptrs = list(struct.unpack_from(f"<{buffer_count}Q", reply_buf, _DOMAIN_REPLY_HEADER.size))
+                        has_fabric, fabric_handle = _DOMAIN_REPLY_FABRIC.unpack_from(reply_buf, fabric_offset)
+                        if has_fabric:
+                            fabric_windows.append((fabric_handle, int(actual_window_size), int(device_ids[chip_idx])))
                         host_mapping = None
                         if chip_idx in host_names:
                             host_mapping = HostBufferMapping(host_names[chip_idx], int(actual_window_size))
@@ -12870,6 +13133,8 @@ class Worker:
                             buffers=named_buffers,
                         )
                     handle.contexts = contexts
+                    if len(fabric_windows) == len(workers):
+                        handle._fabric_windows = tuple(fabric_windows)
                 except _DomainAdmissionStopped:
                     dispatch_started = False
                     raise
@@ -13253,6 +13518,9 @@ class Worker:
         """
         if self._worker is None:
             return
+        with self._hierarchical_start_cv:
+            if self._domain_window_has_exports_locked(handle):
+                raise BufferError("external domain window exports must retire before release")
         with self._domain_free_mu:
             if handle.allocation_id in self._domain_free_results:
                 failure = self._domain_free_results[handle.allocation_id]
@@ -14284,8 +14552,8 @@ class Worker:
         ).encode()
         topology_hash = hashlib.sha256(topology_bytes).hexdigest()
         with self._alloc_id_lock:
-            self._next_alloc_id += 1
             domain_id = self._next_alloc_id
+            self._next_alloc_id += 1
         generation = 1
         base_command = GlobalDomainCommand(
             phase=GlobalDomainPhase.PREPARE_EXPORT,
@@ -14407,6 +14675,15 @@ class Worker:
                 ref=CommDomainRef(base_command.owner_instance_id, domain_id, generation),
                 attachments=attachment_matrix,
             )
+            if profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC:
+                handle._fabric_windows = tuple(
+                    (
+                        descriptors[member.domain_rank].handle,
+                        descriptors[member.domain_rank].mapping_size,
+                        nodes[member.node_worker_id].device_ids[member.local_worker_id],
+                    )
+                    for member in domain_members_tuple
+                )
             with self._child_prov_lock:
                 for member in handle.members:
                     for buffer in member.buffers.values():
@@ -14473,6 +14750,9 @@ class Worker:
         return self._free_domain_after_fence(handle)
 
     def _release_global_domain_now(self, handle: GlobalCommDomainHandle) -> None:
+        with self._hierarchical_start_cv:
+            if self._domain_window_has_exports_locked(handle):
+                raise BufferError("external domain window exports must retire before release")
         with self._global_domain_free_mu:
             if handle.domain_id in self._global_domain_free_results:
                 failure = self._global_domain_free_results[handle.domain_id]
@@ -14560,10 +14840,13 @@ class Worker:
 
         def _release(handle: GlobalCommDomainHandle) -> None:
             nonlocal first_terminal_error
-            if handle.retain_after_run and not handle.released and not include_retained:
-                return
-            if not handle.released:
-                handle._released = True  # noqa: SLF001 -- runtime owns this transition
+            with self._hierarchical_start_cv:
+                if (handle.retain_after_run and not handle.released and not include_retained) or (
+                    self._domain_window_has_exports_locked(handle)
+                ):
+                    return
+                if not handle.released:
+                    handle._released = True  # noqa: SLF001 -- runtime owns this transition
             try:
                 self._free_global_domain_after_fence(handle)
             except CommTeardownDeferred:
@@ -14677,13 +14960,13 @@ class Worker:
                 self._close_sweep_terminal_error = exc
 
         def _release(handle: CommDomainHandle) -> None:
-            if handle.retain_after_run and not handle.released and not include_retained:
-                return
-            seal_host_mappings(handle._host_mappings)
-            # Mark released first (flips handle._released so further indexing
-            # raises), then synchronously free.  The handle is not in the
-            # deferred-release queue, so we use the direct path.
-            if not handle.released:
+            with self._hierarchical_start_cv:
+                if (handle.retain_after_run and not handle.released and not include_retained) or (
+                    self._domain_window_has_exports_locked(handle)
+                ):
+                    return
+                seal_host_mappings(handle._host_mappings)
+                # The direct release is fenced from new exports by this state transition.
                 handle._released = True  # noqa: SLF001 -- runtime owns the transition
             try:
                 self._free_domain_after_fence(handle)
@@ -14777,6 +15060,10 @@ class Worker:
         self._fixed_memory_chips: set[int] = set()
         self._vmm_buffers: dict[CanonicalIdentity, _buffer_export._AllocationInfo] = {}
         self._buffer_exports: dict[int, _buffer_export._ExportLease] = {}
+        # A Direct MPI L3 session can confirm retirement even after the source allocation was freed.
+        self._retired_forwarded_exports: dict[int, bytes] | None = None
+        self._forwarded_retirements: dict[tuple[int, int], tuple[BufferExport, bool]] = {}
+        self._forwarded_retirement_active: dict[tuple[int, int], object] = {}
         self._export_sequence = _buffer_export._EXTERNAL_BORROW_TOKEN_BASE
         self._device_buffer_source: _DeviceBufferSource | None = None
         self._source_context_failed = False
@@ -14787,6 +15074,10 @@ class Worker:
         self._domain_members: dict[_DomainAllocationKey, set[CanonicalIdentity]] = {}
         self._mpi_device_allocations: set[CanonicalIdentity] = set()
         self._pending_device_frees: dict[CanonicalIdentity, Buffer] = {}
+        self._unpublished_mpi_allocations: dict[int, set[tuple[int, int]]] = {}
+        # Each L2 issues increasing buffer IDs within its session. None fences
+        # further allocations after a reply leaves the new allocation unidentified.
+        self._last_mpi_allocation_id: dict[int, int | None] = {}
         # Guards every device-allocation table. Entry points take it (`_require_device_capability`,
         # `_device_worker_for`, `_child_prov_check_dispatch`, `_drop_domain_allocs`); the `_locked`
         # helpers and the record/drop-one helpers assume the caller holds it. It is not reentrant,
@@ -14832,6 +15123,27 @@ class Worker:
                 )
             self._device_buffer_source._check_context()
             return BufferLocation(self._device_buffer_source)
+
+    def register_device_storage(
+        self, owner: object, *, address: int, nbytes: int, access: AccessMode = AccessMode.READWRITE
+    ) -> Buffer:
+        """Retain a native allocation owner on a borrowed direct L2 A2/A3 Worker.
+
+        Pass a simpler.NativeStorage capsule for the entire allocation, not a
+        Tensor view. Close the returned source after the last proven use.
+        """
+        source = self.device_location._source
+        registration = _NativeRegistration(self, owner)
+        try:
+            with self._operation_lease("register_device_storage"):
+                return source.wrap(address, nbytes, access, native_owner=registration)
+        except BaseException as primary:
+            if registration.identity is not None:
+                try:
+                    source.rollback_registration(registration.identity)
+                except BaseException as cleanup:
+                    raise primary from cleanup
+            raise
 
     def _attach_source_buffers_locked(self, args: Any) -> tuple[CanonicalIdentity, ...]:
         """Reserve source uses and install consumer snapshots under the chip/provenance locks."""
@@ -15437,9 +15749,7 @@ class Worker:
             identity = self._burn_buffer_identity()
             with self._child_prov_worker_lock(worker_id):
                 if self._is_remote_chip(worker_id):
-                    if exportable:
-                        raise NotImplementedError("exportable device memory requires a local mailbox chip")
-                    return self._allocate_mpi_device_buffer(worker_id, nbytes, identity)
+                    return self._allocate_mpi_device_buffer(worker_id, nbytes, identity, exportable=exportable)
                 if exportable:
                     ptr = self._allocate_exportable(identity, nbytes, worker_id)
                 elif self.level == 2:
@@ -15461,26 +15771,100 @@ class Worker:
                     self._record_device_alloc(handle)
         return handle
 
-    def _allocate_mpi_device_buffer(self, worker_id: int, nbytes: int, identity: CanonicalIdentity) -> Buffer:
+    def _free_unpublished_mpi_allocation(self, worker_id: int, reference: tuple[int, int]) -> None:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
-        reply = self._mpi_device_control(worker_id, ControlName.ALLOC_L2_DEVICE_BUFFER, struct.pack("<Q", nbytes))
-        buffer_id, generation = struct.unpack("<QQ", reply)
-        if not buffer_id or not generation:
-            raise RuntimeError("invalid Direct MPI device allocation reply")
-        handle = Buffer(
-            identity=identity,
-            address_space=AddressSpace.DEVICE,
-            access=AccessMode.READWRITE,
-            backend_kind=BackendKind.REMOTE_SIDECAR,
-            nbytes=nbytes,
-            owner_worker_id=worker_id,
-            _remote_ref=(buffer_id, generation),
-        )
+        self._mpi_device_control(worker_id, ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", worker_id, *reference))
+        self._unpublished_mpi_allocations[worker_id].remove(reference)
+
+    def _allocate_mpi_device_buffer(
+        self, worker_id: int, nbytes: int, identity: CanonicalIdentity, *, exportable: bool
+    ) -> Buffer:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        expected_device = None
+        if exportable:
+            session = self._mpi_direct_session
+            assert session is not None
+            spec = next(spec for spec in self._mpi_direct_worker_specs if spec.worker_id == worker_id)
+            topology = session.topology
+            if topology.deployment_host(session.parent_rank) != topology.deployment_host(spec.rank):
+                raise ValueError("exportable Direct MPI buffers require the owner L2 on the same host")
+            if spec.platform != "a2a3":
+                raise NotImplementedError("exportable Direct MPI buffers require A2/A3 onboard")
+            if nbytes == 0:
+                raise ValueError("exportable Direct MPI buffers must be nonempty")
+            expected_device = spec.device_ids[0]
+            command = ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
+        else:
+            command = ControlName.ALLOC_L2_DEVICE_BUFFER
+
+        # The caller holds the owner's device lock.
+        last_id = self._last_mpi_allocation_id.get(worker_id, 0)
+        if last_id is None:
+            raise RuntimeError(f"Direct MPI allocation is unconfirmed on worker {worker_id}; close the Worker")
+
+        # Retry an unconfirmed free
+        # before allocating again while the command route is healthy. A FREE
+        # reply timeout fails the MPI transport and leaves cleanup to teardown.
+        unpublished = self._unpublished_mpi_allocations.setdefault(worker_id, set())
+        for reference in tuple(unpublished):
+            self._free_unpublished_mpi_allocation(worker_id, reference)
+        reply = self._mpi_device_control(worker_id, command, struct.pack("<Q", nbytes))
+        reply_bytes = _buffer_export._MPI_ALLOC_REPLY.size if exportable else struct.calcsize("<QQ")
+        if len(reply) != reply_bytes:
+            self._last_mpi_allocation_id[worker_id] = None
+            raise RuntimeError("invalid Direct MPI device allocation reply size; allocation is unconfirmed")
+        reference = struct.unpack_from("<QQ", reply)
+        buffer_id, generation = reference
+        if buffer_id <= last_id or not generation:
+            self._last_mpi_allocation_id[worker_id] = None
+            raise RuntimeError("invalid Direct MPI device allocation reference; allocation is unconfirmed")
+
+        # A validated new reference can be rolled back if its VMM metadata is unusable.
+        self._last_mpi_allocation_id[worker_id] = buffer_id
+        unpublished.add(reference)
+        try:
+            allocation = None
+            if exportable:
+                _, _, shareable_handle, mapping_bytes, device_id = _buffer_export._MPI_ALLOC_REPLY.unpack(reply)
+                if device_id != expected_device or mapping_bytes < nbytes:
+                    raise RuntimeError(
+                        "Direct MPI VMM allocation does not match the selected device or requested extent"
+                    )
+                allocation = _buffer_export._AllocationInfo(0, shareable_handle, mapping_bytes, device_id)
+            handle = Buffer(
+                identity=identity,
+                address_space=AddressSpace.DEVICE,
+                access=AccessMode.READWRITE,
+                backend_kind=BackendKind.REMOTE_SIDECAR,
+                nbytes=nbytes,
+                owner_worker_id=worker_id,
+                _remote_ref=reference,
+            )
+        except BaseException as error:
+            try:
+                self._free_unpublished_mpi_allocation(worker_id, reference)
+            except Exception as rollback_error:
+                raise error from rollback_error
+            raise
         with self._child_prov_lock:
             self._record_device_alloc(handle)
             self._mpi_device_allocations.add(identity)
+            if allocation is not None:
+                self._vmm_buffers[identity] = allocation
+        unpublished.remove(reference)
         return handle
+
+    def _mpi_vmm_lease(self, worker_id: int, buffer: Buffer, token: int, *, retain: bool) -> None:
+        """Send a lease command while the caller holds admission and the device lock."""
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        assert buffer._remote_ref is not None
+        payload = _buffer_export._MPI_LEASE_REQUEST.pack(*buffer._remote_ref, token, int(retain))
+        reply = self._mpi_device_control(worker_id, ControlName.LEASE_L2_DEVICE_BUFFER, payload)
+        if reply:
+            raise RuntimeError("Direct MPI VMM lease reply must be empty")
 
     def _vmm_request(
         self,
@@ -15492,21 +15876,21 @@ class Worker:
         *,
         retiring: bool = False,
     ) -> tuple[int, int, int, int, int]:
+        """Send a VMM command while the caller holds admission and the device lock."""
         payload = _buffer_export._CONTROL_FRAME.pack(operation, base, size, token, 0)
-        with self._device_control_admission("VMM buffer"):
-            if self.level == 2:
-                assert self._chip_worker is not None
-                reply = _buffer_export._handle_command(self._chip_worker, payload)
-            else:
-                assert self._worker is not None
-                reply = self._worker.control_payload(
-                    WorkerType.NEXT_LEVEL,
-                    worker_id,
-                    _CTRL_BUFFER_EXPORT,
-                    payload,
-                    self._py_control_timeout_s,
-                    retiring=retiring,
-                )
+        if self.level == 2:
+            assert self._chip_worker is not None
+            reply = _buffer_export._handle_command(self._chip_worker, payload)
+        else:
+            assert self._worker is not None
+            reply = self._worker.control_payload(
+                WorkerType.NEXT_LEVEL,
+                worker_id,
+                _CTRL_BUFFER_EXPORT,
+                payload,
+                self._py_control_timeout_s,
+                retiring=retiring,
+            )
         return _buffer_export._CONTROL_FRAME.unpack(reply)
 
     def _allocate_exportable(self, identity: CanonicalIdentity, nbytes: int, worker_id: int) -> int:
@@ -15533,8 +15917,12 @@ class Worker:
         """
         if isinstance(buffer, FixedMemoryAddress):
             raise ValueError("fixed memory windows cannot be exported")
-        worker_id = self._device_worker_for(buffer.identity, api="export_buffer")
-        with self._operation_lease("export_buffer"), self._child_prov_worker_lock(worker_id):
+        return self._export_buffer(buffer)
+
+    def _export_buffer(self, buffer: Buffer, publish: Callable[[BufferExport], None] | None = None) -> BufferExport:
+        api = "export_buffer"
+        worker_id = self._device_worker_for(buffer.identity, api=api)
+        with self._operation_lease(api), self._device_control_admission(api), self._child_prov_worker_lock(worker_id):
             with self._child_prov_lock:
                 registered = self._require_freeable(buffer, api="export_buffer")
                 if _encode_buffer_descriptor_wire(buffer.to_descriptor()) != _encode_buffer_descriptor_wire(
@@ -15557,11 +15945,17 @@ class Worker:
                 )
                 # A lost retain reply does not prove that the consumer lease was never established.
                 lease = _buffer_export._ExportLease(exported)
+                if publish is not None:
+                    # Publish the exact identity before an interrupted retain can leave a live lease.
+                    publish(exported)
                 self._buffer_exports[exported.token] = lease
             try:
-                self._vmm_request(
-                    worker_id, _buffer_export._ControlOp.RETAIN, registered.base, registered.nbytes, exported.token
-                )
+                if registered.identity in self._mpi_device_allocations:
+                    self._mpi_vmm_lease(worker_id, registered, exported.token, retain=True)
+                else:
+                    self._vmm_request(
+                        worker_id, _buffer_export._ControlOp.RETAIN, registered.base, registered.nbytes, exported.token
+                    )
             except Exception as error:
                 raise _buffer_export.BufferExportError(exported) from error
             lease.retain_confirmed = True
@@ -15572,31 +15966,139 @@ class Worker:
 
         Call only after external accesses finish, registrations are removed and consumer
         unmapping succeeds. If the control reply is lost, the lease remains outstanding.
-        For BufferExportError.exported, first confirm the idempotent RETAIN before RELEASE.
+        Direct MPI retires the exact token even if the RETAIN reply was lost.
         A timed-out mailbox retains its original payload until the matching reply arrives.
         Retirement reconciles that reply without replay; computation stays poisoned and the
         Worker must be closed before replacing it. A still-unresolved command keeps refusing.
+        After an ordered cleanup or delegated region failure, retire the export
+        outside the orchestration callback, once outstanding runs have settled.
         """
         descriptor = _decode_buffer_descriptor_wire(exported.descriptor)
-        worker_id = self._device_worker_for(descriptor.identity, api="release_export")
-        with self._operation_lease("release_export"), self._child_prov_worker_lock(worker_id):
+        api = "release_export"
+        worker_id = self._device_worker_for(descriptor.identity, api=api)
+        with (
+            self._operation_lease(api, retiring_export=True),
+            self._device_control_admission(api, retiring_export=True),
+            self._child_prov_worker_lock(worker_id),
+        ):
             lease = self._buffer_exports.get(exported.token)
             if lease is None or lease.exported != exported:
                 raise ValueError(f"release_export: token {exported.token} does not name a matching live export")
-            if not lease.retain_confirmed:
-                allocation = self._vmm_buffers[descriptor.identity]
-                self._vmm_request(
-                    worker_id,
-                    _buffer_export._ControlOp.RETAIN,
-                    allocation.base,
-                    descriptor.nbytes,
-                    exported.token,
-                    retiring=True,
-                )
-                lease.retain_confirmed = True
-            self._vmm_request(worker_id, _buffer_export._ControlOp.RELEASE, 0, token=exported.token, retiring=True)
+            if descriptor.identity in self._mpi_device_allocations:
+                with self._child_prov_lock:
+                    registered = self._child_alloc.get(descriptor.identity)
+                    if registered is None:
+                        raise RuntimeError("release_export: allocation vanished while the lease was open")
+                self._mpi_vmm_lease(worker_id, registered, exported.token, retain=False)
+            else:
+                if not lease.retain_confirmed:
+                    allocation = self._vmm_buffers[descriptor.identity]
+                    self._vmm_request(
+                        worker_id,
+                        _buffer_export._ControlOp.RETAIN,
+                        allocation.base,
+                        descriptor.nbytes,
+                        exported.token,
+                        retiring=True,
+                    )
+                    lease.retain_confirmed = True
+                self._vmm_request(worker_id, _buffer_export._ControlOp.RELEASE, 0, token=exported.token, retiring=True)
             with self._hierarchical_start_cv:
+                if self._retired_forwarded_exports is not None:
+                    self._retired_forwarded_exports[exported.token] = exported.descriptor
                 del self._buffer_exports[exported.token]
+
+    def retire_remote_device_export(self, worker_id: int, exported: BufferExport) -> None:
+        """Retire a matching export on a Direct MPI L3 without submitting a run.
+
+        Call outside a run after completing external accesses, deregistering and
+        unmapping. The L3 still owns the allocation and may hold it for compute cleanup.
+        Retry the same worker and export after a pending reply. Always finish this
+        handshake after normal L3 release too, even if its allocation was freed.
+        Once this call returns, the acknowledged history is discarded: a later
+        retirement attempt cannot use the old token as proof of a live export.
+        A pending forwarded reply keeps this controller open until the matching retry
+        confirms retirement. A callback that abandons recovery still fails the MPI job.
+        """
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        worker_id = operator.index(worker_id)
+        if self.level != 4 or not any(spec.worker_id == worker_id for spec in self._mpi_direct_worker_specs):
+            raise ValueError("retire_remote_device_export requires a Direct MPI L3 child")
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("retire_remote_device_export must run outside the orchestration callback")
+        with (
+            self._operation_lease("retire_remote_device_export", retiring_export=True),
+            self._control_reservation("retire_remote_device_export", retiring_export=True),
+        ):
+            self._require_remote_worker_started(worker_id)
+            assert self._worker is not None
+            # A local encoding error must not leave a retirement awaiting a remote reply.
+            retire = _buffer_export._REMOTE_EXPORT_RETIRE.pack(exported.token, 0) + exported.descriptor
+            ack = _buffer_export._REMOTE_EXPORT_RETIRE.pack(exported.token, 1) + exported.descriptor
+            key, ticket, previous, acknowledging = (worker_id, exported.token), object(), None, False
+            try:
+                with self._hierarchical_start_cv:
+                    if self._lifecycle is not _Lifecycle.READY:
+                        raise RuntimeError("forwarded export retirement requires a READY worker")
+                    if key in self._forwarded_retirement_active:
+                        raise _DeviceLeaseControlNotSent("matching forwarded retirement is already in flight")
+                    previous = self._forwarded_retirements.get(key)
+                    if previous is not None and previous[0] != exported:
+                        raise ValueError("pending forwarded retirement requires the same token and descriptor")
+                    acknowledging = previous is not None and previous[1]
+                    self._forwarded_retirements[key] = (exported, acknowledging)
+                    self._forwarded_retirement_active[key] = ticket
+                if not acknowledging:
+                    self._worker.remote_domain_control(worker_id, int(ControlName.RETIRE_L3_DEVICE_EXPORT), retire)
+                    with self._hierarchical_start_cv:
+                        self._forwarded_retirements[key] = (exported, True)
+                    acknowledging = True
+                self._worker.remote_domain_control(worker_id, int(ControlName.RETIRE_L3_DEVICE_EXPORT), ack)
+            except _DeviceLeaseReplyPending:
+                raise
+            except _DeviceLeaseControlNotSent:
+                with self._hierarchical_start_cv:
+                    if previous is None and not acknowledging and self._forwarded_retirement_active.get(key) is ticket:
+                        self._forwarded_retirements.pop(key, None)
+                raise
+            except _DeviceLeaseRejected:
+                with self._hierarchical_start_cv:
+                    if not acknowledging:
+                        self._forwarded_retirements.pop(key, None)
+                raise
+            else:
+                with self._hierarchical_start_cv:
+                    self._forwarded_retirements.pop(key, None)
+            finally:
+                with self._hierarchical_start_cv:
+                    if self._forwarded_retirement_active.get(key) is ticket:
+                        self._forwarded_retirement_active.pop(key, None)
+
+    def _retire_forwarded_device_export(self, token: int, descriptor: bytes, *, acknowledge: bool = False) -> None:
+        with self._hierarchical_start_cv:
+            if self._retired_forwarded_exports is None:
+                raise ValueError("forwarded device export retirement requires a Direct MPI L3 endpoint")
+            history = self._retired_forwarded_exports
+            lease = self._buffer_exports.get(token)
+            if acknowledge:
+                if lease is not None or (token in history and history[token] != descriptor):
+                    raise ValueError("acknowledgement requires the exact retired export and no active lease")
+                history.pop(token, None)
+                return
+            retired = history.get(token) == descriptor
+            if retired and lease is None:
+                return
+            if lease is None or lease.exported.descriptor != descriptor:
+                raise ValueError("forwarded export retirement requires a matching live token and descriptor")
+        try:
+            if retired:
+                with self._hierarchical_start_cv:
+                    del self._buffer_exports[token]
+            else:
+                self.release_export(lease.exported)
+        except BaseException as error:
+            raise _DeviceLeaseReplyPending("matching forwarded export retirement requires retry") from error
 
     def check_exports_retired(self, buffer: Buffer | None = None) -> None:
         """Reject release while any export, or an export of the selected buffer, remains live."""
@@ -15805,13 +16307,15 @@ class Worker:
         to here exist now*. Raises ``RuntimeError`` when a promised file is
         missing, when a child reports a failure, or when the wait ran out.
 
+        Ascend Device files for one execution share a directory under the call
+        prefix, ``recording_N/execution_M/``. Host files stay at the call prefix.
+
         Each retaining collector reports completion according to its output format:
 
         - the **chip swimlane** artifact carries its own verdict, so a
           published partial counts as success — the file says it is partial.
-          A fatal collector fails this call even when no epoch carries a
-          verdict yet: a writer that dies before sealing anything leaves no
-          row and no file.
+          A fatal collector fails this call even if the writer dies before
+          sealing its first execution and leaves no row or file.
         - **A5 Core Swimlane** waits for the raw capture file from each retired
           execution. A rejected cursor range or a publication failure
           fails the flush. A continuous capture uses best-effort ring data.
@@ -15824,14 +16328,11 @@ class Worker:
           to have produced no records writes no file and is still a success,
           which is why the file's absence does not distinguish an empty run
           from a failed one either.
-        - **args dump** publishes a payload file and a manifest per run, and
-          the manifest carries the run's verdict. A published manifest is still
-          a failure for this call when the run lost a record on the host, when
-          the device dropped one, or when its completeness could not be
-          proved — the manifest says so with ``counts_unknown``. Its failures
-          are sticky for the device runner's life too, and deleting the
-          evidence files does not clear them. A run's payload file may exist
-          and still be growing; the manifest is what publication produces.
+        - **args dump** publishes ``args_dump/args_dump.json`` after finishing
+          the optional payload. Check the manifest for the run's verdict.
+          This call fails if the host or device lost a record or the manifest
+          reports ``counts_unknown``. Failures persist for the lifetime of the
+          device runner, even if the files are deleted.
         - **scope stats** publishes ``scope_stats/scope_stats.jsonl`` per run,
           and is stricter than the swimlane: a lost record, a device fatal or a
           count it cannot know each fail this call even though the file exists.
@@ -16574,7 +17075,13 @@ class Worker:
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
         returning. The caller keeps the stream and external allocations alive through
-        explicit wait or close. Graph recording uses ``prepare_submission`` with
+        explicit wait or close. A borrowed A2/A3 L2 Worker can enqueue a
+        successor before its predecessor completes when the runtime has spare
+        capacity and all device spans are covered by native borrows. The
+        device executes the two runs in order. Use ``register_device_storage``
+        for externally owned allocations.
+
+        Graph recording uses ``prepare_submission`` with
         a framework adapter that retains the original run through its last model use.
 
         Graph construction remains serialized. A local L3 Worker that owns its
@@ -16847,7 +17354,7 @@ class Worker:
         native = self._orch._o if self._orch is not None else None
         return direct_control(self, native, f"Worker.{api}")
 
-    def _device_control_admission(self, api: str):
+    def _device_control_admission(self, api: str, *, retiring_export: bool = False):
         """Ordering for one device-memory command that reaches a child outside any TaskSlot.
 
         L2 owns its chip in-process and has no orchestrator to be ordered against,
@@ -16855,10 +17362,12 @@ class Worker:
         """
         if self.level == 2:
             return contextlib.nullcontext()
+        if retiring_export and _callback_frame_for(self) is None:
+            return self._control_reservation(f"Worker.{api}", retiring_export=True)
         return self._control_admission(api)
 
     @contextlib.contextmanager
-    def _control_reservation(self, api: str):
+    def _control_reservation(self, api: str, *, retiring_export: bool = False):
         """Reserve this worker for one command that belongs to no run.
 
         A device memory, copy, or remote control operation outside a graph callback
@@ -16882,12 +17391,12 @@ class Worker:
             return
         with self._submit_mu.shared():
             with self._hierarchical_start_cv:
-                if self._ordered_cleanup_error is not None:
+                if self._ordered_cleanup_error is not None and not retiring_export:
                     raise RuntimeError(
                         f"{api}: a prior run's ordered cleanup failed, so this worker's device state is "
                         "unreclaimed and no further work is admitted; close() it"
                     ) from self._ordered_cleanup_error
-                if self._delegated_session_fatal is not None:
+                if self._delegated_session_fatal is not None and not retiring_export:
                     raise RuntimeError(
                         f"{api}: delegated-region session is fatal and no further work is admitted; close this Worker"
                     ) from self._delegated_session_fatal
@@ -17959,11 +18468,26 @@ class Worker:
         drain_deadline: float | None = None
         drain_deadline_expired = False
         prior_framework_error: BaseException | None = None
+        forwarded_retirement_error: RuntimeError | None = None
         handles_to_drain: tuple[RunHandle, ...] = ()
         try:
             with self._hierarchical_start_cv:
                 if self._buffer_exports:
-                    raise RuntimeError("external buffer exports must retire before close")
+                    raise _buffer_export._ExternalExportsActive("external buffer exports must retire before close")
+                if self._forwarded_retirements or self._forwarded_retirement_active:
+                    session = self._mpi_direct_session
+                    if session is None or session.job_failed is None or not session.job_failed():
+                        raise _buffer_export._ExternalExportsActive(
+                            "forwarded export retirement replies must finish before close"
+                        )
+                    forwarded_retirement_error = RuntimeError(
+                        "forwarded export retirement outcome unknown after MPI job failure: "
+                        f"{sorted(self._forwarded_retirements)}"
+                    )
+                if self._domain_window_exports:
+                    raise _buffer_export._ExternalExportsActive(
+                        "external domain window exports must retire before close"
+                    )
                 if threading.get_ident() in self._lease_depth:
                     raise RuntimeError(
                         "Worker.close(): cannot be called from within a run() / submit() / create_buffer() / "
@@ -18037,6 +18561,7 @@ class Worker:
                 self._lifecycle = _Lifecycle.CLOSED
                 self._invalidate_endpoint_registry()
                 attempt = _CloseAttempt()
+                attempt.framework_run_error = forwarded_retirement_error
                 # Teardown may fail before the native journal action captures
                 # this fact, so replacement attempts inherit that reporting debt.
                 attempt.draining_chip_runs = prior is not None and prior.draining_chip_runs
@@ -18947,7 +19472,12 @@ class Worker:
             raise errors[0]
 
         self._vmm_buffers.clear()
+        self._retired_forwarded_exports = None
+        self._forwarded_retirements.clear()
+        self._forwarded_retirement_active.clear()
         self._pending_device_frees.clear()
+        self._unpublished_mpi_allocations.clear()
+        self._last_mpi_allocation_id.clear()
 
     def _retire_abandoned_domain_uses(self) -> None:
         """Settle retained domains whose native tree has been torn down."""

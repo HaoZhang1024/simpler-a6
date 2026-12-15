@@ -40,7 +40,7 @@ def read_swimlane(path, level):
     capture = path / "chip_swimlane_records.json"
     records = json.loads(capture.read_text())
     assert records["chip_swimlane_level"] == level
-    assert records["metadata"]["run_epoch"] == calendar["epoch"] == header["epoch"]
+    assert records["metadata"]["pe_start_ns"] == calendar["pe_start_ns"] == header["pe_start_ns"]
     assert [task["waits"] for task in sorted(records["tasks"], key=lambda task: task["task_id"])] == calendar["waits"]
 
     # The converter gets just the capture, in a fresh directory with no calendar or raw log.
@@ -146,7 +146,9 @@ def read_swimlane(path, level):
     return rows, edges
 
 
-@pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
+@pytest.mark.parametrize(
+    "sync", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True], ids=["independent", "sync_start"]
+)
 def test_group_swimlane(tmp_path, worker, st_platform, sync):
     handle = worker.register(build(st_platform))
     gate = load_gate(
@@ -200,7 +202,9 @@ def test_group_swimlane(tmp_path, worker, st_platform, sync):
             assert (start["seq"] > busy_end["seq"]) == ((start["core_id"], start["pe_id"]) == delayed)
 
 
-@pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
+@pytest.mark.parametrize(
+    "sync", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True], ids=["independent", "sync_start"]
+)
 def test_group_predecessor_flows(tmp_path, worker, st_platform, sync):
     handle = worker.register(build(st_platform))
     args, buffers = task_args(worker, sync, 2, 6, False, producer_count=1)

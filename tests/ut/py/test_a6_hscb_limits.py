@@ -34,7 +34,7 @@ def capture():
     raw = trace("B")
     kernel_ends = [r for r in raw["calendar_task_events"]["records"] if r["kind"] == "kernel_end"]
     for member, event in zip(raw["aicore_tasks"], kernel_ends):
-        worker, task, _, start, _, _, _, block, count = member
+        worker, task, _, start, _, _, block, count = member
         member[4] = start + 191
         event.update(
             task_id=task,
@@ -50,7 +50,8 @@ def capture():
 
 def write_trace(folder, raw):
     folder.mkdir(exist_ok=True, parents=True)
-    path = folder / "chip_swimlane_records.json"
+    path = folder / "recording_0/execution_1/chip_swimlane_records.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(raw), encoding="utf-8")
     edges = [{"pred": str(i), "succ": str(i + 1)} for i in range(5)]
     (folder / "deps.json").write_text(json.dumps({"edges": edges}), encoding="utf-8")
@@ -63,6 +64,7 @@ def write_native_job(folder, level, warmup=1, rounds=10):
     verdict = {
         "passed": True,
         "numerical_validation": True,
+        "pgo_enabled": True,
         "snapshot_inputs": True,
         "isolated_case": True,
         "original_kernels": 2,
@@ -266,7 +268,7 @@ class HscbLimitsTest(unittest.TestCase):
 
     def test_replay_allocate_entries_do_not_count_as_business_tasks(self):
         path, _, case = write_model_trace(self.root)
-        with (path.parent / "source-task-map.txt").open("a", encoding="utf-8") as mapping:
+        with (path.parents[2] / "source-task-map.txt").open("a", encoding="utf-8") as mapping:
             mapping.write("98 7\n106 8\n")
         self.assertEqual(limits.analyze_model_trace(path, case)["proof"]["members"], 434)
         case["source"]["task_ids"][-1] = 107

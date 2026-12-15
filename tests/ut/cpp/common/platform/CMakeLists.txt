@@ -66,9 +66,9 @@ platform_case(test_aicore_tls_keys.cpp PER_ARCH PER_RUNTIME
 
 foreach(arch a2a3 a5)
     if(arch STREQUAL "a2a3")
-        set(key_count 6)
+        set(key_count 5)
     else()
-        set(key_count 10)
+        set(key_count 9)
     endif()
     foreach(runtime ${SIMPLER_RUNTIMES})
         simpler_runtime_tag("${runtime}" tag)
@@ -611,6 +611,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 platform_case(test_args_dump_retained_runs.cpp PER_ARCH PER_RUNTIME
+    PYUT_EXPORT args_dump_retained_runs
     SOURCES
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_collector.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_retained_runs.cpp
@@ -1109,11 +1110,8 @@ simpler_ut_cases(platform_single_case
     test_run_caller_order.cpp
     test_run_completion_fence.cpp
     test_scratch_pool.cpp
-    test_run_drain_decision.cpp
     test_run_drain_result_separation.cpp
     test_run_outcome_decision.cpp
-    test_run_progress_slots.cpp
-    test_run_shadow_consumer_evidence.cpp
     test_run_stream_pair.cpp
     test_teardown_proof.cpp
     test_teardown_recorder.cpp

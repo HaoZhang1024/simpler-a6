@@ -112,10 +112,8 @@ typedef enum PipelineResourceClass {
        One instance per execution role: the platform holds the stream for the
        runner's lifetime. Not selected by a pipeline slot. */
     PTO_PIPELINE_EXEC_HANDLE = 2,
-    /* The device writes it and the host must read it back at an address it
-       knows. Keyed by run epoch rather than pipeline slot, so an unobserved
-       result is not overwritten by a successor. Declared here to reserve the
-       value; no runtime declares it yet. */
+    /* A device-written result is leased by its call through observation.
+       A successor may use the slot while this call still owns its result. */
     PTO_PIPELINE_REPORTED = 3,
     /* Shared scratch sized by host orchestration. The platform leases the
        GM heap from its heap pool and the writable runtime image from its
@@ -212,10 +210,9 @@ typedef struct PipelineSlotLease {
  * Assembled from a prepared run's descriptor and owned by every stage that
  * keeps it, so no consumer dereferences the submitter's storage. Deliberately
  * excludes the descriptor's acceptance sink and its value — a caller pointer
- * and its sentinel, which must never reach output metadata — and excludes
- * `run_epoch`, which a retaining collector already holds and publishes from its
- * own bucket. An all-zero `owner_instance_id` carries the same meaning it has
- * on `NativeRunProvenance`: nothing was stated, and the rest is not an identity.
+ * and its sentinel, which must never reach output metadata. As in
+ * `NativeRunProvenance`, an all-zero `owner_instance_id` means that this
+ * caller supplied no owner identity.
  */
 typedef struct NativeRunArtifactIdentity {
     uint64_t run_id;
@@ -235,9 +232,8 @@ typedef struct NativeRunArtifactIdentity {
  * `pipeline_slot` and `arena_bank` must be smaller than the run-resource grant
  * this context was given (`simpler_set_run_resource_grant_ctx`); they remain
  * explicit because some runtimes map a leased slot to a different arena bank.
- * `run_epoch` is the process-unique
- * identity used by later phase calls; lease generation, run id, and dispatch
- * id remain diagnostic after admission. A non-null acceptance sink is written
+ * Phase calls use the live prepared context. Lease and dispatch metadata can
+ * repeat across unrelated calls. A non-null acceptance sink is written
  * only at the real kernel-launch marker.
  */
 typedef struct NativeRunDescriptor {
@@ -246,7 +242,6 @@ typedef struct NativeRunDescriptor {
     uint64_t run_id;
     uint64_t generation;
     uint64_t dispatch_id;
-    uint64_t run_epoch;
     volatile int32_t *accepted_state;
     int32_t accepted_value;
     /**
@@ -265,6 +260,14 @@ typedef struct NativeRunDescriptor {
     NativeRunProvenance provenance;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
+    /**
+     * Optional owner of this attempt's RESOURCE_WAIT cancellation. Supply a
+     * distinct object per attempt and keep it alive through cancellation or
+     * retry and until all callbacks using it return. Neither the descriptor
+     * nor runtime storage is distinct across retries. Only the address is
+     * compared. Leave null if the caller only retries or closes the context.
+     */
+    const void *wait_owner;
 } NativeRunDescriptor;
 
 /**
@@ -668,6 +671,9 @@ int simpler_set_retain_runs_ctx(DeviceContextHandle ctx, int32_t enabled);
  */
 int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx);
 
+/** Return 1 if callable registration honors the per-callable Calendar PGO policy. */
+int simpler_callable_calendar_pgo_opt_out_supported(void);
+
 /**
  * Raise how many retained runs this context's swimlane collector may hold open
  * at once, and report whether it was granted.
@@ -782,19 +788,13 @@ int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx);
 uint32_t simpler_admissible_run_resource_sets_ctx(DeviceContextHandle ctx);
 
 /**
- * Give up every resource a saved plan on `pipeline_slot` still holds, and
- * forget the plan.
- *
- * The one entry an abandonment uses for a run whose prepare asked to wait: such
- * a run holds its input staging reference, the context's growth permission and
- * whatever its in-flight transaction staged, none of which an unprepared run
- * holds. Idempotent — a slot with no plan for this epoch reports success.
- *
- * @return 0 when the slot holds no plan for `run_epoch` afterwards,
- *         PTO_RUNTIME_ERR_INVALID_STATE when the run could still have reached
- *         the device, so its borrows must not be handed back here
+ * Cancel only a parked prepare for the supplied non-null wait_owner.
+ * A retry takes over its saved plan and disarms the previous cancellation.
+ * A late or repeated cancellation returns success without disturbing another
+ * attempt. A live reservation or execution on the matching slot prevents
+ * cancellation and returns PTO_RUNTIME_ERR_INVALID_STATE.
  */
-int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, uint64_t run_epoch);
+int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, const void *wait_owner);
 
 /**
  * Publish every diagnostic run this context has closed, then report.
@@ -1090,12 +1090,11 @@ int simpler_run(
  * run outside capture. Borrowed execution requires simpler_launch_run_on_stream;
  * the legacy simpler_kernel_mode_launch entry remains unsupported.
  *
- * A clean failed preparation writes a host-only release marker and this
- * descriptor's run_epoch into its destroyed carrier storage. This marker is
- * consumed by ChipWorker; zero only means destruction, not input release.
- * Missing, stale or unrecognized markers do not permit releasing inputs.
- * Failed prepare storage can be reused directly; prepare clears an unconsumed
- * release marker before constructing its next carrier.
+ * A clean failed preparation writes a host-only release marker into the
+ * destroyed carrier. Only the same context and storage can consume it, once,
+ * before reuse. Zero alone only proves destruction. The caller owns the
+ * storage exclusively through consumption. A new preparation discards an
+ * unconsumed marker before it can reject an invalid descriptor.
  *
  * Onboard prepare is non-reentrant on one thread within a loaded runtime
  * module, including calls for a different context or through simpler_run().
@@ -1137,8 +1136,11 @@ int simpler_prepare_run_with_calendar_selection(
 );
 
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls
- * before orchestration. The caller keeps the original handle, stream and device
- * tensors through the final execution and retries finalization on cleanup failure. */
+ * before orchestration; on A5 onboard host_build_graph, return
+ * PTO_RUNTIME_ERR_UNSUPPORTED before acquiring any queue claim when scalar arguments
+ * match an URMA context published by this worker. The caller keeps the original handle,
+ * stream and device tensors through the final execution and retries finalization on
+ * cleanup failure. */
 int simpler_prepare_caller_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
@@ -1165,9 +1167,12 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
  * Check the execution environment before per-call preparation. Program mode
- * also rejects capture. Kernel mode leaves stream submission to RTS.
- * No run is admitted or published. A successful check does not reserve the stream;
- * the caller serializes capture changes and keeps it live through finalization.
+ * queries RTS capture status and rejects capture. The generic Kernel pre-check
+ * skips the RTS capture query and leaves stream submission to RTS (runs bound
+ * to an A5 HBG URMA domain enforce capture rejection in
+ * simpler_launch_run_on_stream). No run is admitted or published. A successful
+ * check does not reserve the stream; the caller serializes capture changes and
+ * keeps it live through finalization.
  */
 int simpler_validate_caller_stream(DeviceContextHandle ctx, void *caller_stream);
 
@@ -1180,10 +1185,13 @@ int simpler_validate_execution_context(DeviceContextHandle ctx);
 
 /**
  * Submit a prepared native run between the caller stream's preceding and
- * following work. Kernel submission does not query RTS capture status.
- * The caller keeps its stream, original run and external tensors alive through
- * finalization, including all uses by a model recorded on the stream. A non-null predecessor
- * follows the joined-launch contract.
+ * following work. Kernel submission skips the RTS capture query unless the
+ * prepared eager run is bound to an A5 HBG URMA domain; when bound to an URMA
+ * domain, it queries RTS capture status, returns PTO_RUNTIME_ERR_UNSUPPORTED
+ * for any status other than NONE, and propagates the SDK status code if the
+ * query fails. The caller keeps its stream, original run and external tensors
+ * alive through finalization, including all uses by a model recorded on the
+ * stream. A non-null predecessor follows the joined-launch contract.
  *
  * Host recording support does not qualify the runtime's device replay reset
  * protocol; repeated hardware replay still requires that implementation.
@@ -1285,6 +1293,8 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
  * operation failed before observation; retain the run for retry. Every other
  * return records the observer result, not proof of physical completion; use
  * poll or wait_run_completion to establish that separate fact.
+ * On A5 onboard HBG, a failed bind while retrying URMA drain verification
+ * preserves an observed execution error and leaves the queue claim held.
  * The reserved incomplete code is never a terminal run result. Host consumers
  * and runtime modules must be rebuilt together for this contract.
  */
@@ -1294,7 +1304,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * Wait if needed, validate/copy results, and release the opaque prepared run.
  * Also safely aborts a run that was prepared but never launched.
  * A launch explicitly known not to have submitted execution-visible work
- * leaves its epoch release marker after successful cleanup. A returned
+ * leaves its release marker after successful cleanup. A returned
  * NotStarted transaction supplies that fact; a backend exception or an absent
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
