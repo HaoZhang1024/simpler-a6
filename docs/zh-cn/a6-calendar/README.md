@@ -1,41 +1,88 @@
-# A6 日历调度交接 · 六段链和菱形已完成离线分析
+# A6 日历调度交接 · EXIT 轮询四组对照
 
-**本轮已完成。黄区保留现有采集目录，无需重编或上卡。** [最新性能分析](comparison.md) · [离线原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/e3e8a12045bcd654fbe299716d2315c119d040c0/docs/zh-cn/a6-calendar/README.md) · [八例实测回执](https://github.com/HaoZhang1024/simpler-a6/blob/b5f05f5925a7c58de4b50fbb9c21f6d87cb85180/docs/zh-cn/a6-calendar/README.md)
+**本轮只跑菱形和六段 MIX 链。** 在跑过 `f3a254a78` 的原 checkout 开 Bash，沿用 CANN 9.3、原 venv 和设备 0。按顺序执行第 1、2 步。脚本从原用例包复制输入和已验证的二进制，保持当前分支、原运行库和原结果不变。
 
-| 阶段 | 结果 |
-| --- | --- |
-| 黄区采集 | `f3a254a78`，八例 24 趟通过 |
-| 黄区离线复算 | 脚本 `1bbe10a79`，六段链 10 轮、菱形 5 轮，间隔与阶段跨度逐轮相加均与 L2 窗口一致 |
-| 蓝区分析 | 六段链优先看 t1 → t2 等待前准备和 t3 启动分散，菱形优先看两路输入汇合时的计数等待 |
+## 回填位置
 
-## 下一步
+将 `build/calendar-mix-check/exit-poll/feedback.md` 全文贴到下面，补一行 CANN 版本、设备号和是否有中断。原始泳道、日志和源码留在黄区。遇到失败时，回填组别、用例、阶段、第一条错误及前后各 5 行。
 
-蓝区准备对照方案，分别检验单行预绑定和多输入计数等待。黄区保留 `build/calendar-mix-check/` 中的运行日志、泳道与 `handoff-feedback.md`。后续执行命令与回填位置统一在本页更新。
+<!-- EXIT 回执开始 -->
 
-<details>
-<summary>本轮离线复算方法，供查阅</summary>
+等待 A6 实测。
 
-在 **原来跑过 `f3a254a78` 的 checkout** 打开 Bash，沿用原 venv。以下命令只提取一个 Python 文件，保留原工作树、用例包和结果。工作目录下应有 `build/calendar-mix-check/results/`。
+<!-- EXIT 回执结束 -->
+
+## 这次测什么
+
+[分析依据](comparison.md) · [实验脚本](../../../tests/support/a6_calendar/exit_poll.py) · [交接分解](../../../tests/support/a6_calendar/inspect_handoffs.py)
+
+| 组 | 空闲及完成任务后的 EXIT 轮询间隔 | 工作核在 HSCB 路径中复查 EXIT 的最短间隔 |
+| --- | ---: | ---: |
+| A 当前版本 | 384 + 4 × worker 编号 | 384 |
+| B 仅放慢退场轮询 | 16,000 | 384 |
+| C 仅放慢工作核检查 | 384 + 4 × worker 编号 | 16,000 |
+| D 同时放慢 | 16,000 | 16,000 |
+
+单位为系统计数器周期，按 1 GHz 换算，16,000 周期为 16 µs。工作核的参数只限制访问 EXIT 字的频率。HSCB 请求、ACK 轮询、错误检查和超时机制保持原样。D 仅恢复两项轮询节奏，继续使用当前日历代码。
+
+## 1. 下载脚本和脱卡准备
+
+确认当前目录所属的 Simpler 中有上次的 `build/calendar-mix-check/prepared/`。下面只下载两个脚本，使用当前 checkout 的 CANN 编译器和 `build/pto-isa`。首轮只构建 AICore，保留原始 A 镜像做基准。重复执行会校验并复用已经准备好的组。
 
 ~~~bash
 (
   set -eo pipefail
   cd "$(git rev-parse --show-toplevel)"
   batch="$PWD/build/calendar-mix-check"
-  test -d "$batch/results/full_wave_mix_chain"
-  test -d "$batch/results/mpmd_diamond"
-  git fetch --no-tags --depth=1 https://github.com/HaoZhang1024/simpler-a6.git 1bbe10a79b8f1fe51076b2b11ae9fa6ac6977317
-  git show FETCH_HEAD:tests/support/a6_calendar/inspect_handoffs.py > "$batch/inspect_handoffs.py"
+  work="$batch/exit-poll"
+  for case in mpmd_diamond full_wave_mix_chain; do
+    test -f "$batch/prepared/$case/prepared.json" || { echo "Missing $batch/prepared/$case/prepared.json"; exit 1; }
+  done
+  export PATH="${VIRTUAL_ENV:?activate the original venv}/bin:$PATH"
   export PYTHONPATH="$PWD/tests/support/a6_calendar:$PWD/python:$PWD"
-  python3 -B "$batch/inspect_handoffs.py" "$batch"
+  mkdir -p "$work/tmp"
+  export TMPDIR="$work/tmp"
+  git fetch --no-tags --depth=1 https://github.com/HaoZhang1024/simpler-a6.git refs/heads/calendar-cntnotify
+  git rev-parse HEAD FETCH_HEAD | tee "$work/revisions.txt"
+  for tool in exit_poll.py inspect_handoffs.py; do
+    git show "FETCH_HEAD:tests/support/a6_calendar/$tool" > "$work/$tool"
+  done
+  python3 -B "$work/exit_poll.py" prepare "$batch" 2>&1 | tee "$work/prepare.log"
 )
 ~~~
 
-[离线脚本](../../../tests/support/a6_calendar/inspect_handoffs.py) 生成 `build/calendar-mix-check/handoff-feedback.md`。
+看到 `READY: A/B/C/D, 2 cases, 4 distinct device images` 再继续。A 组重编后的指令区须与原包一致，B、C、D 各组只替换 AICore 镜像。四组共用原 Host、AICPU、dispatcher、runner、任务图、业务 kernel 和输入数据。
 
-- **真实核时间**来自各次运行的 `aicore_wall`。诊断进程额外开启 DEBUG 日志，两轮单列。Host 零间隙和 1 µs 候选是根据实测行成本回放得到的估值。
-- **阶段跨度**取最早启动到最后返回，菱形中间两路 Vector 按同一阶段合并。六段链保留每个阶段的首末启动差和最慢成员时长。
-- **交接间隔**取前段最后返回到后段第一个成员启动。每轮把该成员的输入等待区间与交接间隔取交集，分成等待前、等待中和就绪后。缺失打点的样本将整个间隔记为未归属。所有阶段跨度和交接间隔相加必须等于该轮核窗口。
-- **发布滞后**取前段最后一次记录完成发布与最后一次业务返回之差，可能和接收侧等待重叠。HSCB 证据按任务、worker、块号匹配等待满足事件。
+## 2. 同卡执行并汇总
 
-</details>
+使用同一个 Bash 环境。队列模式默认设备 0，已分配独占卡时沿用 `TASK_DEVICE`。每趟为一个用例的一次独立调用，脚本遇到错误即停止。队列中断后重新执行本段即可跳过同版本同卡的成功项。设备超时先保留现场并回填。
+
+~~~bash
+(
+  set -eo pipefail
+  cd "$(git rev-parse --show-toplevel)"
+  batch="$PWD/build/calendar-mix-check"
+  work="$batch/exit-poll"
+  export PATH="${VIRTUAL_ENV:?activate the original venv}/bin:$PATH"
+  export PYTHONPATH="$PWD/tests/support/a6_calendar:$PWD/python:$PWD"
+  export ASCEND_GLOBAL_LOG_LEVEL=2 TMPDIR="$work/tmp"
+  unset ASCEND_MODULE_LOG_LEVEL ASCEND_SLOG_PRINT_TO_STDOUT
+  device="${TASK_DEVICE:-0}"
+  if command -v task-submit >/dev/null; then
+    task-submit --help || true
+    task-submit --skill
+  else
+    test "${TASK_DEVICE:?select an allocated A6 device}" = "$device"
+  fi
+  python3 -B "$work/exit_poll.py" collect "$batch" --device "$device" 2>&1 | tee -a "$work/collect.log"
+  python3 -B "$work/exit_poll.py" report "$batch" --device "$device" 2>&1 | tee "$work/report.log"
+)
+~~~
+
+每个用例 L0 按 A→B→C→D、D→C→B→A 各测一轮，每组每次预热 3 次、正式 10 次。L2 按 A→B→C→D，每组预热 2 次、正式 5 次。两个用例共 24 趟，在线 PGO 开启。汇总程序按用例核验实际落核、HSCB 等待目标、数值和退场，逐轮数据在 `exit-poll/details.json`。
+
+## 蓝区已验证
+
+- 复用已有两例包，CANN 9.3 下四组脱卡构建通过。A 组重编指令与原包一致，四组指令区不同。重复准备通过。
+- 用模拟回执跑通 24 趟的提交顺序、错误停止、断点续跑、跨卡拒绝和表格生成。真机时间和结论以本页回填为准。
+- 本轮执行记录和原始包分目录保存。只需回填一份 `feedback.md`，蓝区负责分析。
