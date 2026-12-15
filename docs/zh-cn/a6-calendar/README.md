@@ -1,7 +1,97 @@
 # A6 日历调度交接 · 七个标准用例和 Lowlat
 
 ## 本轮回填
+- **任务**：README「A6 日历调度交接 · 七个标准用例和 Lowlat」（a4b23a4e1，统一入口 run_suite.py，24 趟）
+- **代码**：a4b23a4e1176b5aa175ee8d26f3c14aa3262c043（零本地补丁；含主线大合并 a936a77d9/b3c5c137a，基线上游 aa7273519，**首次带入 #3588/#3600/#3620**）
+- **设备**：device 0，Ascend960DT_966B7（54C+54V），CANN 9.3.0（1022），WARNING，PTO-ISA b226bae3f，OR-Tools 9.15.6755 可用
+- **执行**：2026-12-15 15:44–16:20（prepare 通过；collect 24 趟中 10 趟完成、8 趟失败、6 趟因首项失败跳过；report/feedback.md 正常生成）
+- **结论**：**engram、mpmd_diamond 两例完整通过；swa、c2a_full、c1a_reindex、c1a_reuse、六段链、Lowlat 六例在第一轮设备启动即失败**（AICORE 全体零进度，20 秒 watchdog 超时）。确定性复现、与采集层级无关——**疑似 merge 引入的启动路径回归**，本机上午 d44da1294 同卡同例全部正常。
 
+## 1. 完成部分（仅 2/8 用例）
+
+| 用例         | L0 AICore 均值/P50 | L0 Device |   L2 窗口均值/P50 | HSCB 组数 |       vs 12-08 L0 |
+| ------------ | -----------------: | --------: | ----------------: | --------: | ----------------: |
+| engram       |  130.486 / 130.272 |   159.513 | 129.388 / 128.909 |         1 |  +0.7%（129.540） |
+| mpmd_diamond |      6.795 / 6.881 |    36.733 |     7.896 / 8.028 |         2 | **+70%（3.993）** |
+
+- mpmd 的冷 Host 候选 outer=3.837（与 12-08 旧实测吻合）→ 设备端多出 ~2.8 µs 疑似**新启动机制的固定开销**（engram +0.95 µs 被 130 µs 图长掩盖）；供蓝区参考，非本回执主要问题。
+- 两例 ideal（冷 Host 候选）均完成；零间隙求解正常（engram 下界 122.760、mpmd 1.760）。
+
+## 2. 失败清单（全部同一签名）
+
+| 用例                | 成员数 | 失败趟                      | supervisor 关键行                                      |
+| ------------------- | -----: | --------------------------- | ------------------------------------------------------ |
+| full_wave_mix_chain |    434 | l0（l2 跳过）               | `ready_queue_plus_one=1 sink=5 target=434 observed=0`  |
+| c1a_reuse           |    466 | l0（l2 跳过）               | 同签名（target 各异）                                  |
+| c1a_reindex         |    615 | l0（l2 跳过）               | 同签名                                                 |
+| swa                 |    645 | l0 + **手动补测 l2 均失败** | `ready_queue_plus_one=1 sink=26 target=386 observed=0` |
+| c2a_full            |    654 | l0（l2 跳过）               | 同签名                                                 |
+| Lowlat normal       | 30,171 | normal（l2/drop 跳过）      | 同签名（--disable-pgo 也失败）                         |
+
+**通过/失败分界**：≤160 成员过、≥434 成员挂——mpmd(4)、engram(160) 过；链(434)起全挂。
+
+## 3. 第一条错误及前后文（链 l0，README 要求格式）
+
+host.2957653.log（前后各 5 行摘录）：
+
+```
+[ERROR] sync_stream_pair: [device_runner_base.cpp:4573] aclrtSynchronizeStreamWithTimeout (AICPU) failed: 507018
+[ERROR] sync_stream_pair: 507018 ACL_ERROR_RT_AICPU_EXCEPTION - an AICPU task raised an exception
+[ERROR] sync_stream_pair: ACL error hint: ... Grep the host log for 'orch_error_code=' / 'sched_error_code=' / 'sub_class=' ...
+[ERROR] sync_stream_pair: ACL recent error message: ... Execution_Error_Event_Synchronize_Timeout(EE1026):
+        Event (event_id=2) synchronization timeout. ... The timeout interval is 20 ms, device_id=0.
+[ERROR] log_run_failure: Run device failure: device=0 rc=507018 generation=1 dispatch_id=0
+[ERROR] recover_device_or_mark_unusable: AICore error 507018: bounded device drain failed: 507015 (force reset will follow in finalize)
+[ERROR] operator(): device fault reported: device_id=0 stream_id=60 task_id=13 error_code=507015
+```
+
+device-0 日志（AICPU 侧，距任务下发 ~20 秒）：
+
+```
+15:53:58.166 percounter_supervise "[supervisor.h:414] A5 HBG calendar: no progress; 0 of 1 completion credits observed, 0 deferred completions outstanding"
+15:53:58.166 percounter_supervise "[supervisor.h:430] A6 HSCB: ready_queue_plus_one=1 sink=5 target=434 observed=0"
+15:54:19.166 finish_shutdown_partition "[aicore_lifecycle.cpp:389] AICore retirement: core 86 not released"   ← 共 108 核全部 not released
+```
+
+宿主侧伴随：`Observed runtime status: -100 (shared scheduler header not read) error=SCHEDULER_TIMEOUT`。
+
+## 4. 失败模式定性
+
+1. **确定性**：swa l0 手动复跑（EXP1，16:18）同样失败、同签名；
+2. **层级无关**：swa l2 手动补测（EXP2，16:19）同样失败——不是 L0/L2/profiling 差异；
+3. **PGO 无关**：七例 PGO on 失败，Lowlat normal --disable-pgo 也失败；
+4. **规模阈值**：≤160 成员过 / ≥434 成员挂（分界在 160–434 之间，待定位精确边界）；
+5. **首轮即死**：run0 只有 source-task-map.txt，无任何执行记录；不是跑挂而是**没跑起来**。
+
+## 5. 证据链与回归窗口
+
+- Worker 0（Cube）**起来了**：`hscb_groups_ready=1` 是 worker 0 完成 HSCB 组初始化后发布的队列号（calendar_hscb.h:104，`get_acsqid()+1`）；但此后全图**零进度**（进度指纹两次扫描不变）。
+- 其余 107 worker 未产生任何执行；关闭时 108 核全部无法退休（`not released`）。
+- **本机当天上午 d44da1294**：B/C/D Lowlat 三组 9 轮全过（30171 成员/轮）、12-08 七例全过——同卡同环境。回归窗口锁定在 **d44da1294 → a4b23a4e1 之间的主线合并**（a936a77d9「sync the main calendar」+ b3c5c137a，含上游 #3588 预绑定/launch window、#3600 Core 启动报告退休、#3620 worker admission 与 ordered launch）。
+
+## 6. 代码侧线索（黄区阅读结论，供蓝区定位）
+
+1. **AIV 启动通路重构**（lane_loop.h:965 起）：新设计「The AIC relays START but never EXIT」——Cube 收到 START 后经 SSBUF `cluster->start[]` 中继给同簇 Vector，AIV 改为轮询该 inbox（每 64 次才直读 SRAM 广播字）。A6 是 1C1V（`PLATFORM_AIV_CORES_PER_BLOCKDIM==1`，仅 start[0]），与上游 A5 1C2V 拓扑不同——**中继地址/子块寻址在 A6 上是否正确存疑**。
+2. **staged 启动窗口**（#3588）：`percounter_stage_launch_window` + `percounter_prefetch_arguments(window.calls[0].arguments)` + START 即 `percounter_issue_window`——若某 lane 的窗口/绑定无效会静默挂死。
+3. **AICPU 多线程握手分区**（aicore_lifecycle.cpp）：teardown gates 由全量 memset 改为 leader/peer 分段清零 + idle callback。
+4. **旁证**：通过的两例疑为纯 Cube 负载（mpmd 4 成员、engram 原 3 kernel）——若确认，强烈指向 AIV 启动路径（待蓝区核实两例的 worker 构成）。
+
+## 7. 已做验证实验
+
+| 实验                 | 结果                     |
+| -------------------- | ------------------------ |
+| EXP1 swa l0 手动复跑 | 确定性失败，同签名       |
+| EXP2 swa l2 手动补测 | 同样失败（排除层级因素） |
+
+## 8. 现场保留与复跑指引
+
+- checkout `/npu/machine/z00880344/a6-swa-port/src/simpler-a6-suite.Y9wamRMP`（a4b23a4e1）与 batch `build/calendar-suite` 完整保留（含全部 attempt 目录与设备日志）。
+- 本地归档：`hscb-suite-20261215-a4b23a4e1/`（evidence.tar.gz：feedback.md+三份日志+全部 attempt feedback.json；first-failure-chain-l0.tar.gz：链 l0 首失败完整 native 现场）。
+- 蓝区修复后：同目录重跑 step 2 即可，`collect` 会跳过已通过且同版本同卡的采集（engram/mpmd 不重测），仅补失败项。
+
+## 9. 环境
+
+device 0（独占，TASK_DEVICE=0）、WARNING（ASCEND_GLOBAL_LOG_LEVEL=2）、CANN 9.3.0（1022）、venv cmake 4.4.5、OR-Tools 9.15.6755、PTO-ISA b226bae3f（复用 12-15 批缓存）。prepare 一次通过（`Ready: 7 standard cases + Lowlat`）
 黄区执行下方两段 Bash。完成后把 `$batch/feedback.md` 全文贴在这里。另写一行设备型号、设备号、CANN 版本和实际日志等级。原始日志、二进制和泳道留在黄区。
 
 <!-- 本轮实测从这里开始 -->
