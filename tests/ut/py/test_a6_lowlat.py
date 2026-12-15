@@ -79,6 +79,30 @@ class LowlatTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "device"):
                 lowlat.summary(root)
 
+    def test_report_uses_three_distinct_executions_and_counts_waiting_members(self):
+        rows, edges, _ = lowlat.schedule()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = capture(rows)
+            sample = json.dumps(payload)
+            graph = json.dumps({"edges": [{"pred": str(i), "succ": str(j)} for i, j in sorted(edges)]})
+            for run in range(3):
+                folder = root / "rank0" / f"run{run}"
+                execution = folder / "recording_0" / f"execution_{run + 1}"
+                execution.mkdir(parents=True)
+                (execution / "chip_swimlane_records.json").write_text(sample)
+                (folder / "deps.json").write_text(graph)
+            stats = lowlat.report_l2(root)
+            self.assertEqual((stats["projection_hscb_pairs"], stats["projection_pairs"]), (3, 129))
+            self.assertEqual((stats["projection_hscb_members"], stats["projection_members"]), (3, 2580))
+            self.assertEqual(stats["projection_first_start_p95_us"], 0.75)
+            self.assertEqual(len(json.loads((root / "handoffs.json").read_text())), 3)
+            another = execution.with_name("execution_4")
+            another.mkdir()
+            (another / "chip_swimlane_records.json").write_text(sample)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                lowlat.report_l2(root)
+
     def test_single_vector_schedule(self):
         rows, edges, links = lowlat.schedule()
         self.assertEqual((len(rows), len(edges), len(links)), (1159, 2233, 43))

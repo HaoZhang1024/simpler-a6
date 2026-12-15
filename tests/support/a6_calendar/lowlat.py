@@ -430,7 +430,7 @@ def run(root, name, feedback):
             folder,
             level=level,
             warmup=warmup,
-            disable_pgo=True,
+            pgo="disabled",
             rounds=rounds,
         )
     if (

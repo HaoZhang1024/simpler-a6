@@ -56,7 +56,7 @@ def wall_spans(rank, warmup, rounds):
     # This repository's parser can run as a standalone tool without installing the runtime.
     sys.path.insert(0, str(REPO / "simpler_setup/tools"))
     try:
-        from strace_timing import group_invocations, parse_spans
+        from strace_timing import group_invocations, parse_spans  # noqa: PLC0415
     finally:
         sys.path.pop(0)
     logs = sorted((rank / "host").glob("host.*.log"))
@@ -82,18 +82,24 @@ def l0_samples(rank, warmup, rounds):
     ]
 
 
-def compare(args, report, save):
-    bundle = args.bundle.resolve(strict=True)
+def validate_chain(bundle):
     spec = read_json(bundle / "case.json")
     runtime = spec["runtime"]
     if (spec.get("case") != "full_wave_mix_chain" or spec.get("platform") != "a6"
             or runtime not in ("percounter", "host_build_graph") or spec.get("device_count") != 1
-            or spec["source"]["executions"] != EXECUTIONS or (bundle / "snapshot.txt").read_text().strip() != "analytical"):
+            or spec["source"]["executions"] != EXECUTIONS
+            or (bundle / "snapshot.txt").read_text().strip() != "analytical"):
         raise ValueError("Select the A6 54C+54V six-stage analytical bundle used by the native runner")
     for i, (blocks, roles) in enumerate(STAGES, 1):
         ref = bundle / "reference" / f"{i}.bin"
         if ref.stat().st_size != blocks * len(roles) * 16 * 8:
             raise ValueError(f"Missing full reference including padding: {ref}")
+    return runtime
+
+
+def compare(args, report, save):
+    bundle = args.bundle.resolve(strict=True)
+    runtime = validate_chain(bundle)
     runner = args.runner.resolve(strict=True)
     libraries = {"sram": args.sram.resolve(strict=True), "hscb": args.hscb.resolve(strict=True)}
     runtimes = {"sram": runtime, "hscb": args.hscb_runtime}

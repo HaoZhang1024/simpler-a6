@@ -195,7 +195,8 @@ def main():
             )
         result = read_json(rank / "result.json")
         if not all(
-            result[key] for key in ("passed", "snapshot_inputs", "validated_against_fused_prefix", "numerical_validation")
+            result[key]
+            for key in ("passed", "snapshot_inputs", "validated_against_fused_prefix", "numerical_validation")
         ):
             raise ValueError(f"Frozen SWA numerical validation failed for L{level}")
         log = read_log(rank)

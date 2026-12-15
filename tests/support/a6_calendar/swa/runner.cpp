@@ -158,6 +158,8 @@ int run(int argc, char **argv) {
             }
             std::cout << "],\"completes_on_return\":" << (child.completes_on_return() ? "true" : "false");
             if (describe_layout) {
+                if (!is_valid_callable_binary_align(child.binary_align()))
+                    throw std::runtime_error("Missing hardware text alignment in callable child " + std::to_string(i));
                 const auto offset =
                     reinterpret_cast<const uint8_t *>(&child) - binary.data() + CoreCallable::binary_data_offset();
                 std::cout << ",\"binary_offset\":" << offset << ",\"binary_size\":" << child.binary_size();
@@ -186,13 +188,9 @@ int run(int argc, char **argv) {
             const auto directions = signature();
             std::string path;
             if (!(manifest >> std::quoted(path))) throw std::runtime_error("Missing cached kernel path");
-            uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
-            manifest >> std::ws;
-            if (!manifest.eof() && manifest.peek() == 'a') {
-                if (read<std::string>(manifest) != "align") throw std::runtime_error("Invalid kernel alignment field");
-                binary_align = read<uint32_t>(manifest);
-                if (binary_align == 0) throw std::runtime_error("Invalid kernel alignment");
-            }
+            if (read<std::string>(manifest) != "align") throw std::runtime_error("Missing kernel text alignment");
+            const auto binary_align = read<uint32_t>(manifest);
+            if (binary_align == 0) throw std::runtime_error("Invalid kernel text alignment");
             const bool on_return = read_completion_on_return(manifest);
             const auto binary = read_binary(path);
             auto child = make_callable<CORE_MAX_TENSOR_ARGS>(

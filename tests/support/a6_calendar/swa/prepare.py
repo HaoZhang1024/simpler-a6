@@ -160,7 +160,7 @@ def compile_kernels(manifest, pto, location, jobs):
         target = location / f"kernel-{kernel['func_id']}.bin"
         target.write_bytes(binary)
         print(f"Compiled {kernel['func_id']} {kernel['name']} ({len(binary)} bytes)", flush=True)
-        return target
+        return target, binary.alignment
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return list(pool.map(compile_one, manifest["kernels"]))
@@ -182,7 +182,8 @@ def assemble_callable(tools, bundle, manifest, files):
             [row(signature), str(len(kernels))]
             + [
                 f"{kernel['func_id']} {row(kernel['signature'])} {json.dumps(str(path), ensure_ascii=False)}"
-                for kernel, path in zip(kernels, files)
+                f" align {alignment}"
+                for kernel, (path, alignment) in zip(kernels, files)
             ]
         )
         + "\n",
@@ -191,9 +192,9 @@ def assemble_callable(tools, bundle, manifest, files):
     subprocess.run([runner, "--assemble-orchestration", assembly, tools / "libreplay.so", callable_path], check=True)
     layout = describe([runner, "--describe-layout", callable_path])
     snapshot = callable_path.read_bytes()
-    for entry, path in zip(layout["kernels"], files):
+    for entry, (path, alignment) in zip(layout["kernels"], files):
         offset, size = entry.pop("binary_offset"), entry.pop("binary_size")
-        if snapshot[offset : offset + size] != path.read_bytes():
+        if offset % alignment or snapshot[offset : offset + size] != path.read_bytes():
             raise ValueError("The assembled SWA callable differs from compiled A6 instructions")
     if layout != {
         "signature": signature,

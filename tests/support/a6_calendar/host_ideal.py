@@ -128,5 +128,5 @@ def analyze_host_model(folder, *, clock_hz):
 def collect_host_model(runner, bundle, libraries, device, folder, *, clock_hz):
     # A new native process starts with an empty in-memory PGO cache. The first
     # execution supplies training samples, the second exercises the stored plan.
-    run_native(runner, bundle, libraries, RUNTIME, device, folder, level=0, warmup=0, rounds=2, ideal_replay=True)
+    run_native(runner, bundle, libraries, RUNTIME, device, folder, level=0, warmup=0, rounds=2, pgo="ideal")
     return analyze_host_model(folder, clock_hz=clock_hz)

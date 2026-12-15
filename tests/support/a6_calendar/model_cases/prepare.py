@@ -237,8 +237,8 @@ def assemble(tools, orchestration, bundle, signature, kernels, binaries):
             [f"{len(signature)} " + " ".join(map(str, signature)), str(len(kernels))]
             + [
                 f"{kernel['func_id']} {len(kernel['signature'])} {' '.join(map(str, kernel['signature']))} "
-                f"{json.dumps(str(path), ensure_ascii=False)} on_return"
-                for kernel, path in zip(kernels, binaries)
+                f"{json.dumps(str(path), ensure_ascii=False)} align {alignment} on_return"
+                for kernel, (path, alignment) in zip(kernels, binaries)
             ]
         )
         + "\n",
@@ -250,12 +250,13 @@ def assemble(tools, orchestration, bundle, signature, kernels, binaries):
     packed = target.read_bytes()
     if layout["signature"] != signature or len(layout["kernels"]) != len(kernels):
         raise ValueError("Assembled callable has a mismatched signature or child count")
-    for child, kernel, path in zip(layout["kernels"], kernels, binaries):
+    for child, kernel, (path, alignment) in zip(layout["kernels"], kernels, binaries):
         offset, size = child["binary_offset"], child["binary_size"]
         if (
             child["id"] != kernel["func_id"]
             or child["signature"] != kernel["signature"]
             or child["completes_on_return"] is not True
+            or offset % alignment != 0
             or packed[offset : offset + size] != path.read_bytes()
         ):
             raise ValueError(f"Callable child {kernel['func_id']} does not match its reviewed A6 kernel")
@@ -376,8 +377,9 @@ def build_case(name, lock, pto, tools, work, jobs, compiled):
             )
         binary = (work.parent / "compiled" / core / source).with_suffix(".bin")
         binary.parent.mkdir(exist_ok=True, parents=True)
-        binary.write_bytes(extract_text_section(elf))
-        return binary
+        code = extract_text_section(elf)
+        binary.write_bytes(code)
+        return binary, code.alignment
 
     keys = [(Path(kernel["source"]), kernel["core_type"]) for kernel in kernels]
     pending = [key for key in dict.fromkeys(keys) if key not in compiled]

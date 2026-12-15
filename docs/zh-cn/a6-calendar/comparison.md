@@ -1,12 +1,43 @@
 # A5 与 A6 日历调度对比
 
-## A6 同卡比较 · HSCB 与硬件屏障
+## 主线日历在 A6 上的通用调度
 
-**DS4.1 Lowlat 的 43 对投影交接优先选 B 独立 HSCB。** 12 月 15 日实测，B 平均等待 0.318 µs，三轮均值都低于 C 和 D。相对三组中次快的 D，B 的交接均值低 80.1%，整图 L2 窗口短 32.795 µs（0.44%）。这组实验支持为这条投影链单独分配计数槽，其他算子仍需按各自依赖验证。
+本轮基于 `aa7273519`。黄区在[交接页](README.md)回填七例和 Lowlat 实测。这里保留比较方法与已测数据。
+
+| 对象 | 看什么 | 参考 |
+| --- | --- | --- |
+| 七例 | 同一用例的 AICore L0 与固定分核 1 µs 模型的差值和相对偏差，同时看零间隙下界 | 下方 A5 七例和 A6 12 月 8 日批次 |
+| 六段 MIX 链 | 从前段最后一个业务 kernel 返回，到后段第一个业务 kernel 启动，逐段比较五次间隔 | A6 12 月 11 日逐段 L2 |
+| Lowlat | 全图 L0、L2 核窗口、43 对 O-A → O-B 间隔的均值和分位数、HSCB 等待成员覆盖 | A6 首批共享槽 1.297 µs，旧实验 B 组 0.318 µs |
+
+AICore L0 包含计算和调度。七例的模型用各自设备的 L2 成员时长、依赖和落核计算，保留两台设备的计算差异。相对偏差按 `(AICore L0 / 1 µs 模型 − 1) × 100%` 计算。它反映相对模型的差距，直接观察调度间隔时看六段链和 Lowlat。Lowlat 的占时回放关闭 PGO，单独列出。
+
+### 本轮如何选同步通路
+
+```text
+用例提交任务、依赖、块数和同步约束
+  → 主线日历排到 54 个 1C1V 簇，保留预绑定执行和 L2 采集
+  → Host 检查每个计数槽的贡献者和等它的后继
+      多前驱汇合需要轮询的槽 → 保持 GM 可读
+      直接依赖和汇合共用槽，且 HSCB 有余量
+        → 沿真实依赖挑选一条覆盖后继块数最多的链，分出一个累计计数槽
+      绑定时确认整槽任务可在返回时发布完成 → 分配 HSCB 组
+      其他槽 → 由 GM 记录完成
+  → AICore 在业务返回时发布，后继等到对应阈值再继续
+  → L2 根据实际等待事件统计整图和投影交接
+```
+
+[Host 选链](../../../src/a5/runtime/host_build_graph/host/calendar_image.cpp)只在单阶段普通图上拆槽，两条无依赖的路径分别计数，避免先完成的路径提前放行另一条。每个槽的阈值由块数和每块参与角色数重新累加。[绑定逻辑](../../../src/a5/runtime/host_build_graph/host/calendar_bind.cpp)保留已有组的顺序，整图最多使用 8 组。A6 的 START/EXIT 仍使用 CntNotify。此次保留 1C1V 上的簇内配合和屏障指令，A5 依赖第二个 Vector 的自动屏障排表仍由 1C2V 使用。
+
+蓝区用完整 Lowlat 图核对 Host 排表。沿用旧共享槽规则时有 7 组 HSCB，O-B 的 860 个成员全部等 GM。通用选链后使用 8 组，860 个成员都分到 HSCB。用例没有传入路径选择参数。黄区从三轮 129 次交接、2,580 个接收成员读取真实等待事件，核对静态分配与硬件表现。
+
+## 历史实验 · HSCB 与硬件屏障
+
+旧版为三组投影交接分别指定了通路。 12 月 15 日实测，B 平均等待 0.318 µs，三轮均值都低于 C 和 D。相对三组中次快的 D，B 的交接均值低 80.1%，整图 L2 窗口短 32.795 µs（0.44%）。这组实验用于评估可用的同步方式。当前版本已移除 B、C、D 指定策略的接口。
 
 [黄区回执](https://github.com/HaoZhang1024/simpler-a6/blob/789301fa528821f1f523ab21d111b819814950cb/docs/zh-cn/a6-calendar/README.md) 使用 `d44da1294`，设备 0（Ascend960DT_966B7，54C + 54V），CANN 9.3.0（1022），WARNING，在线 PGO 关闭。三组共用同一构建和 callable，9 轮逐核任务顺序相同。每轮均通过 30,171 条执行记录、646 个通信包和 2,233 条依赖的检查，无缺失和超时。
 
-O-A 是 `proj_o_a_quant`，O-B 是 `proj_o_b`。间隔从 O-A 最后一个成员返回量到 O-B 第一个 Cube 块启动。每组 3 轮，每轮 43 对，[统计脚本](../../../tests/support/a6_calendar/lowlat_compare.py) 把每组 129 个间隔合并计算均值、P50、P95 和最大值。时间单位均为 µs。
+O-A 是 `proj_o_a_quant`，O-B 是 `proj_o_b`。间隔从 O-A 最后一个成员返回到 O-B 第一个 Cube 块启动。每组 3 轮，每轮 43 对，[统计脚本](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/tests/support/a6_calendar/lowlat_compare.py) 把每组 129 个间隔合并计算均值、P50、P95 和最大值。时间单位均为 µs。
 
 | 指标 | B 独立 HSCB | C 硬件屏障 | D 组合 |
 | ---- | ----------: | ---------: | -----: |
@@ -30,9 +61,9 @@ O-A 是 `proj_o_a_quant`，O-B 是 `proj_o_b`。间隔从 O-A 最后一个成员
 
 **HSCB** 使用 [Record 和 Wait](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h#L130-L169) 传递完成计数。B 和 D 都分配了独立的第 7 号组。B 的 43 对每对都有 20 个 O-B 成员等到阈值，阈值从 32 逐次增加到 1,376。D 只给 4 对计数，阈值为 32、64、96、128。原版的 43 个 O-A 分散在 16 个共享槽，均受多前驱汇合约束，投影交接没有使用 HSCB。
 
-**HWTS** 在这里指日历泳道的硬件屏障标签。A6 的 [1C1V 屏障](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L561-L605) 要求簇内 Vector 通知 Cube，所有 Cube 汇合后再放行 Vector。O-A 只在 16 个簇工作，其他 38 个簇也要参加。C 和 D 实测每轮 108 个核各通过 39 次屏障。还需结合各核实际到达时间，才能分开计算等其他核到齐和屏障放行各花了多久。
+**HWTS** 在这里指日历泳道的硬件屏障标签。A6 的 [1C1V 屏障](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L561-L605) 要求簇内 Vector 通知 Cube，所有 Cube 汇合后再放行 Vector。O-A 只在 16 个簇工作，其他 38 个簇也要参加。C 和 D 实测每轮 108 个核各通过 39 次屏障。还需结合各核实际到达时间，才能分开计算等其他核到齐和屏障放行各花了多久。
 
-A5 的 [#3588](https://github.com/hw-native-sys/simpler/pull/3588) 支持[提前发出同步信号](https://github.com/hw-native-sys/simpler/blob/f979c1c8b221524588b5d4356a5c17cc39cf9cec/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2049-L2086)。复核蓝区 A5 单轮 L2，728 个带屏障标签的 O-B 成员中，722 个的 `handoff_wait_barrier` 区间覆盖了 O-A 最后一个成员的返回时刻。A6 当前在[下一行入口](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1280-L1293)执行屏障。两侧覆盖的任务对和同步时序都不同，A5 的 0.121 µs 和 A6 的 1.726 µs 是任务交接间隔，不能按两者之比估计屏障指令的硬件速度。
+A5 的 [#3588](https://github.com/hw-native-sys/simpler/pull/3588) 支持[提前发出同步信号](https://github.com/hw-native-sys/simpler/blob/f979c1c8b221524588b5d4356a5c17cc39cf9cec/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2049-L2086)。复核蓝区 A5 单轮 L2，728 个带屏障标签的 O-B 成员中，722 个的 `handoff_wait_barrier` 区间覆盖了 O-A 最后一个成员的返回时刻。该批 A6 在[下一行入口](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1280-L1293)执行屏障。两侧覆盖的任务对和同步时序都不同，A5 的 0.121 µs 和 A6 的 1.726 µs 是任务交接间隔，不能按两者之比估计屏障指令的硬件速度。
 
 与下方单轮历史数据相比，B 的交接均值较 A6 原版 1.297 µs 低 75.5%，P95 从 2.249 降到 0.408 µs。相对 A5，B 均值仍长 0.126 µs，P95 短 0.342 µs。A5 也使用 16 个 MIX 块，1C2V 和 1C1V 分别对应 48 和 32 个执行成员。
 
@@ -42,7 +73,7 @@ A5 的 [#3588](https://github.com/hw-native-sys/simpler/pull/3588) 支持[提前
 
 A6 原版的投影交接平均比 A5 多等 1.105 µs，P50 和 P95 分别多 1.014 和 1.499 µs。两端都关闭在线 PGO，采用同一份 [Lowlat 任务表](../../../tests/support/a6_calendar/lowlat_1card/schedule.csv)，保留 1,159 个任务和 2,233 条依赖，均使用本卡 GM 模拟七个通信对端。
 
-O-A 指 `proj_o_a_quant`，O-B 指 `proj_o_b`。交接间隔从 O-A 最后一个成员返回量到 O-B 第一个 Cube 块开始，单位 µs。两端各取单轮 L2 内的 43 个间隔，升序第 22 和第 41 个分别为 P50 和 P95。等待标签按 O-B 的 860 个执行成员计数。
+O-A 指 `proj_o_a_quant`，O-B 指 `proj_o_b`。交接间隔从 O-A 最后一个成员返回到 O-B 第一个 Cube 块开始，单位 µs。两端各取单轮 L2 内的 43 个间隔，升序第 22 和第 41 个分别为 P50 和 P95。等待标签按 O-B 的 860 个执行成员计数。
 
 | 指标 | A5 单卡 | A6 原版 · 共享槽 |
 | ---- | ------: | ---------------: |
@@ -76,11 +107,11 @@ A6 整图的 30,171 条记录中，直接计数 14,684 条、SSBUF 7,239 条、�
 
 - A5 使用 [#3605 合入版](https://github.com/hw-native-sys/simpler/commit/f979c1c8b221524588b5d4356a5c17cc39cf9cec) 的单卡用例，在 950DT 设备 7（32C + 64V）上补采一轮。按[原始核返回和启动事件](https://github.com/hw-native-sys/simpler/blob/f979c1c8b221524588b5d4356a5c17cc39cf9cec/tests/st/a5/host_build_graph/ds4_1_lowlat_2card/test_ds4_1_lowlat_2card.py#L210-L242) 复算 43 个间隔。连续三轮和故障数据取 [上游单卡实测记录](https://github.com/hw-native-sys/simpler/pull/3605#issuecomment-7698718482)。
 - A6 使用 [38241575a 的单卡回放](https://github.com/HaoZhang1024/simpler-a6/blob/38241575a4c55f60aace6a2e70ab5a25860298e4/tests/support/a6_calendar/lowlat.py)，设备 0，54C + 54V。[黄区实测回执](https://github.com/HaoZhang1024/simpler-a6/blob/412d6da1732ab2b21614323bc2171bf474a36f56/docs/zh-cn/a6-calendar/README.md) 记录了三项检查。A6 的 MIX 取两个原始 Vector 占时预算中的较大值，A5 则保留两个并行 Vector 成员。
-- A5 包含 [#3588 日历交接优化](https://github.com/hw-native-sys/simpler/pull/3588)。A6 在 `95686e481` 基础上移植此用例。后续同卡三组对照使用 [MIX → Cube 排表策略](../../../src/a5/runtime/host_build_graph/host/calendar_mix_handoff.h) 分别核验各条通路。
+- A5 包含 [#3588 日历交接优化](https://github.com/hw-native-sys/simpler/pull/3588)。A6 在 `95686e481` 基础上移植此用例。后续同卡三组对照使用 [MIX → Cube 排表策略](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/host/calendar_mix_handoff.h) 分别核验各条通路。
 
 ## 六段 MIX 链实测调度间隔
 
-每次交接从前段最后一个业务核返回量到后段第一个业务核开始，即 `min(后段 kernel_start) − max(前段 kernel_end)`。两端的业务计算都在区间外。两边各取 10 轮 L2，单位 µs。正差表示 A6 等得更久。
+每次交接从前段最后一个业务核返回到后段第一个业务核开始，即 `min(后段 kernel_start) − max(前段 kernel_end)`。两端的业务计算都在区间外。两边各取 10 轮 L2，单位 µs。正差表示 A6 等得更久。
 
 | 任务交接 | A5 均值 | A6 均值 | A6 − A5 | A5 P50 | A6 P50 |
 | -------- | ------: | ------: | ------: | -----: | -----: |
@@ -179,7 +210,7 @@ A6 设备 0，Ascend960DT_966B7，CANN 9.3.0（1022），WARNING，PTO-ISA `b226
 | t3→t4 | 1.148 | 0.841 | 1.087 | +0.246 |
 | t4→t5 | 0.448 | 0.423 | 0.386 | −0.037 |
 
-依赖边空白从前段最晚业务返回量到后段最早入核。t3→t4 和 t0→t1 合计增加 0.447 µs，约占净增量的 84%。逐边数值单独四舍五入，加总与总表有 0.001 µs 差。后继各成员延迟的分布和六个阶段的逐段时长见回执。[逐边明细](https://github.com/HaoZhang1024/simpler-a6/blob/5738ff2a4/docs/zh-cn/a6-calendar/README.md)
+依赖边空白从前段最晚业务返回到后段最早入核。t3→t4 和 t0→t1 合计增加 0.447 µs，约占净增量的 84%。逐边数值单独四舍五入，加总与总表有 0.001 µs 差。后继各成员延迟的分布和六个阶段的逐段时长见回执。[逐边明细](https://github.com/HaoZhang1024/simpler-a6/blob/5738ff2a4/docs/zh-cn/a6-calendar/README.md)
 
 ### 12 月 11 日同核交接分解
 

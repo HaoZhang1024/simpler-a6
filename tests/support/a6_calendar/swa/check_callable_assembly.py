@@ -31,7 +31,14 @@ def check_assembly(runner, work):
     unmarked = bundle / "callable.bin"
     marked = work / "marked.bin"
     rejected = work / "rejected.bin"
-    rows = [f"5 1 1 {json.dumps(str(files[0]))}", f"9 1 2 {json.dumps(str(files[1]))}"]
+    paths = [f"5 1 1 {json.dumps(str(files[0]))}", f"9 1 2 {json.dumps(str(files[1]))}"]
+    rows = [f"{path} align 16" for path in paths]
+    manifest.write_text(f"1 3\n2\n{paths[0]}\n{rows[1]}\n", encoding="utf-8")
+    result = subprocess.run(
+        [runner, "--assemble-orchestration", manifest, orchestration, rejected], capture_output=True, check=False
+    )
+    assert result.returncode != 0 and b"Missing kernel text alignment" in result.stderr
+    assert not rejected.exists()
     manifest.write_text(f"1 3\n2\n{rows[0]}\n{rows[1]}\n", encoding="utf-8")
     subprocess.run([runner, "--assemble-orchestration", manifest, orchestration, unmarked], check=True)
 
@@ -45,7 +52,7 @@ def check_assembly(runner, work):
                 {"func_id": 9, "signature": [2]},
             ],
         },
-        files,
+        [(path, 16) for path in files],
     )
 
     manifest.write_text(f"1 3\n2\n{rows[0]} on_return\n{rows[1]}", encoding="utf-8")
@@ -67,7 +74,7 @@ def check_assembly(runner, work):
     assert repacked.read_bytes() == marked_bytes
 
     aligned = work / "aligned.bin"
-    manifest.write_text(f"1 3\n2\n{rows[0]} align 256 on_return\n{rows[1]} align 512\n", encoding="utf-8")
+    manifest.write_text(f"1 3\n2\n{paths[0]} align 256 on_return\n{paths[1]} align 512\n", encoding="utf-8")
     subprocess.run([runner, "--assemble-orchestration", manifest, orchestration, aligned], check=True)
     children = describe([runner, "--describe-layout", aligned])["kernels"]
     for child, alignment in zip(children, (256, 512)):

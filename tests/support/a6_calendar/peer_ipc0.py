@@ -389,7 +389,7 @@ def _runner_libraries(libs, runtime, output):
         yield onboard
 
 
-def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, rounds, ideal_replay=False, disable_pgo=False):
+def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, rounds, pgo="online"):
     rank = folder / "rank0"
     logs = rank / "ascend"
     logs.mkdir(parents=True)
@@ -398,10 +398,12 @@ def run_native(runner, bundle, libs, runtime, device, folder, *, level, warmup, 
     with _runner_libraries(libs, runtime, folder) as root, (folder / "console.log").open("w", encoding="utf-8") as log:
         command = [runner, bundle, root, str(device), "0", folder / "rootinfo", rank, str(level), str(warmup),
                    str(rounds), f"--runtime={runtime}"]
-        if disable_pgo:
+        if pgo == "disabled":
             command.append("--disable-pgo")
-        if ideal_replay:
+        elif pgo == "ideal":
             command.append("--ideal-replay")
+        elif pgo != "online":
+            raise ValueError(f"Unknown PGO setting {pgo!r}")
         subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
     verdict = read_json(rank / "result.json")
     console = (folder / "console.log").read_text(errors="replace").splitlines()

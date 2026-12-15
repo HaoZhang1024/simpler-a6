@@ -20,6 +20,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support/a6_calendar"))
 try:
     import hscb_suite_report as suite
+    import run_suite
 finally:
     del sys.path[0]
 
@@ -119,6 +120,47 @@ def grid_result(folder, seconds):
 
 
 class HscbSuiteReportTest(unittest.TestCase):
+    def test_one_batch_report_checks_packages_and_keeps_lowlat_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "results"
+            for case in suite.CASES:
+                for name in suite.limits.PASSES:
+                    feedback(results, case, name)
+            self.assertCountEqual(suite.CASES, run_suite.field.CASES)
+            for name, (_, rounds) in run_suite.lowlat.PASSES.items():
+                folder = root / "lowlat" / name
+                folder.mkdir(parents=True)
+                receipt = dict(
+                    passed=True,
+                    action=name,
+                    pgo=False,
+                    revision="r",
+                    package="p",
+                    warmup=run_suite.lowlat.WARMUP[name],
+                    rounds=rounds,
+                    checks=[{}] * rounds,
+                    board=dict(soc="Ascend960", device=0),
+                )
+                (folder / "feedback.json").write_text(json.dumps(receipt))
+            with (
+                patch.object(run_suite, "verify_build", return_value=("r", "p")),
+                patch.object(suite.limits, "_read_prepared", side_effect=lambda p: {"case": {"case": p.name}}),
+                patch.object(suite.limits, "analyze", side_effect=timing_result),
+                patch.object(suite.limits, "grid", side_effect=grid_result),
+                patch.object(run_suite.lowlat, "summary", return_value="Lowlat ok"),
+            ):
+                self.assertEqual(run_suite.report(root, 1), 0)
+                result = (root / "feedback.md").read_text(encoding="utf-8")
+                self.assertIn("t3->t4 0.500", result)
+                self.assertIn("Lowlat ok", result)
+                for case in suite.CASES:
+                    self.assertIn(f"| {case} |", result)
+                receipt["package"] = "different"
+                (folder / "feedback.json").write_text(json.dumps(receipt))
+                self.assertEqual(run_suite.report(root, 1), 1)
+                self.assertNotIn("Lowlat ok", (root / "feedback.md").read_text(encoding="utf-8"))
+
     def test_completed_l2_without_hscb_waits_keeps_l0_outside_completion(self):
         def samples(folder, result_root, name, info):
             if name == "l2":
