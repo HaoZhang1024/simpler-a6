@@ -11,6 +11,7 @@
 import argparse
 import copy
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -32,6 +33,7 @@ from run_full_wave import REPO, RUNTIME, _verify_counter_bind, build_calendar_ru
 
 CHAIN, DIAMOND, CASES = poll.CHAIN, poll.DIAMOND, poll.CASES
 MODES = {"N": "cntnotify", "C": "hscb", "W": "hscb-waitspr"}
+LOG_ENV = {"ASCEND_GLOBAL_LOG_LEVEL": "2", "ASCEND_MODULE_LOG_LEVEL": None, "ASCEND_SLOG_PRINT_TO_STDOUT": None}
 
 
 def instructions(disassembly, arm):
@@ -292,6 +294,11 @@ def collect(root, device):
             done = poll.saved(folder, segment, build, device, cohort)
         if not done:
             raise ValueError(f"Missing completed attempt in {folder}")
+        if cohort["log_environment"] != LOG_ENV:
+            raise ValueError(
+                f"{folder}: expected ASCEND_GLOBAL_LOG_LEVEL=2 with no module or stdout override. "
+                "Use report for saved results or prepare a separate directory for new runs."
+            )
         measurements(folder, done, case, arm, segment)
 
 
@@ -372,6 +379,7 @@ def report(root, device):
         f"# A6 WaitSpr · {cohort['board']['soc']} · device {device} · 构建 {build[:10]} · 用例 {base[:10]}",
         "",
         "N 为 CntNotify，C 为 HSCB 软件确认，W 为 HSCB 硬件等待。单位 µs，L0 每组 20 轮，L2 每组 5 轮。",
+        "采集时的 CANN 日志设置 " + "，".join(f"{k}={cohort['log_environment'].get(k) or '未设'}" for k in LOG_ENV),
         "指令区 " + "、".join(f"{arm} {pair[CHAIN]['comparison']['text'][:10]}" for arm, pair in arms.items()),
     ]
     for case in CASES:
@@ -401,6 +409,12 @@ def main():
     if args.action == "prepare":
         prepare(root, args.baseline.resolve(strict=True))
     elif args.action == "one":
+        # The queue may launch this worker without the preparation shell's environment.
+        for key, value in LOG_ENV.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         level, warmup, rounds = poll.PASSES[args.segment]
         limits.run_pass(
             root / "arms" / args.arm / args.case,

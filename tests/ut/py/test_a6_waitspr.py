@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Validate the matched CntNotify, polled HSCB and hardware-wait sweep on CPU."""
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -93,6 +94,23 @@ def write_trace(path, case, arm):
     testbed.save_json(path, raw)
 
 
+LOG_ENV = {"ASCEND_GLOBAL_LOG_LEVEL": "2", "ASCEND_MODULE_LOG_LEVEL": None, "ASCEND_SLOG_PRINT_TO_STDOUT": None}
+
+
+@pytest.mark.parametrize("initial", [{}, {key: "1" for key in LOG_ENV}])
+def test_worker_sets_warning_before_native_run(tmp_path, initial):
+    argv = ["waitspr.py", "one", str(tmp_path), "W", testbed.CHAIN, "trace"]
+    with (
+        patch.dict(os.environ, initial, clear=True),
+        patch.object(sys, "argv", argv),
+        patch.object(testbed.limits, "run_pass") as run,
+    ):
+        seen = []
+        run.side_effect = lambda *args, **kwargs: seen.append({key: os.environ.get(key) for key in LOG_ENV})
+        testbed.main()
+        assert seen == [LOG_ENV]
+
+
 def test_schedule_report_and_replay(tmp_path):
     arms = builds()
     visits = []
@@ -112,7 +130,7 @@ def test_schedule_report_and_replay(tmp_path):
             "host": "test",
             "clock_freq_hz": 1_000_000_000,
             "board": BOARD,
-            "log_environment": {},
+            "log_environment": LOG_ENV,
         }
         testbed.save_json(folder.parent / "feedback.json", info)
         for path in folder.rglob("chip_swimlane_records.json"):
@@ -142,3 +160,16 @@ def test_schedule_report_and_replay(tmp_path):
         assert "W−N" in text and "W−C" in text
         assert "mpmd_diamond" in text and "full_wave_mix_chain" in text
         assert "0.000 / 0.009 / 0.004" in text
+        assert "ASCEND_GLOBAL_LOG_LEVEL=2" in text
+
+        # A completed sweep remains readable even if its original log policy differs.
+        for path in tmp_path.rglob("feedback.json"):
+            info = testbed.read_json(path)
+            info["log_environment"] = dict.fromkeys(LOG_ENV)
+            testbed.save_json(path, info)
+        with patch.dict(os.environ, {"ASCEND_GLOBAL_LOG_LEVEL": "2"}):
+            testbed.report(tmp_path, 3)
+        assert "ASCEND_GLOBAL_LOG_LEVEL=未设" in (tmp_path / "feedback.md").read_text(encoding="utf-8")
+        with pytest.raises(ValueError, match="ASCEND_GLOBAL_LOG_LEVEL"):
+            testbed.collect(tmp_path, 3)
+        assert len(visits) == 18
