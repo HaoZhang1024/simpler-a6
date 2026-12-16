@@ -1,6 +1,12 @@
-# A6 日历调度交接 · EXIT 四组已完成
+# A6 日历调度交接 · 纯 HSCB 可行性核对
 
-**本轮 24 趟已通过，黄区无需重跑。** [四组实测和分析](comparison.md) · [原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/0f24f0062bcac6ba8d01995b55ec11676c9932ba/docs/zh-cn/a6-calendar/README.md) · [前一轮小图分解](https://github.com/HaoZhang1024/simpler-a6/blob/e3e8a12045bcd654fbe299716d2315c119d040c0/docs/zh-cn/a6-calendar/README.md)
+**本轮完成蓝区可行性核对，黄区无需上卡。** [纯 HSCB 方案、适用范围和验证条件](comparison.md) 已更新。蓝区只在隔离副本中试编硬件等待，AIC 和 AIV 的 L0、L2 对象均出现 `WAIT_SPR.S`。当前运行库和已验证的用例包保持原样。
+
+下一步先验证菱形和六段链的严格依赖绑定、异常退出与重复执行。Lowlat 另行处理累计槽容量。以下为已完成的 EXIT 轮询实验记录。
+
+## 已完成的 EXIT 四组对照
+
+24 趟已通过。[四组实测和分析](comparison.md) · [原始回执](https://github.com/HaoZhang1024/simpler-a6/blob/0f24f0062bcac6ba8d01995b55ec11676c9932ba/docs/zh-cn/a6-calendar/README.md) · [前一轮小图分解](https://github.com/HaoZhang1024/simpler-a6/blob/e3e8a12045bcd654fbe299716d2315c119d040c0/docs/zh-cn/a6-calendar/README.md)
 
 | 用例 | A 当前，AICore / Device | B 只放慢退场 | C 只放慢工作核复查 | D 同时放慢两项 |
 | --- | ---: | ---: | ---: | ---: |
@@ -11,7 +17,7 @@
 
 ## 交接状态
 
-- 已验证的运行基线是 `f3a254a78`，实验脚本是 `40d1e0d2f`。生产配置保持 A。下一步业务验证候选为 C。
+- 已验证的运行基线是 `f3a254a78`，实验脚本是 `40d1e0d2f`。生产配置保持 A。C 用作低频 EXIT 复查的软件等待对照。
 - 请保留原目录 `build/calendar-mix-check/` 及其中的 `exit-poll/arms/`、`exit-poll/runs/`、`exit-poll/details.json` 和 `exit-poll/feedback.md`。本轮无需再上传材料。
 
 <details>

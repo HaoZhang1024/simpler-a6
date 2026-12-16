@@ -1,5 +1,73 @@
 # A5 与 A6 日历调度对比
 
+## A6 纯 HSCB 可行性与修改方案
+
+**先验证任务间全 HSCB，再验证整轮零 CntNotify。** 当前实现已能在菱形和六段 MIX 链上用 HSCB 传递任务依赖。后继仍由 Scalar 循环读本核 SCB0，期间会复查 EXIT。蓝区独立试编已生成硬件等待指令。该样件只用于核对编译结果，尚未在 A6 上运行。
+
+| 验收范围 | 当前实现 | 达成条件 |
+| --- | --- | --- |
+| 任务间依赖全走 HSCB | 小图可用，复杂图有 GM 回退 | 实际需要跨核确认的业务完成与等待全部绑定到 HSCB。任务间 GM 和 CntNotify 计数读写均为 0 |
+| 工作核等依赖时不读 CntNotify | C 组只把 EXIT 复查门槛放宽到 16 µs | 业务 Wait 使用本核硬件等待，正常交接路径没有 EXIT 读取；异常退出有独立保证 |
+| 整轮零 CntNotify | 启停仍申请一个共享槽，空闲核等 EXIT 时也会读它 | Host 申请槽数为 0，所有核从启动到退场都没有 CntNotify 访问，启动、失败、回收和复用各有验证 |
+| 连控制通信也只走 HSCB | 当前指令在 AICore 端发出，尚无 AICPU 直接操作该组的已验证接口 | 需确认 AICPU 的发送、终点观察、取消和重置协议。IPC0 或 GM 属于移除 CntNotify 的候选控制通路，需单独验证 |
+
+这里的 GM 回退专指用 GM 累计任务完成数或供后继轮询。业务数据、日历描述、组初始化状态、异常状态和 AICPU 观察的终点水位分别统计。簇内 MIX 的 Cube/Vector 到达和放行沿用 SSBUF。
+
+### 1. 先替换工作核的等待方式
+
+```text
+Host 排表与绑定
+  → 核验每条完成命令、每条依赖的组号及累计阈值
+  → worker 0 初始化本轮组，所有使用者确认组已就绪
+  → 前驱成员完成输出并保证可见性，向所属组 Record
+  → 后继清本核 SCB0，发普通 Wait(group, target)
+  → __wait_ast_scb(0, 1, PIPE_S) 等本核通知
+  → 清 SCB0，执行内存屏障，逐项确认其余输入
+  → 执行后继 kernel
+  → 终点观察核确认最终阈值，发布整图完成水位
+  → AICPU 核验并收回所有 worker
+```
+
+- [calendar_hscb.h](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h#L83-L171) 中把组初始化与常规依赖等待分开。初始化继续由单一所有者执行，普通消费者使用非清零 Wait，允许晚到和多个消费者。保留发布前、获取后的内存顺序。首次对照保留原启动、退场和终点水位，单独记录这些控制访问。使用软件 ACK 时保留现有错误和超时处理。
+- [calendar_loop.h](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L405-L452) 中的多输入按目标逐项等待，同一 SCB0 上一次只保留一个请求。普通行与预绑定行都要核对 Record。现有业务检查还会访问 GM 的 `lane_error` 和 CntNotify 的 EXIT 字，不能只替换 ACK 循环后就把它们算作零。
+- [calendar_waits.h](../../../src/a5/runtime/host_build_graph/host/calendar_waits.h#L471-L505) 在保留依赖裁剪与同核顺序证明后，为严格模式直接生成各前驱阈值列表，跳过依赖 GM 的多前驱汇总和融合。同步输出声明必须有依据。未证明返回时输出已完成的 kernel，要先验证对应流水排空方法，或报告该任务不满足严格模式。
+- [calendar_image.cpp](../../../src/a5/runtime/host_build_graph/host/calendar_image.cpp#L256-L280)、[calendar_bind.cpp](../../../src/a5/runtime/host_build_graph/host/calendar_bind.cpp#L32-L58) 在绑定时检查所有计数槽、直接等待、内联等待、各份调度副本和终点阈值。若组数超限、仍有 GM 完成依赖或存在未支持的异步完成，提前报告原因。混合调度另列，避免把 HSCB 命中过一次当成全图覆盖。
+
+### 2. 处理空闲核和整图控制
+
+当前 [state.h](../../../src/a5/runtime/host_build_graph/host/state.h#L719-L764) 单独申请一个 CntNotify 槽。[lane_loop.h](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h#L939-L1017) 在发现阶段读上一代并等待 START，[已完成任务的核](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h#L1054-L1085) 则持续等待 EXIT。两处都独立于工作核的业务 Wait。
+
+1. 先在有单一终点的图上评估空闲核提前登记该终点的普通 HSCB Wait。必须等本轮组重置完成，提前结束的核先履行全部发布责任。终点满足只允许转入退场，仍由 AICPU 决定最终释放。额外的等待者会增加硬件请求，和 C 组比较收益时应同时看 Device。多终点按全部终点汇合设计，不假定最后一个任务 ID 代表全图完成。
+2. 若需要整轮零 CntNotify，单独适配 [AICPU 生命周期](../../../src/a5/runtime/host_build_graph/aicpu/aicore_lifecycle.cpp#L134-L161) 和 [AICore 启停](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h#L855-L910)。候选为 AICPU 经 IPC0 发送带代次的控制信号，或经隔离的 GM 控制字发布。两者都要先验证 108 核的启动偏差、故障唤醒和退场成本。保留 `rejected_exit`、`retired_lifecycle`、`post_close_release` 的语义。
+3. [supervisor.h](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h#L44-L63) 用非零生命周期地址判断调度模式，AICore 收到空地址也会直接返回。因此取消申请时必须同步修改模式判定、控制状态存储、代次初始化与回收。单独把地址置零会破坏现有协议。
+
+### 3. 蓝区验证与容量边界
+
+| 检查 | 结果 | 证据边界 |
+| --- | --- | --- |
+| A6 CANN 9.3.0，当前 AICore 源码临时副本 | 常规 Wait 改用硬件等待后，AIC/AIV 的 L0 对象各出现 13 处 `WAIT_SPR.S`，L2 各 8 处，原版均为 0 | 静态指令点数。组初始化和最终退场仍保持原路径，未测真机时延 |
+| 菱形和六段链 | 当前静态排表分别需要 2 组、1 组。菱形终点依次检查 G0≥2 和 G1≥1，六段链的五个业务等待目标为 54、162、216、324、326 | 可优先用于隔离硬件等待收益 |
+| [Lowlat 原图](../../../tests/support/a6_calendar/lowlat_1card/schedule.csv) | 1,159 个任务、2,233 条边、30,171 个成员。当前未训练 Host 排表有 25 个完成槽，8 组 HSCB，6,548 条 HSCB Record，23,623 条 GM 完成命令 | 逐行解码 Host 计划，业务指令均按返回完成处理 |
+| Lowlat 取消多前驱汇总和融合的试排 | 29 个完成槽，当前仅分配 8 组。8,408 条 HSCB Record，21,763 条 GM 完成命令 | 仅用于检测缺口。严格绑定应在上卡前报告超限 |
+
+[当前运行库](../../../src/a5/runtime/host_build_graph/runtime/scheduler/calendar_wire.h#L39-L41)限制为 8 组。这个值是当前实现的资源预算，芯片物理上限另需接口或平台证据。按[单调累计槽](../../../src/a5/runtime/host_build_graph/host/calendar_completion.h#L37-L108)规则，仅有确定先后关系的任务能共用一个累计槽。否则无关任务抢先 Record 会让后继误判前驱已完成。
+
+对 Lowlat 原始依赖求传递闭包，按可达关系做二分图最大匹配，得到 1,140 对，最少需要 19 条依赖链。已逐条验证 19 条链覆盖全部 1,159 个任务，且以下 19 个源任务 ID 两两不可达。
+
+```text
+11 12 13 15 22 24 26 29 51 92 96 274 278 466 470 639 651 1259 1283
+```
+
+19 组的下界只适用于单阶段、每个任务都独立发布完成、只按原图可达关系复用计数槽。先验证有无更多可分配的硬件组。若维持 8 组，优先利用已证明的同核顺序消除冗余跨核等待，再评估分阶段复用。跨段复用必须保证上一段所有订阅已完成，或采用不会误满足旧阈值的单调计数。额外同步成本单独计入整图。
+
+### 4. 上卡前的关键条件与对照
+
+硬件等待阻塞时，原来在 [ACK 轮询](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h#L33-L81) 里的软件退出和看门狗检查无法继续运行。AICPU 能看到超时，不代表已经解除硬件等待。正式接入前需确认队列取消、硬件唤醒或复位路径可以在前驱丢失时收回全部核。通过故障测试证明未完成的后继不会执行、迟到回执不会污染下一轮。不得用补记业务完成数来伪造成功。
+
+1. 先在蓝区检查所有候选排表和缓存命中时的绑定，分别记录 HSCB 组数、总槽数、任务间 GM 读写、生命周期访问和终点水位。阈值、回执完整性与结果校验都通过才记作严格覆盖。
+2. 在黄区按相同图、输入、编译器和落核比较 CntNotify、HSCB 软件确认、HSCB 硬件等待。后两组保持相同的启停协议。先用菱形和六段链，再验证 SWA、C1A reuse 及其他业务图。Lowlat 单列覆盖率，满足容量条件后再加入严格组。
+3. L0 看 AICore 和 Device，L2 核对实际 HSCB 等待与前驱发布、分支汇合、起跑分散。另测先发后等、先等后发、同一阈值多消费者、重复 launch、漏通知、异常中止及下一轮复用。Lowlat 的通信包漏通知测试不替代 HSCB 缺少 Record 的故障测试。
+
 ## 12 月 16 日复核 · EXIT 轮询四组结果
 
 **业务验证优先选 C，研究核窗口下限保留 D。** C 维持快速退场，将工作核在 HSCB 路径中复查 EXIT 的最短间隔拉长到 16 µs。相对 A，菱形 AICore / Device 分别缩短 38.6% / 14.0%，六段链缩短 17.7% / 8.7%。D 的核窗口最短，但相对 C 两例的 Device 总时间分别多 12.262 和 12.846 µs。
@@ -58,11 +126,11 @@ A → C 的两处交接分别缩短 1.100 和 1.658 µs。末端 Cube 从首次 
 
 A → C 核窗口缩短 1.815 µs。段内错峰减少 2.502 µs，五处交接合计反而增加 0.686 µs，各段最慢成员之和基本不变。t3 首末启动差缩短 0.630 µs。t1 → t2 的等输入缩短 0.169 µs，等待前增加 0.397 µs，整条边仍增加 0.208 µs。该边仍值得单独跟进。L2 分解用于解释趋势，L0 另采。
 
-### 下一步决策
+### EXIT 实验的用途
 
-1. 将 C 作为业务候选。优先用 SWA、C1A reuse 和 Lowlat 做 A/C 同卡对照。重点看 Device、AICore 和 Lowlat 投影交接，同时确认超时和异常退出的响应。此次对照覆盖两张小图的正常执行，尚无长图和异常退出的证据。
+1. 将 C 作为低频复查的软件等待对照。此次对照覆盖两张小图的正常执行，尚无长图和异常退出的证据。
 2. D 保留作核窗口参考。两例相对 C 分别再省约 0.55 和 0.16 µs，但退场延迟明显增加。
-3. 如果 C 在业务图上稳定，正式实现只分离 A6 HSCB 活跃路径的复查门槛，保留公共退场轮询和 A5 行为。当前实验仅在临时副本中替换常量，生产默认值保持 A。
+3. 轮询实验仅在临时副本中替换常量，生产默认值保持 A。硬件等待与生命周期改造见本文开头。
 
 ### A5 上已经观察到的取舍
 
@@ -655,6 +723,6 @@ t1→t2、t3→t4、t0→t1 三处合计约 1.89 µs，占新增段间空白的 
 | ---- | ------- | ----------------- |
 | 核资源与排表 | 32 个 1C2V 簇。Host 排定各核的日历行，AICore 按依赖执行 | 54 个 1C1V 簇，Host 按实际 AIC/AIV 核号绑定。worker 0 还负责初始化本次 HSCB 组 |
 | 任务之间通知 | 前驱写 STARS CntNotify 的 ADD 别名，后继检查累计 DONE。#3485 起已移除任务间对端 DMB 提醒 | 合格的完成槽放入 HSCB 组。前驱经本核端口 Record，后继登记阈值，读本核 SCB0 的到达回执。额外的 fan-in 或延迟完成等情况按实际绑定使用 GM，L2 记录覆盖的组与阈值。[Host 绑定](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [核侧等待与报告](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h) |
-| 启动与退场 | AICPU 发起生命周期操作并回收 worker | IPC0 / IPC4 服务 AICPU 与 AICore 的派发和应答。六段链中 worker 0 观察硬件终点，再发布 GM 水位让 AICPU 退场。现场已确认本平台的跨 AICore 通知走 HSCB。[现场寄存器回执](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/README.md) |
+| 启动与退场 | AICPU 发起生命周期操作并回收 worker | 本批由 AICPU 经 CntNotify 发布 START/EXIT，worker 经 GM 回写退场确认。六段链中 worker 0 观察硬件终点，再发布 GM 水位让 AICPU 退场。现场已确认本平台的跨 AICore 通知走 HSCB。[现场寄存器回执](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/README.md) |
 
-本仓旧版 `114bb0942` 已在 A6 设备 0 跑通六段 HSCB，三轮均校验 6 路输出、434 次执行和终点 434/434。三轮 L2 的五处交接合计分别为 10.994、6.946、11.169 µs，对应同进程首轮、同进程第二轮、新进程首轮。该版 PTO-ISA 为 `d5008d76`，本轮为 `01439aa71`。12 月 7 日回执还确认 CntNotify/SRAM 与 HSCB 的配对实验已经完成。该回执引用的详细数表留存在黄区，已发布的三轮数据仍可逐条复核。[三轮原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md) · [历史性能对照与通路记录](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/comparison.md)
+本仓旧版 `114bb0942` 已在 A6 设备 0 跑通六段 HSCB，三轮均校验 6 路输出、434 次执行和终点 434/434。三轮 L2 的五处交接合计分别为 10.994、6.946、11.169 µs，对应同进程首轮、同进程第二轮、新进程首轮。该版 PTO-ISA 为 `d5008d76`，后续历史批次为 `01439aa71`。12 月 7 日回执还确认 CntNotify/SRAM 与 HSCB 的配对实验已经完成。该回执引用的详细数表留存在黄区，已发布的三轮数据仍可逐条复核。[三轮原始回填](https://github.com/HaoZhang1024/simpler-a6/blob/ea73b5e22fb45abb15095e2edc3c757606d04d73/docs/zh-cn/a6-calendar/README.md) · [历史性能对照与通路记录](https://github.com/HaoZhang1024/simpler-a6/blob/ebfc30719349ddcc2609be157f53979cc90b1eb9/docs/zh-cn/a6-calendar/comparison.md)
