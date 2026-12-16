@@ -18,6 +18,7 @@ import sys
 import tempfile
 from array import array
 from collections import Counter, defaultdict
+from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 
@@ -47,6 +48,7 @@ OPERATIONS = {
 COMM_BLOCKS = ((), (40, 60), (7,), (8,), (8,), (64,), (1,), (1,), (1,))
 PASSES = {"normal": (0, 10), "l2": (2, 3), "drop": (0, 1)}
 WARMUP = {"normal": 1, "l2": 0, "drop": 0}
+BACKENDS = ("cntnotify", "hscb", "hscb-mixed-waitspr")
 
 
 class Row(NamedTuple):
@@ -159,7 +161,7 @@ def observe(stamps, window, iteration, drop):
     }
 
 
-def audit(raw, dependencies):
+def audit(raw, dependencies, backend="hscb"):
     rows, edges, links = schedule()
     if dependencies != edges:
         raise ValueError("Lowlat dependency graph differs from schedule.csv")
@@ -194,7 +196,7 @@ def audit(raw, dependencies):
     ends = {i: max(t[1] for t in values) for i, values in timings.items()}
     if any(ends[a] > starts[b] for a, b in edges):
         raise ValueError("A consumer started before producer completion")
-    waits = hscb_waits(events, timings)
+    waits = hscb_waits(events, members, backend)
     if not any(r.get("sinks_observed_cycles", 0) > 0 for r in raw["aicpu_lifecycle_records"]):
         raise ValueError("Missing sink observation")
     us = 1e6 / _clock(raw)
@@ -204,9 +206,13 @@ def audit(raw, dependencies):
     return {
         "executions": EXECUTIONS,
         "dependencies": len(edges),
-        "hscb_groups": events["hscb_group_count"],
+        "hscb_groups": events.get("hscb_group_count", 0),
         "hscb_waits": sum(map(len, waits.values())),
-        "hscb_terminal": events["hscb_terminal"],
+        "hscb_terminal": events.get("hscb_terminal", []),
+        "targets": _identity_digest((task, *wait) for task in projections for wait in waits.get(task, ())),
+        "placement": _identity_digest(
+            (task, worker, block) for task, values in members.items() for block, worker in values
+        ),
         "wait_sources": Counter(e.get("wait_source", "none") for e in ends_only),
         "projection_wait_sources": Counter(
             e.get("wait_source", "none") for e in ends_only if e["task_id"] in projections
@@ -225,24 +231,36 @@ def audit(raw, dependencies):
         "projection_first_start_p50_us": statistics.median(gaps),
         "projection_first_start_p95_us": sorted(gaps)[(95 * len(gaps) - 1) // 100],
         "projection_links": [
-            {"producer": a, "consumer": b, "gap_us": gap, "waits": sorted(set(waits.get(b, ())))}
+            {"producer": a, "consumer": b, "gap_us": gap, "waits": sorted({wait[2:] for wait in waits.get(b, ())})}
             for (a, b), gap in zip(links, gaps)
         ],
     }
 
 
-def hscb_waits(events, timings):
-    groups = events["hscb_group_count"]
+def _identity_digest(rows):
+    return sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
+
+
+def hscb_waits(events, members, backend):
+    groups = events.get("hscb_group_count", 0)
+    terminal = events.get("hscb_terminal", [])
+    if backend == "cntnotify":
+        if groups or terminal or any(e["kind"].startswith("hscb_") for e in events["records"]):
+            raise ValueError("Unexpected HSCB evidence in CntNotify trace")
+        return {}
+    if backend not in BACKENDS:
+        raise ValueError(f"Unsupported Lowlat backend: {backend}")
     waits = defaultdict(list)
     for event in events["records"]:
         if event["kind"] == "hscb_wait_satisfied":
             task = event["task_id"]
-            if task not in timings or not 0 <= event["group"] < groups or event["threshold"] <= 0:
+            member = (event["block_index"], event["worker_id"])
+            if member not in members.get(task, ()) or not 0 <= event["group"] < groups or event["threshold"] <= 0:
                 raise ValueError("Invalid HSCB wait evidence")
-            waits[task].append((event["group"], event["threshold"]))
+            waits[task].append((event["worker_id"], event["block_index"], event["group"], event["threshold"]))
     if not waits or not 0 < groups <= 8:
         raise ValueError("No corroborated HSCB waits in this calendar")
-    if any(not 0 <= t["group"] < groups or not 0 < t["target"] <= t["observed"] for t in events["hscb_terminal"]):
+    if any(not 0 <= t["group"] < groups or not 0 < t["target"] <= t["observed"] for t in terminal):
         raise ValueError("Invalid HSCB terminal watermark")
     return waits
 
@@ -366,24 +384,26 @@ def revision():
     return subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
 
 
-def verify(target):
+def verify(target, backend="hscb"):
+    if backend not in BACKENDS:
+        raise ValueError(f"Unsupported Lowlat backend: {backend}")
     build = read_json(target / "build.json")
-    if build["runtime"]["backend"] != "hscb" or build["revision"] != revision() or files(SOURCE) != build["inputs"]:
+    if build["runtime"]["backend"] != backend or build["revision"] != revision() or files(SOURCE) != build["inputs"]:
         raise ValueError("Select a fresh Lowlat output root for this checkout")
     if files(target) != build["files"] or any(
         build["files"][f"lib/{key}"] != digest for key, digest in build["runtime"]["runtime_sha256"].items()
     ):
-        raise ValueError("The Lowlat inputs or HSCB binaries have changed")
+        raise ValueError("The Lowlat inputs or runtime binaries have changed")
     return build
 
 
-def report_l2(folder):
+def report_l2(folder, backend="hscb"):
     captures = []
     for i in range(PASSES["l2"][1]):
         path = _round_trace(folder / "rank0", i)
         graph = read_json(path.parents[2] / "deps.json")
         edges = {(int(e["pred"]), int(e["succ"])) for e in graph["edges"]}
-        captures.append(audit(read_json(path), edges))
+        captures.append(audit(read_json(path), edges, backend))
     (folder / "handoffs.json").write_text(json.dumps(captures, indent=2) + "\n")
     gaps = [link["gap_us"] for c in captures for link in c["projection_links"]]
     return {
@@ -391,6 +411,8 @@ def report_l2(folder):
         "dependencies": captures[0]["dependencies"],
         "hscb_groups": [c["hscb_groups"] for c in captures],
         "hscb_waits": [c["hscb_waits"] for c in captures],
+        "targets": [c["targets"] for c in captures],
+        "placement": [c["placement"] for c in captures],
         "kernel_window_us": statistics.mean(c["kernel_window_us"] for c in captures),
         "projection_pairs": len(gaps),
         "projection_hscb_pairs": sum(c["projection_hscb_pairs"] for c in captures),
@@ -404,14 +426,15 @@ def report_l2(folder):
     }
 
 
-def run(root, name, feedback):
+def run(root, name, feedback, backend="hscb"):
     target = root / "prepared"
-    build = verify(target)
+    build = verify(target, backend)
     folder = root / name
     level, rounds = PASSES[name]
     warmup = WARMUP[name]
     feedback.update(
         revision=build["revision"],
+        backend=backend,
         action=name,
         rounds=rounds,
         warmup=warmup,
@@ -452,7 +475,7 @@ def run(root, name, feedback):
         feedback["l0_us"] = {key: statistics.mean(row[key] for row in samples) for key in ("aicore_us", "device_us")}
         feedback["samples"] = samples
     if name == "l2":
-        feedback.update(report_l2(folder))
+        feedback.update(report_l2(folder, backend))
 
 
 def summary(root):

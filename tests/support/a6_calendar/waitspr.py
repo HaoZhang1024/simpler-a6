@@ -36,6 +36,15 @@ MODES = {"N": "cntnotify", "C": "hscb", "W": "hscb-waitspr"}
 LOG_ENV = {"ASCEND_GLOBAL_LOG_LEVEL": "2", "ASCEND_MODULE_LOG_LEVEL": None, "ASCEND_SLOG_PRINT_TO_STDOUT": None}
 
 
+def configure_logging():
+    # The queue may launch this worker without the preparation shell's environment.
+    for key, value in LOG_ENV.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
 def instructions(disassembly, arm):
     records = len(re.findall(r"\bST_HSCB\b", disassembly, re.I))
     waits = len(re.findall(r"\bWAIT_SPR\b", disassembly, re.I))
@@ -409,12 +418,7 @@ def main():
     if args.action == "prepare":
         prepare(root, args.baseline.resolve(strict=True))
     elif args.action == "one":
-        # The queue may launch this worker without the preparation shell's environment.
-        for key, value in LOG_ENV.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        configure_logging()
         level, warmup, rounds = poll.PASSES[args.segment]
         limits.run_pass(
             root / "arms" / args.arm / args.case,

@@ -96,6 +96,8 @@ class LowlatTest(unittest.TestCase):
             self.assertEqual((stats["projection_hscb_pairs"], stats["projection_pairs"]), (3, 129))
             self.assertEqual((stats["projection_hscb_members"], stats["projection_members"]), (3, 2580))
             self.assertEqual(stats["projection_first_start_p95_us"], 0.75)
+            self.assertEqual(stats["targets"], [stats["targets"][0]] * 3)
+            self.assertEqual(stats["placement"], [stats["placement"][0]] * 3)
             self.assertEqual(len(json.loads((root / "handoffs.json").read_text())), 3)
             another = execution.with_name("execution_4")
             another.mkdir()
@@ -159,12 +161,38 @@ class LowlatTest(unittest.TestCase):
         wait = events.pop()
         with self.assertRaisesRegex(ValueError, "HSCB"):
             lowlat.audit(raw, edges)
-        wait["task_id"] = 1
+        wait.update(task_id=events[0]["task_id"], worker_id=events[0]["worker_id"])
         events.append(wait)
         self.assertEqual(lowlat.audit(raw, edges)["projection_hscb_pairs"], 0)
         events[0]["kernel_start_cycles"] = 0
         with self.assertRaises(ValueError):
             lowlat.audit(raw, edges)
+
+    def test_backend_evidence_and_identity_digests(self):
+        rows, edges, _ = lowlat.schedule()
+        raw = capture(rows)
+        soft = lowlat.audit(raw, edges, "hscb")
+        events = raw["calendar_task_events"]
+        wait = events["records"].pop()
+        events["hscb_group_count"] = 0
+        normal = lowlat.audit(raw, edges, "cntnotify")
+        self.assertEqual(normal["hscb_waits"], 0)
+        self.assertEqual(normal["placement"], soft["placement"])
+        self.assertNotEqual(normal["targets"], soft["targets"])
+        self.assertEqual(normal["projection_first_start_mean_us"], soft["projection_first_start_mean_us"])
+        with self.assertRaisesRegex(ValueError, "HSCB"):
+            lowlat.audit(raw, edges, "hscb-mixed-waitspr")
+        events["records"].append(wait)
+        with self.assertRaisesRegex(ValueError, "CntNotify"):
+            lowlat.audit(raw, edges, "cntnotify")
+        events["hscb_group_count"] = 1
+        events["records"].reverse()
+        raw["aicore_tasks"].reverse()
+        mixed = lowlat.audit(raw, edges, "hscb-mixed-waitspr")
+        self.assertEqual(mixed["targets"], soft["targets"])
+        self.assertEqual(mixed["placement"], soft["placement"])
+        wait["threshold"] += 1
+        self.assertNotEqual(lowlat.audit(raw, edges, "hscb")["targets"], soft["targets"])
 
 
 def capture(rows):

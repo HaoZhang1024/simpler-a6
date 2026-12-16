@@ -41,13 +41,15 @@ inline constexpr uint64_t CALENDAR_COUNTER_GM_LDDEV = 1;
 inline constexpr uint64_t CALENDAR_COUNTER_GM_ATOMIC = 2;
 inline constexpr uint64_t CALENDAR_COUNTER_HSCB = 3;
 inline constexpr uint64_t CALENDAR_COUNTER_HSCB_WAITSPR = 4;
+inline constexpr uint64_t CALENDAR_COUNTER_HSCB_MIXED_WAITSPR = 5;
 #if defined(SIMPLER_A6_HSCB_COUNTERS)
 #if !defined(SIMPLER_PLATFORM_A6) || defined(SIMPLER_A6_GM_COUNTER_LOAD)
 #error "HSCB requires a single A6 calendar completion backend"
 #endif
-static_assert(SIMPLER_A6_HSCB_COUNTERS == 1 || SIMPLER_A6_HSCB_COUNTERS == 2);
-inline constexpr uint64_t CALENDAR_COUNTER_MODE =
-    SIMPLER_A6_HSCB_COUNTERS == 2 ? CALENDAR_COUNTER_HSCB_WAITSPR : CALENDAR_COUNTER_HSCB;
+static_assert(SIMPLER_A6_HSCB_COUNTERS >= 1 && SIMPLER_A6_HSCB_COUNTERS <= 3);
+inline constexpr uint64_t CALENDAR_COUNTER_MODE = SIMPLER_A6_HSCB_COUNTERS == 3 ? CALENDAR_COUNTER_HSCB_MIXED_WAITSPR :
+                                                  SIMPLER_A6_HSCB_COUNTERS == 2 ? CALENDAR_COUNTER_HSCB_WAITSPR :
+                                                                                  CALENDAR_COUNTER_HSCB;
 #elif defined(SIMPLER_A6_GM_COUNTER_LOAD)
 #if !defined(SIMPLER_PLATFORM_A6)
 #error "GM completion counters require A6"
@@ -61,7 +63,9 @@ inline constexpr uint64_t CALENDAR_COUNTER_MODE = CALENDAR_COUNTER_CNTNOTIFY;
 #endif
 inline constexpr bool CALENDAR_COMPLETION_IN_GM = CALENDAR_COUNTER_MODE != CALENDAR_COUNTER_CNTNOTIFY;
 inline constexpr bool CALENDAR_STRICT_HSCB = CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_HSCB_WAITSPR;
-inline constexpr bool CALENDAR_USE_HSCB = CALENDAR_STRICT_HSCB || CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_HSCB;
+inline constexpr bool CALENDAR_USE_WAITSPR =
+    CALENDAR_STRICT_HSCB || CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_HSCB_MIXED_WAITSPR;
+inline constexpr bool CALENDAR_USE_HSCB = CALENDAR_USE_WAITSPR || CALENDAR_COUNTER_MODE == CALENDAR_COUNTER_HSCB;
 
 struct alignas(64) CalendarGmCounter {
     uint32_t value;

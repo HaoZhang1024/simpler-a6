@@ -912,6 +912,11 @@ inline int publish_calendar_state(
                 "A6 WaitSpr: groups=%u slots=%u task_gm=0 task_cntnotify=0", control->hscb_group_count,
                 calendar_header.notify_slots_count
             );
+        } else if constexpr (CALENDAR_USE_WAITSPR) {
+            LOG_INFO(
+                "A6 mixed WaitSpr: HSCB groups=%u GM watermark/fallback slots=%u", control->hscb_group_count,
+                calendar_header.notify_slots_count
+            );
         } else if constexpr (CALENDAR_USE_HSCB) {
             LOG_INFO(
                 "A6 calendar: HSCB groups=%u GM watermark/fallback slots=%u", control->hscb_group_count,

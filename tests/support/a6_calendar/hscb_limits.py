@@ -401,7 +401,7 @@ def _validate_model_members(path, raw, case):
         raise ValueError(f"{path}: physical members differ from the prepared replay plan")
 
 
-def analyze_model_trace(path, case):
+def analyze_model_trace(path, case, *, allow_no_hscb=False):
     raw = read_json(path)
     meta = raw["metadata"]
     if (
@@ -422,12 +422,12 @@ def analyze_model_trace(path, case):
     groups = events.get("hscb_group_count", 0)
     waits = {(row["task_id"], row["group"], row["threshold"]) for row in rows if row["kind"] == "hscb_wait_satisfied"}
     if (
-        groups <= 0
-        or not waits
+        not 0 <= groups <= 8
+        or (not allow_no_hscb and not waits)
         or any(task not in timings or not 0 <= group < groups or threshold <= 0 for task, group, threshold in waits)
     ):
         raise ValueError(f"{path}: no corroborated HSCB wait route")
-    terminal = events["hscb_terminal"]
+    terminal = events.get("hscb_terminal", [])
     if any(not 0 <= row["group"] < groups or not 0 < row["target"] <= row["observed"] for row in terminal):
         raise ValueError(f"{path}: an exported HSCB sink watermark is below its target")
     if not any(row.get("sinks_observed_cycles", 0) > 0 for row in raw["aicpu_lifecycle_records"]):
@@ -444,7 +444,9 @@ def analyze_model_trace(path, case):
             "hscb_waits": sorted(waits),
             "hscb_terminal": terminal,
             "aicpu_observed_sink": True,
-            "route": "HSCB waits observed. The runtime can also use GM fallback slots.",
+            "route": "HSCB waits observed. The runtime can also use GM fallback slots."
+            if waits
+            else "No observed HSCB waits.",
             "sink_proof": "hscb_watermark" if terminal else "aicpu_sink_observation",
         },
     }

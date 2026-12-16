@@ -156,6 +156,13 @@ TEST(A6CalendarTopology, KeepsCubeWorkerZeroForVectorOnlyHscbGroupInitialization
 }
 
 #if defined(SIMPLER_A6_HSCB_COUNTERS)
+TEST(A6CalendarHscb, MixedBindingSelectsBusinessWaitIndependently) {
+    EXPECT_TRUE(CALENDAR_USE_HSCB);
+    EXPECT_FALSE(CALENDAR_STRICT_HSCB);
+    EXPECT_EQ(CALENDAR_USE_WAITSPR, SIMPLER_A6_HSCB_COUNTERS == 3);
+    EXPECT_EQ(CALENDAR_COUNTER_MODE, SIMPLER_A6_HSCB_COUNTERS == 3 ? 5U : 3U);
+}
+
 TEST(A6CalendarHscb, KeepsMixedCertificationAndPredicateSlotsOnGm) {
     constexpr uint32_t clusters = 2;
     const int32_t parent = 0;

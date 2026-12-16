@@ -157,7 +157,7 @@ inline __aicore__ bool percounter_hscb_wait(
     // Keep initialization and terminal watermark observation interruptible.
     // Business waits use the core-local SCB0. A blocked WaitSpr relies on
     // the device operator timeout, not the Scalar polling watchdog.
-    const bool hardware_wait = CALENDAR_STRICT_HSCB && !range_exit;
+    const bool hardware_wait = CALENDAR_USE_WAITSPR && !range_exit;
     if (!hardware_wait && percounter_hscb_should_stop(cfg)) return false;
     set_ipc_scb_0(0);
     // A regular Wait leaves the group count intact for other consumers.
