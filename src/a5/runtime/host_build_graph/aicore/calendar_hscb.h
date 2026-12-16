@@ -154,11 +154,20 @@ inline __aicore__ bool percounter_hscb_wait(
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, task, detail);
         return false;
     }
-    if (percounter_hscb_should_stop(cfg)) return false;
+    // Keep initialization and terminal watermark observation interruptible.
+    // Business waits use the core-local SCB0. A blocked WaitSpr relies on
+    // the device operator timeout, not the Scalar polling watchdog.
+    const bool hardware_wait = CALENDAR_STRICT_HSCB && !range_exit;
+    if (!hardware_wait && percounter_hscb_should_stop(cfg)) return false;
     set_ipc_scb_0(0);
     // A regular Wait leaves the group count intact for other consumers.
     percounter_hscb_command(group, threshold);
-    if (!percounter_hscb_ack(cfg, task, detail)) return false;
+    if (hardware_wait) {
+        __wait_ast_scb(0, 1, PIPE_S);
+        set_ipc_scb_0(0);
+    } else if (!percounter_hscb_ack(cfg, task, detail)) {
+        return false;
+    }
     percounter_memory_barrier();
     // The range owner publishes a GM watermark only after hardware proved its target.
     if (range_exit) (void)atomicMax(reinterpret_cast<__gm__ uint32_t *>(address), threshold);

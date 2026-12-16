@@ -893,12 +893,26 @@ inline int publish_calendar_state(
                 HostPhaseKind::Count, {}
             );
         }
+        if constexpr (CALENDAR_STRICT_HSCB) {
+            if (calendar.completion.slot_count > CALENDAR_HSCB_GROUP_LIMIT) {
+                LOG_ERROR(
+                    "A6 WaitSpr: %u completion chains exceed %u groups", calendar.completion.slot_count,
+                    CALENDAR_HSCB_GROUP_LIMIT
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+        }
         if (!bind_range_calendar(calendar, layout, host_base, notifications.addresses, completes_on_return)) {
             LOG_ERROR("calendar: failed to bind completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
 #if defined(SIMPLER_PLATFORM_A6)
-        if constexpr (CALENDAR_USE_HSCB) {
+        if constexpr (CALENDAR_STRICT_HSCB) {
+            LOG_INFO(
+                "A6 WaitSpr: groups=%u slots=%u task_gm=0 task_cntnotify=0", control->hscb_group_count,
+                calendar_header.notify_slots_count
+            );
+        } else if constexpr (CALENDAR_USE_HSCB) {
             LOG_INFO(
                 "A6 calendar: HSCB groups=%u GM watermark/fallback slots=%u", control->hscb_group_count,
                 calendar_header.notify_slots_count

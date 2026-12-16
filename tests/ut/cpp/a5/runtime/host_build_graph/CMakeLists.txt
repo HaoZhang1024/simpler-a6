@@ -119,6 +119,12 @@ simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_hscb_handoff PRIVATE_WORKDIR
     INCLUDES ${A5_HBG_DIR}
     DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_HSCB_COUNTERS=1)
 
+simpler_ut_add_target(NAME test_a5_hbg_a6_strict_hscb PRIVATE_WORKDIR
+    SOURCES test_hbg_a6_strict_hscb.cpp ${A5_HBG_CALENDAR_SOURCES}
+    ARCH a5 RUNTIME host_build_graph TIMEOUT 20
+    INCLUDES ${A5_HBG_DIR}
+    DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_HSCB_COUNTERS=2)
+
 foreach(gm_load IN ITEMS 1 2)
     simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_gm_${gm_load} PRIVATE_WORKDIR
         SOURCES test_hbg_a6_calendar.cpp ${A5_HBG_CALENDAR_SOURCES}

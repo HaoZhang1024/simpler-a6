@@ -54,7 +54,7 @@ def overlay(source, arm):
     return source
 
 
-def compile_core(folder, arm):
+def compile_core(folder, arm, *, backend="hscb"):
     from simpler_setup.platform_info import load_build_config  # noqa: PLC0415
     from simpler_setup.runtime_builder import _DEFAULT_PROFILING_CONFIG, RuntimeBuilder  # noqa: PLC0415
 
@@ -79,7 +79,7 @@ def compile_core(folder, arm):
         output_dir=folder,
         cmake_defines={
             **_DEFAULT_PROFILING_CONFIG,
-            "SIMPLER_A6_COMPLETION_COUNTERS": "hscb",
+            "SIMPLER_A6_COMPLETION_COUNTERS": backend,
             "SIMPLER_RUNTIME_NAME": RUNTIME,
             "PTO_ISA_ROOT": compiler.pto_isa_root,
         },

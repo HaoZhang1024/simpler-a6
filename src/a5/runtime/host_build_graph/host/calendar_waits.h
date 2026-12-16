@@ -470,6 +470,10 @@ inline bool plan_calendar_waits(
         }
     }
 
+    // Each independent predecessor owns a hardware target. A distributed
+    // summary would introduce a GM counter between producer and consumer.
+    if constexpr (CALENDAR_STRICT_HSCB) return true;
+
     std::vector<std::vector<uint32_t>> pollers(task_count);
     std::vector<size_t> last_worker(task_count, worker_count);
     for (size_t row = 0; row < row_count; ++row) {

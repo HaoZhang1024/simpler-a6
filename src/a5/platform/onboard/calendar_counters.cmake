@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 set(SIMPLER_A6_COMPLETION_COUNTERS cntnotify CACHE STRING "A6 calendar completion counters")
-set_property(CACHE SIMPLER_A6_COMPLETION_COUNTERS PROPERTY STRINGS cntnotify gm-lddev gm-atomic hscb)
+set_property(CACHE SIMPLER_A6_COMPLETION_COUNTERS PROPERTY STRINGS cntnotify gm-lddev gm-atomic hscb hscb-waitspr)
 if(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "cntnotify")
     set(A6_COUNTER_DEFINITION "")
 elseif(NOT SIMPLER_PLATFORM_A6 OR NOT SIMPLER_RUNTIME_NAME STREQUAL "host_build_graph")
@@ -19,6 +19,8 @@ elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "gm-atomic")
     set(A6_COUNTER_DEFINITION SIMPLER_A6_GM_COUNTER_LOAD=2)
 elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb")
     set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=1)
+elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb-waitspr")
+    set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=2)
 else()
     message(FATAL_ERROR "Unknown A6 completion counter mode: ${SIMPLER_A6_COMPLETION_COUNTERS}")
 endif()

@@ -592,7 +592,7 @@ def grid(output, seconds):
     return summarize(output, measured, seconds)
 
 
-def _read_prepared(package):
+def _read_prepared(package, *, backend="hscb"):
     build = read_json(package / PREPARED_MANIFEST)
     bundle = build["bundle"]
     if bundle not in ("bundle", "case-bundle") or build["host_arch"] != native_host_arch():
@@ -603,7 +603,7 @@ def _read_prepared(package):
         files != build["files"]
         or files.get(NATIVE_RUNNER) != build["runner_sha256"]
         or files.get(f"{bundle}/callable.bin") != build["callable_sha256"]
-        or receipt["backend"] != "hscb"
+        or receipt["backend"] != backend
         or len(receipt["runtime_sha256"]) != 4
         or any(files.get(f"lib/{name}") != digest for name, digest in receipt["runtime_sha256"].items())
     ):
@@ -636,7 +636,7 @@ def _collect_pass(package, folder, record, completed):
         record["clock_freq_hz"] = _clock(read_json(_round_trace(folder / "rank0", warmup)))
 
 
-def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS):
+def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS, *, backend="hscb"):
     if name not in PASSES:
         raise ValueError(f"Unknown pass: {name}")
     if warmup < 0 or rounds <= 0:
@@ -661,7 +661,7 @@ def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS):
     }
     _write_json(feedback, report)
     try:
-        report["build"] = _read_prepared(package)
+        report["build"] = _read_prepared(package, backend=backend)
         report["host"] = platform.node()
         with device_lock():
             completed = _completed_passes(output)

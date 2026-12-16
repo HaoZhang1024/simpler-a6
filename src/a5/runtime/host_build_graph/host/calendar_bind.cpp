@@ -59,6 +59,53 @@ std::vector<uint32_t> calendar_hscb_groups(
     return groups;
 }
 
+// Inspect the resolved lane tables, including the copies used by nonzero
+// dispatch replicas. A hardware wait cannot consume a GM fallback credit.
+[[maybe_unused]] bool strict_program_valid(const RangeCalendarImage &image, const CalendarRangeHeader &header) {
+    const auto slots = image.completion.slot_count;
+    std::vector<uint32_t> issued(slots), targets(slots);
+    for (const auto &task : image.completion.tasks)
+        if (task.slot != UINT32_MAX) targets[task.slot] = std::max(targets[task.slot], task.target);
+    const auto waits_valid = [&](uint32_t offset, uint32_t count) {
+        if (count == 0) return true;
+        if (!offset || offset > image.bytes.size() || count > (image.bytes.size() - offset) / sizeof(CalendarWait))
+            return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto wait = image.load<CalendarWait>(offset + i * sizeof(CalendarWait));
+            const auto group = static_cast<uint32_t>(wait.target >> 32);
+            const auto threshold = static_cast<uint32_t>(wait.target);
+            if ((wait.read_cmd & CALENDAR_WAIT_TAG_MASK) != CALENDAR_WAIT_NOTIFY || !group || group > slots ||
+                !threshold || threshold > targets[group - 1])
+                return false;
+        }
+        return true;
+    };
+    for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+        const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
+        if (!waits_valid(lane.exit_wait_offset, lane.exit_wait_count)) return false;
+        for (uint32_t j = 0; j < lane.row_count; ++j) {
+            const auto row = image.load<CalendarExecutionRow>(lane.rows_offset + j * sizeof(CalendarExecutionRow));
+            if ((row.flags & (CALENDAR_EXEC_BARRIER_ONLY_COMPLETION | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE |
+                              CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER)) ||
+                (row.wait_count && (row.flags & CALENDAR_EXEC_PACED_WAIT)))
+                return false;
+            for (uint32_t i = 0; i < CALENDAR_DISPATCH_REPLICAS; ++i) {
+                const uint64_t at =
+                    calendar_dispatch_offset(row.dispatch_and_barriers) + uint64_t{i} * lane.dispatch_replica_stride;
+                if (at + sizeof(CalendarDispatch) > image.bytes.size()) return false;
+                const auto call = image.load<CalendarDispatch>(static_cast<uint32_t>(at));
+                if (call.profile_task_id >= image.completion.tasks.size()) return false;
+                const auto slot = image.completion.tasks[call.profile_task_id].slot;
+                if (slot >= slots || call.done_add_cmd != ((uint64_t{slot} << 1) | CALENDAR_HSCB_RECORD_BIT) ||
+                    !waits_valid(call.waits_offset, row.wait_count))
+                    return false;
+                if (i == 0) ++issued[slot];
+            }
+        }
+    }
+    return issued == targets;
+}
+
 void calendar_hscb_clear_paced_waits(RangeCalendarImage &image, const CalendarRangeHeader &header) {
     const auto clear = [&](uint32_t offset, uint32_t binding) {
         auto row = image.load<CalendarExecutionRow>(offset);
@@ -128,6 +175,20 @@ bool bind_range_calendar(
     if constexpr (CALENDAR_USE_HSCB) {
         if (image.hscb_executable.size() != layout.task_count) return false;
         hscb_groups = calendar_hscb_groups(image, completes_on_return, control->hscb_group_count);
+        if constexpr (CALENDAR_STRICT_HSCB) {
+            // No partial binding: an uncredited producer can strand a hardware waiter.
+            if (image.dispatches.empty() || image.fanin_slot_count || !image.fused_fanins.empty() ||
+                header.has_deferred_tasks || header.boundary_count || header.graph_order_offset ||
+                header.barrier_count || layout.graph_invocation_count || image.uses_cluster_input_share ||
+                !control->hscb_group_count || control->hscb_group_count != header.notify_slots_count ||
+                control->hscb_group_count != image.completion.slot_count)
+                return false;
+            for (const auto &task : image.completion.tasks) {
+                if (task.slot != UINT32_MAX &&
+                    (task.defer_bit || !task.target || task.target > CALENDAR_COUNT_MASK || !hscb_groups[task.slot]))
+                    return false;
+            }
+        }
     }
     auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
     for (size_t task_id = 0; task_id < image.completion.tasks.size(); ++task_id) {
@@ -155,6 +216,11 @@ bool bind_range_calendar(
         }
     }
     for (const auto &patch : image.waits) {
+        if constexpr (CALENDAR_STRICT_HSCB) {
+            if (patch.kind != RangeCalendarImage::WaitKind::COMPLETION || patch.index >= layout.task_count ||
+                !counters[patch.index].hscb_group_plus_one)
+                return false;
+        }
         switch (patch.kind) {
         case RangeCalendarImage::WaitKind::COMPLETION:
         case RangeCalendarImage::WaitKind::FANIN_PRODUCER:
@@ -190,6 +256,11 @@ bool bind_range_calendar(
         }
     }
     for (const auto &patch : image.dispatches) {
+        if constexpr (CALENDAR_STRICT_HSCB) {
+            if (patch.graph_body || patch.global_task >= layout.task_count ||
+                !counters[patch.global_task].hscb_group_plus_one)
+                return false;
+        }
         auto record = image.load<CalendarDispatch>(patch.offset);
         const auto &counter = counters[patch.global_task];
         const bool barrier_only =
@@ -224,6 +295,9 @@ bool bind_range_calendar(
     }
     if constexpr (CALENDAR_USE_HSCB) {
         if (control->hscb_group_count != 0) calendar_hscb_clear_paced_waits(image, header);
+    }
+    if constexpr (CALENDAR_STRICT_HSCB) {
+        if (!strict_program_valid(image, header)) return false;
     }
     for (const auto &patch : image.extras) {
         if (patch.graph_body) continue;
