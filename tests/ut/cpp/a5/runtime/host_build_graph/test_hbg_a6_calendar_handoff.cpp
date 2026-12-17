@@ -159,8 +159,57 @@ TEST(A6CalendarTopology, KeepsCubeWorkerZeroForVectorOnlyHscbGroupInitialization
 TEST(A6CalendarHscb, MixedBindingSelectsBusinessWaitIndependently) {
     EXPECT_TRUE(CALENDAR_USE_HSCB);
     EXPECT_FALSE(CALENDAR_STRICT_HSCB);
-    EXPECT_EQ(CALENDAR_USE_WAITSPR, SIMPLER_A6_HSCB_COUNTERS == 3);
-    EXPECT_EQ(CALENDAR_COUNTER_MODE, SIMPLER_A6_HSCB_COUNTERS == 3 ? 5U : 3U);
+    EXPECT_EQ(CALENDAR_USE_WAITSPR, SIMPLER_A6_HSCB_COUNTERS >= 3);
+    EXPECT_EQ(CALENDAR_HWTS_MIX, SIMPLER_A6_HSCB_COUNTERS >= 4);
+    EXPECT_EQ(CALENDAR_PIPE_MIX, SIMPLER_A6_HSCB_COUNTERS >= 5);
+    EXPECT_EQ(CALENDAR_PREISSUE_MIX, SIMPLER_A6_HSCB_COUNTERS == 6);
+    EXPECT_EQ(CALENDAR_COUNTER_MODE, 2U + SIMPLER_A6_HSCB_COUNTERS);
+}
+
+TEST(A6CalendarHscb, MixCutRequiresEveryLaneAndKeepsUncoveredInputs) {
+    constexpr int32_t clusters = 2;
+    std::array<int32_t, 3> parents{0, 1, 2};
+    std::vector<TaskInput> tasks(4);
+    for (int i = 0; i < 4; ++i) {
+        auto &task = tasks[i];
+        task.is_mix = i % 2 == 0;
+        task.active_mask = task.is_mix ? 3 : 1;
+        task.block_num = clusters;
+        task.subtask_count = task.is_mix ? 2 : 1;
+        if (i) {
+            task.fanin_ids = &parents[i - 1];
+            task.fanin_count = 1;
+        }
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+    EXPECT_EQ(image.barrier_count, CALENDAR_HWTS_MIX ? 1U : 0U);
+    HostTables<4> tables;
+    ASSERT_TRUE(tables.bind(image, {true, true, true, true}));
+    EXPECT_NE(tables.counters[2].hscb_group_plus_one, 0U);
+    EXPECT_EQ(tables.counters[0].completion_notify_address == 0, CALENDAR_HWTS_MIX);
+    const auto header = image.load<CalendarRangeHeader>(0);
+    for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+        const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
+        uint32_t seen = 0;
+        for (uint32_t i = 0; i < lane.row_count; ++i) {
+            const auto offset = lane.rows_offset + i * sizeof(CalendarExecutionRow);
+            const auto row = image.load<CalendarExecutionRow>(offset);
+            if (!(row.flags & CALENDAR_EXEC_BARRIER_RECEIVE)) continue;
+            ++seen;
+            ASSERT_GT(i, 0U);
+            EXPECT_FALSE(percounter_window_row(row));
+            EXPECT_FALSE(percounter_window_row(image.load<CalendarExecutionRow>(offset - sizeof(row))));
+            EXPECT_EQ(row.dispatch_and_barriers & CALENDAR_BARRIER_TAG_MASK, 1U);
+            if (worker < clusters) EXPECT_EQ(row.wait_count, 0U);
+        }
+        EXPECT_EQ(seen, header.barrier_count);
+    }
+    if constexpr (CALENDAR_HWTS_MIX) EXPECT_FALSE(tables.bind(image, {false, true, true, true}));
 }
 
 TEST(A6CalendarHscb, BindingIdentityIgnoresRelocationButDetectsGroupsAndThresholds) {

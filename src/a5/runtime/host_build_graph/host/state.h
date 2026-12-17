@@ -918,6 +918,12 @@ inline int publish_calendar_state(
                 );
             }
         }
+        if constexpr (CALENDAR_HWTS_MIX) {
+            LOG_INFO(
+                "A6 HWTS: mode=%" PRIu64 " barriers=%u groups=%u", CALENDAR_COUNTER_MODE, calendar_header.barrier_count,
+                control->hscb_group_count
+            );
+        }
         if constexpr (CALENDAR_STRICT_HSCB) {
             LOG_INFO(
                 "A6 WaitSpr: groups=%u slots=%u task_gm=0 task_cntnotify=0", control->hscb_group_count,

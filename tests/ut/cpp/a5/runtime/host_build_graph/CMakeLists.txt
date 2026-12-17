@@ -125,6 +125,14 @@ simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_mixed_waitspr PRIVATE_WORKDIR
     INCLUDES ${A5_HBG_DIR}
     DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_HSCB_COUNTERS=3)
 
+foreach(hwts_mode IN ITEMS 4 5 6)
+    simpler_ut_add_target(NAME test_a5_hbg_a6_calendar_hwts_${hwts_mode} PRIVATE_WORKDIR
+        SOURCES test_hbg_a6_calendar_handoff.cpp ${A5_HBG_CALENDAR_SOURCES}
+        ARCH a5 RUNTIME host_build_graph TIMEOUT 20
+        INCLUDES ${A5_HBG_DIR}
+        DEFINES SIMPLER_PLATFORM_NAME="a5sim" __CPU_SIM SIMPLER_PLATFORM_A6=1 SIMPLER_A6_HSCB_COUNTERS=${hwts_mode})
+endforeach()
+
 simpler_ut_add_target(NAME test_a5_hbg_a6_strict_hscb PRIVATE_WORKDIR
     SOURCES test_hbg_a6_strict_hscb.cpp ${A5_HBG_CALENDAR_SOURCES}
     ARCH a5 RUNTIME host_build_graph TIMEOUT 20

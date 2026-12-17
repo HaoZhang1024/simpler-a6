@@ -177,6 +177,12 @@ bool bind_range_calendar(
     const std::vector<bool> &completes_on_return
 ) {
     auto header = image.load<CalendarRangeHeader>(0);
+    if constexpr (CALENDAR_HWTS_MIX) {
+        if (header.barrier_count &&
+            (completes_on_return.size() != layout.task_count ||
+             std::find(completes_on_return.begin(), completes_on_return.end(), false) != completes_on_return.end()))
+            return false;
+    }
     if (image.completion.tasks.size() != layout.task_count || notifications.size() != header.notify_slots_count)
         return false;
     if (image.completion.slot_count > notifications.size() ||

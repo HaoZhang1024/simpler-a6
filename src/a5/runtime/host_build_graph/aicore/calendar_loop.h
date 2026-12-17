@@ -577,26 +577,31 @@ inline constexpr uint16_t CALENDAR_SAME_TYPE_MODE = 0x01;
 inline constexpr uint16_t CALENDAR_CLUSTER_PEERS_MODE = 0x21;
 
 inline __aicore__ void percounter_signal_calendar_barrier(CalendarBarrierKind kind) {
-#if defined(__CCE_AICORE__) && defined(SIMPLER_PLATFORM_A6)
-    // A6 SyncAll has one Vector arrival per Cube. No second subblock participates.
-    (void)kind;
-    pipe_barrier(PIPE_ALL);
+#if defined(__CCE_AICORE__)
+#if defined(SIMPLER_PLATFORM_A6)
+    // The scalar SyncAll path is the control for the pipelined MIX handoff.
+    if constexpr (!CALENDAR_PIPE_MIX) {
+        pipe_barrier(PIPE_ALL);
 #if defined(__DAV_CUBE__)
-    wait_intra_block(PIPE_S, CALENDAR_VECTOR_TO_CUBE);
-    ffts_cross_core_sync(PIPE_FIX, (CALENDAR_CUBE_BARRIER << 8) | CALENDAR_SAME_TYPE_MODE);
+        wait_intra_block(PIPE_S, CALENDAR_VECTOR_TO_CUBE);
+        ffts_cross_core_sync(PIPE_FIX, (CALENDAR_CUBE_BARRIER << 8) | CALENDAR_SAME_TYPE_MODE);
 #else
-    set_intra_block(PIPE_MTE3, CALENDAR_VECTOR_TO_CUBE);
+        set_intra_block(PIPE_MTE3, CALENDAR_VECTOR_TO_CUBE);
 #endif
-#elif defined(__CCE_AICORE__)
+        return;
+    }
+#endif
 #if defined(__DAV_CUBE__)
     if (kind == CalendarBarrierKind::VectorToMix) return;
     if (kind == CalendarBarrierKind::Mix) {
         wait_intra_block(PIPE_MTE1, CALENDAR_VECTOR_TO_CUBE);
-        wait_intra_block(PIPE_MTE1, CALENDAR_VECTOR_TO_CUBE + CALENDAR_AIV1_FLAG_BASE);
+        if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2)
+            wait_intra_block(PIPE_MTE1, CALENDAR_VECTOR_TO_CUBE + CALENDAR_AIV1_FLAG_BASE);
         ffts_cross_core_sync(PIPE_MTE1, (CALENDAR_CUBE_BARRIER << 8) | CALENDAR_SAME_TYPE_MODE);
         wait_flag_dev(PIPE_MTE1, CALENDAR_CUBE_BARRIER);
         set_intra_block(PIPE_MTE1, CALENDAR_CUBE_TO_VECTOR);
-        set_intra_block(PIPE_MTE1, CALENDAR_CUBE_TO_VECTOR + CALENDAR_AIV1_FLAG_BASE);
+        if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2)
+            set_intra_block(PIPE_MTE1, CALENDAR_CUBE_TO_VECTOR + CALENDAR_AIV1_FLAG_BASE);
         set_flag(PIPE_MTE1, PIPE_S, EVENT_ID0);
         return;
     }
@@ -612,15 +617,18 @@ inline __aicore__ void percounter_signal_calendar_barrier(CalendarBarrierKind ki
 }
 
 inline __aicore__ void percounter_wait_calendar_barrier(CalendarBarrierKind kind) {
-#if defined(__CCE_AICORE__) && defined(SIMPLER_PLATFORM_A6)
-    (void)kind;
+#if defined(__CCE_AICORE__)
+#if defined(SIMPLER_PLATFORM_A6)
+    if constexpr (!CALENDAR_PIPE_MIX) {
 #if defined(__DAV_CUBE__)
-    wait_flag_dev(PIPE_S, CALENDAR_CUBE_BARRIER);
-    set_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
+        wait_flag_dev(PIPE_S, CALENDAR_CUBE_BARRIER);
+        set_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
 #else
-    wait_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
+        wait_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
 #endif
-#elif defined(__CCE_AICORE__)
+        return;
+    }
+#endif
 #if defined(__DAV_CUBE__)
     if (kind == CalendarBarrierKind::VectorToMix) {
         wait_flag_dev(PIPE_S, CALENDAR_VECTOR_HANDOFF);
@@ -1910,7 +1918,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         // the successor tag already touched by the lookahead.
         bool next_mix = false;
         if constexpr (PlainCalls) {
-            if (early_count && barrier_only && !has_barrier && has_successor && cfg.barrier_count) {
+            if (!CALENDAR_HWTS_MIX && early_count && barrier_only && !has_barrier && has_successor &&
+                cfg.barrier_count) {
                 const auto tag = staged ? batches[selected].calls[0].barriers() : row[1].dispatch_and_barriers;
                 next_mix =
                     !(tag & CALENDAR_MIX_PREFIX) &&
@@ -2136,6 +2145,11 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
             const bool issue_sync_all =
                 next_boundary && !has_barrier && i + 1 < row_count && boundaries.can_preissue(row[1]);
+            // A validated 1C1V cut never crosses a prebound window. Start the
+            // next generation after the current kernel's output fence and
+            // DONE, before deferred profiling stores and successor preparation.
+            const bool preissue_mix = CALENDAR_PREISSUE_MIX && cfg.barrier_count && has_successor &&
+                                      (row[1].flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0;
             bool async_touched = false;
             const auto on_return = [&]() __aicore__ {
                 if constexpr (CheckDefer)
@@ -2158,6 +2172,14 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 #endif
                 publish_completion(true);
                 credited = true;
+                if (preissue_mix) {
+                    const auto begin = percounter_l2_begin<compact_l2>(cfg);
+                    signaled_entry = CalendarBarrierKind::Mix;
+                    percounter_signal_calendar_barrier(signaled_entry);
+                    percounter_l2_interval<compact_l2>(
+                        cfg, PercounterTaskEventKind::HandoffSignalBarrier, entry, begin
+                    );
+                }
                 // Keep the L2 stores out of the interval from kernel return
                 // to the hardware signal. The ordinary tail acquires it below.
                 if constexpr (compact_l2) {

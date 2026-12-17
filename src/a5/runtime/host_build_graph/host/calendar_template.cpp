@@ -20,6 +20,91 @@ namespace simpler::percounter::range_calendar_detail {
 
 namespace {
 
+// A partial wave still uses the full physical barrier. On each lane find a
+// boundary between a producer (or its ancestor) and the first descendant.
+// Require a descendant-only suffix: no task, including a MIX join or an
+// independent branch, can straddle this cut. Every lane crosses cuts in order.
+bool mix_cut(
+    const CalendarPhase &phase, const RangeCalendarTemplate &layout, uint32_t producer,
+    const std::vector<bool> &ancestors, const std::vector<uint32_t> &previous, std::vector<uint32_t> &cut
+) {
+    std::vector<bool> after(phase.tasks.size());
+    for (size_t i = producer + 1; i < after.size(); ++i)
+        for (const auto pred : phase.fanins[i])
+            if (pred == static_cast<int32_t>(producer) || after[pred]) {
+                after[i] = true;
+                break;
+            }
+    const auto task = [&](uint32_t row) {
+        return percounter_order_task_id(layout.rows[row].entry);
+    };
+    for (size_t worker = 0; worker < layout.worker_count; ++worker) {
+        const auto start = layout.indexes[worker];
+        const auto end = layout.indexes[worker + 1];
+        uint32_t i = start;
+        while (i < end && !after[task(i)])
+            ++i;
+        if (i == start || i == end || i <= previous[worker] || !ancestors[task(i - 1)]) return false;
+        cut[worker] = i;
+        for (; i < end; ++i)
+            if (!after[task(i)]) return false;
+    }
+    return true;
+}
+
+// Replace a direct MIX -> Cube count only where every physical lane can
+// cross the same generation. Retain the ordinary waits on all other rows.
+void plan_single_vector_mix_cuts(const CalendarPhase &phase, RangeCalendarTemplate &layout) {
+    if (!phase.allow_cross_group_handoffs || phase.invocation >= 0 || phase.phase_exit_sync) return;
+    const auto n = phase.tasks.size();
+    auto &waits = layout.barrier_waits;
+    std::vector<uint32_t> users(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto &t = phase.tasks[i];
+        if (t.has_predicate || t.may_defer || t.inline_completed || !t.active_mask ||
+            t.timing_slot != TASK_TIMING_SLOT_NONE)
+            return;
+        for (auto pred : phase.fanins[i]) {
+            if (pred < 0 || static_cast<size_t>(pred) >= i) return;
+            ++users[pred];
+        }
+    }
+    std::vector<uint32_t> previous(layout.worker_count), cut(layout.worker_count);
+    for (uint32_t b = 0; b < n; ++b) {
+        const auto &to = phase.tasks[b];
+        if (to.active_mask != 1 || to.sync_start || phase.fanins[b].size() != 1 || !waits.has_inline_wait(b) ||
+            waits.task_fanins[b] != phase.fanins[b])
+            continue;
+        const uint32_t a = phase.fanins[b].front();
+        const auto &from = phase.tasks[a];
+        if (from.active_mask != 3 || !from.is_mix || from.sync_start || users[a] != 1) continue;
+        std::vector<bool> ancestors(n);
+        ancestors[a] = true;
+        for (uint32_t end = a + 1; end > 0; --end) {
+            if (!ancestors[end - 1]) continue;
+            for (auto pred : phase.fanins[end - 1])
+                ancestors[pred] = true;
+        }
+        if (!mix_cut(phase, layout, a, ancestors, previous, cut)) continue;
+        const auto receiver = [&](uint32_t i) {
+            return percounter_order_task_id(layout.rows[i].entry) == b && waits.row_waits[i];
+        };
+        if (std::count_if(cut.begin(), cut.end(), receiver) != to.block_num) continue;
+        if (layout.partial.empty()) {
+            layout.partial.resize(layout.rows.size());
+            layout.barrier_inputs.resize(n);
+        }
+        for (auto i : cut) {
+            layout.partial[i].entry = static_cast<int32_t>(a);
+            if (receiver(i)) waits.row_waits[i] = false;
+        }
+        waits.task_fanins[b].clear();
+        layout.barrier_inputs[b].push_back(a);
+        layout.barrier_schedule.push_back(CalendarBarrierKind::Mix);
+        previous = cut;
+    }
+}
+
 bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &layout, std::vector<bool> &paced) {
     const auto &waits = layout.barrier_waits;
     const size_t tasks = phase.tasks.size();
@@ -174,6 +259,7 @@ bool emit_template(
     } else {
         // A6 uses the local MIX joins and the planned completion waits.
         result.barrier_waits = plan.waits;
+        if constexpr (CALENDAR_HWTS_MIX) plan_single_vector_mix_cuts(phase, result);
     }
     const auto &rows = result.rows;
     const auto &joins = result.joins;
@@ -390,7 +476,12 @@ bool emit_template(
             auto row = image.load<CalendarExecutionRow>(offset);
             if (observers[percounter_order_task_id(rows[i].entry)] == CompletionObserver::BarrierOnly)
                 row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
-            if (calendar_can_bind(row)) {
+            // Keep the issuing row and the matching acquire outside prebound
+            // windows. Both must run through the same lane interpreter.
+            const bool at_mix_cut =
+                CALENDAR_HWTS_MIX && !result.partial.empty() &&
+                (result.partial[i].entry >= 0 || (i + 1 < indices[worker + 1] && result.partial[i + 1].entry >= 0));
+            if (!at_mix_cut && calendar_can_bind(row)) {
                 if (!(row.flags & (CALENDAR_EXEC_COMPLETION_BARRIER | CALENDAR_EXEC_BARRIER_ONLY_COMPLETION)))
                     following = 0;
                 row.flags |= CALENDAR_EXEC_WINDOW;

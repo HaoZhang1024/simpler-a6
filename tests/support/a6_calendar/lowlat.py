@@ -48,7 +48,7 @@ OPERATIONS = {
 COMM_BLOCKS = ((), (40, 60), (7,), (8,), (8,), (64,), (1,), (1,), (1,))
 PASSES = {"normal": (0, 10), "l2": (2, 3), "drop": (0, 1)}
 WARMUP = {"normal": 1, "l2": 0, "drop": 0}
-BACKENDS = ("cntnotify", "hscb", "hscb-mixed-waitspr")
+BACKENDS = ("cntnotify", "hscb", "hscb-mixed-waitspr", "hscb-hwts-entry", "hscb-hwts-pipe", "hscb-hwts-early")
 
 
 class Row(NamedTuple):
@@ -426,10 +426,10 @@ def report_l2(folder, backend="hscb"):
     }
 
 
-def run(root, name, feedback, backend="hscb"):
+def run(root, name, feedback, backend="hscb", *, output=None):
     target = root / "prepared"
     build = verify(target, backend)
-    folder = root / name
+    folder = output if output is not None else root / name
     level, rounds = PASSES[name]
     warmup = WARMUP[name]
     feedback.update(

@@ -8,7 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 
 set(SIMPLER_A6_COMPLETION_COUNTERS cntnotify CACHE STRING "A6 calendar completion counters")
-set_property(CACHE SIMPLER_A6_COMPLETION_COUNTERS PROPERTY STRINGS cntnotify gm-lddev gm-atomic hscb hscb-waitspr hscb-mixed-waitspr)
+set_property(CACHE SIMPLER_A6_COMPLETION_COUNTERS PROPERTY STRINGS cntnotify gm-lddev gm-atomic hscb hscb-waitspr hscb-mixed-waitspr
+    hscb-hwts-entry hscb-hwts-pipe hscb-hwts-early)
 if(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "cntnotify")
     set(A6_COUNTER_DEFINITION "")
 elseif(NOT SIMPLER_PLATFORM_A6 OR NOT SIMPLER_RUNTIME_NAME STREQUAL "host_build_graph")
@@ -23,6 +24,12 @@ elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb-waitspr")
     set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=2)
 elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb-mixed-waitspr")
     set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=3)
+elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb-hwts-entry")
+    set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=4)
+elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb-hwts-pipe")
+    set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=5)
+elseif(SIMPLER_A6_COMPLETION_COUNTERS STREQUAL "hscb-hwts-early")
+    set(A6_COUNTER_DEFINITION SIMPLER_A6_HSCB_COUNTERS=6)
 else()
     message(FATAL_ERROR "Unknown A6 completion counter mode: ${SIMPLER_A6_COMPLETION_COUNTERS}")
 endif()

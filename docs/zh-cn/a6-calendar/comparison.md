@@ -1,5 +1,41 @@
 # A5 与 A6 日历调度对比
 
+## Lowlat HWTS 提前同步
+
+本轮在 A6 1C1V 上验证 A5 的 MIX 同步方式，先看硬件屏障能否缩短 43 对投影依赖的交接，再看整图 L0。对照 [A5 日历核侧实现](https://github.com/hw-native-sys/simpler/blob/2c110957a62fb8cf5126a26dd63e5ef90767e993/src/a5/runtime/host_build_graph/aicore/calendar_loop.h)和 [A6 旧版](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1542-L1562)。旧版使用 HSCB 时跳过了前一行末尾的屏障预发，Cube 在下一行入口等待 Vector 后才发全局同步。本轮保留 54C + 54V 的核配置。
+
+[黄区执行和回填](README.md) · [Host 选取同步位置](../../../src/a5/runtime/host_build_graph/host/calendar_template.cpp) · [AICore 信号和等待](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h) · [逐核证据检查](../../../tests/support/a6_calendar/hwts_evidence.py)
+
+| 组 | 共同位置上的同步方式 | 43 对交接均值 | 共同位置均值 / P95 | 整图 AICore L0 | Device L0 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| W | 通用 HSCB Record / Wait + WaitSpr | 待测 | — | — | — |
+| L | 进入后继行后，使用 A6 原有 SyncAll 指令序列 | 待测 | — | — | — |
+| P | 同样在后继行入口发起，改用 A5 式 MTE1 流水同步 | 待测 | — | — | — |
+| E | 沿用 P 的指令序列，在前一行输出可见后提前发信号，后继行只等放行 | 待测 | — | — | — |
+
+### 比较方法
+
+- **P−L** 观察更换指令序列的影响。L 先执行 `pipe_barrier(PIPE_ALL)`，Cube 用标量流水等待簇内 Vector，再由 FIX 发起跨核同步。P 把 Cube 的簇内等待、全局汇合、放行 Vector 都排在 MTE1 上，用事件通知标量流水。A6 每簇只有一个 Vector，去掉了 A5 第二个 Vector 的到达和放行。
+- **E−P** 观察提前发起的影响。代码在每个核上一行的 [输出栅栏](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h#L554-L570)和必要的完成发布后排入信号。提前量取决于各核返回时刻和下一行准备开销。**E−W** 用于判断这次移植相对 HSCB 是否值得采用。W 同批重新运行，避免与旧运行库直接相减。
+
+```text
+E 组，每个核执行到同一代屏障前
+  前一行 kernel 返回 → 输出栅栏 → 发布所需完成计数
+    → Vector 向本簇 Cube 报到
+    → Cube 在 MTE1 上等待本簇一个 Vector
+      → 54 个 Cube 通过 FFTS 汇合
+      → 放行本簇 Vector，通知本核标量流水
+  下一行准备 → 等待放行 → 继续原有的其他依赖检查 → 后继 kernel 启动
+```
+
+### 适用范围与验收
+
+- 仅对静态单阶段、同步返回的 MIX→Cube 直接依赖启用新策略。生产者只有一个后继，接收任务只依赖该生产者。Host 验证每条核内执行序列都能在同一代屏障前后分开，前一行属于该生产者或其祖先，后续行都是其后代。保留原落核和核内顺序。未通过条件的交接继续走通用计数路径。
+- 蓝区用冻结的 Lowlat 任务图检查 108 条核内序列，三种 HWTS 模式的排表和绑定相同。试排有 38 对满足条件，第 1、2、21、40、41 对保留 HSCB。旧版有 39 对，数量取决于当时排表。本轮代码按依赖和核内顺序选取位置，黄区按真实信号记录核验。
+- L2 每组 3 轮，统计 43 对全体和本轮 HWTS 共同位置两个范围。每对从 O-A 最后一个成员返回计到 O-B 首核启动。L/P/E 逐核检查相同代数和交接位置，E 的每次信号必须来自该核前一行且先于对应等待。记录最后一个核进入同步相对 O-A 末核返回的时间，以及从该时刻到 O-B 首核启动的时间。进入同步取 L/P 的屏障入口和 E 的预发入口，后一段还包括放行与下一行准备。打点反映软件观察到的时刻。
+- L0 两次独立调用按相反顺序采集，每组共 20 轮，检查每次启动的 Host 排表和绑定与 L2 相同。判断整图影响时同时看两批 AICore 和 Device。关闭在线 PGO，用同一张卡、相同应用输入和 16 µs 的工作核 EXIT 检查间隔。
+- 实验后端为 `hscb-hwts-entry`、`hscb-hwts-pipe`、`hscb-hwts-early`。W 保留 `hscb-mixed-waitspr`。本轮只验证这条 MIX→Cube 通路，其他 A5 屏障类型和异常恢复各自独立。
+
 ## 12 月 16 日 · A6 通用 WaitSpr 八例实测
 
 **Lowlat 的投影交接从 C 的 0.425 µs 缩短到 W 的 0.289 µs，下降 32.0%。整图 AICore L0 下降 0.38%。** 六段链和菱形的 AICore L0 分别下降 15.0% 和 16.1%。12 月 17 日复核确认 Lowlat 的 43 对交接按三轮均值比较全部缩短。五个业务图各组内部落核稳定，C/W 之间没有匹配排表，整图差值包含排表影响。
@@ -685,7 +721,7 @@ O-A 是 `proj_o_a_quant`，O-B 是 `proj_o_b`。间隔从 O-A 最后一个成员
 
 **HWTS** 在这里指日历泳道的硬件屏障标签。A6 的 [1C1V 屏障](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L561-L605) 要求簇内 Vector 通知 Cube，所有 Cube 汇合后再放行 Vector。O-A 只在 16 个簇工作，其他 38 个簇也要参加。C 和 D 实测每轮 108 个核各通过 39 次屏障。还需结合各核实际到达时间，才能分开计算等其他核到齐和屏障放行各花了多久。
 
-A5 的 [#3588](https://github.com/hw-native-sys/simpler/pull/3588) 支持[提前发出同步信号](https://github.com/hw-native-sys/simpler/blob/f979c1c8b221524588b5d4356a5c17cc39cf9cec/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2049-L2086)。复核蓝区 A5 单轮 L2，728 个带屏障标签的 O-B 成员中，722 个的 `handoff_wait_barrier` 区间覆盖了 O-A 最后一个成员的返回时刻。该批 A6 在[下一行入口](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1280-L1293)执行屏障。两侧覆盖的任务对和同步时序都不同，A5 的 0.121 µs 和 A6 的 1.726 µs 是任务交接间隔，不能按两者之比估计屏障指令的硬件速度。
+A5 的 [#3588](https://github.com/hw-native-sys/simpler/pull/3588) 支持[提前发出同步信号](https://github.com/hw-native-sys/simpler/blob/f979c1c8b221524588b5d4356a5c17cc39cf9cec/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2049-L2086)。复核蓝区 A5 单轮 L2，728 个带屏障标签的 O-B 成员中，722 个的 `handoff_wait_barrier` 区间覆盖了 O-A 最后一个成员的返回时刻。12 月 15 日的 A6 旧版在[下一行入口](https://github.com/HaoZhang1024/simpler-a6/blob/d44da12948431d2f1228d353553819fa9cb0e3dd/src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1280-L1293)执行屏障。两侧覆盖的任务对和同步时序都不同，A5 的 0.121 µs 和 A6 的 1.726 µs 是任务交接间隔，不能按两者之比估计屏障指令的硬件速度。
 
 与下方单轮历史数据相比，B 的交接均值较 A6 原版 1.297 µs 低 75.5%，P95 从 2.249 降到 0.408 µs。相对 A5，B 均值仍长 0.126 µs，P95 短 0.342 µs。A5 也使用 16 个 MIX 块，1C2V 和 1C1V 分别对应 48 和 32 个执行成员。
 

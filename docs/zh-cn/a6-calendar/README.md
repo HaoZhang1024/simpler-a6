@@ -1,42 +1,39 @@
-# A6 日历调度交接 · SWA 和 C2A full 固定排表对照
+# A6 日历调度交接 · Lowlat HWTS 提前同步
 
-**黄区按顺序执行两段 Bash，回填一份 `feedback.md`。** 沿用上轮 `efda0038e` 八例对照的 C/W 设备产物、实际 runner、业务二进制和输入。准备阶段只构建两份 Host 库。采集用一张 A6 卡，最多 12 趟。
+**本轮优先跑 Lowlat，按下方两段 Bash 执行，回填一份 `feedback.md`。** 用同一张 A6 卡比较四组，最多 12 趟。复用 12 月 16 日八例对照的 W 组 Lowlat 包和 PTO-ISA，原目录保留。上次 SWA / C2A full 的固定排表任务单独记录。
 
-[对比文档与验收条件](comparison.md) · [本轮脚本](../../../tests/support/a6_calendar/fixed_compare.py) · [上轮离线核对](https://github.com/HaoZhang1024/simpler-a6/blob/ba97f763fc1c2bc255c2a5024eb84e767d2a51b9/docs/zh-cn/a6-calendar/README.md)
+[本轮设计和对比表](comparison.md#lowlat-hwts-提前同步) · [运行脚本](../../../tests/support/a6_calendar/hwts_compare.py) · [L2 核对脚本](../../../tests/support/a6_calendar/hwts_evidence.py) · [上轮固定排表任务](https://github.com/HaoZhang1024/simpler-a6/blob/4f5840dc5eb5678b490a91972f687c086d442929/docs/zh-cn/a6-calendar/README.md)
 
 ## 本轮回填
 
-把新仓库 `build/fixed-compare/feedback.md` 全文贴在这里，附 CANN 版本和是否中断。出现“未通过固定排表校验”时保留原文。若出错且没有报告，贴用例、组别、阶段、第一条报错和前后各 5 行，若有 `A6 static calendar` 也贴首行。出现设备超时就停止，保留现场。完整日志、`details.json` 和泳道留在黄区。
+将新目录下 `build/hwts-lowlat/feedback.md` 全文贴在这里，附 CANN 版本和是否中断。若有错误，贴最后执行的阶段和组别、第一条报错及前后各 5 行。遇到设备超时立即停止，保留环境。详细日志、`details.json` 和泳道留在黄区。
 
-<!-- 固定排表结果开始 -->
+<!-- Lowlat HWTS 回填开始 -->
 
-待回填。
+等待 A6 实测。
 
-<!-- 固定排表结果结束 -->
+<!-- Lowlat HWTS 回填结束 -->
 
 ## 1. 下载和准备
 
-进入上轮完成 48 趟的 `simpler-a6-mixed.*` 仓库根目录。沿用当时的 CANN 9.3.0 和 Python 3.11 虚拟环境。本段在相邻目录新建 checkout，复用本地 PTO-ISA 和 `build/mixed-suite/`，保留上轮目录。
+打开上轮完成 48 趟的 `simpler-a6-mixed.*` 仓库，使用原有 CANN 9.3.0 和 Python 3.11 虚拟环境。命令在相邻目录创建新 checkout，编译四组运行库。应用输入、业务 kernel、runner 和通信回放沿用旧包。
 
 ~~~bash
 (
   set -eo pipefail
   old=$(git rev-parse --show-toplevel)
   base="$old/build/mixed-suite"
-  test -f "$base/matrix.json" || { echo "Open the completed mixed-suite checkout"; exit 1; }
-  for arm in C W; do
-    for case in swa c2a_full; do
-      test -f "$base/$arm/prepared/$case/prepared.json" || { echo "Missing $arm/$case"; exit 1; }
-    done
-  done
+  test -f "$base/matrix.json" && test -f "$base/W/lowlat/prepared/build.json" || {
+    echo "Open the completed mixed-suite checkout"; exit 1
+  }
   python3 -c 'import graphlib, sys; print(sys.executable, sys.version)'
-  dst=$(mktemp -d "$(dirname "$old")/simpler-a6-fixed.XXXXXXXX")
+  dst=$(mktemp -d "$(dirname "$old")/simpler-a6-hwts.XXXXXXXX")
   echo "New checkout: $dst"
   git clone --single-branch --depth 1 --branch calendar-cntnotify https://github.com/HaoZhang1024/simpler-a6.git "$dst"
   cd "$dst"
   git rev-parse HEAD
   export PYTHONPATH="$PWD/tests/support/a6_calendar:$PWD/python:$PWD"
-  out="$PWD/build/fixed-compare"
+  out="$PWD/build/hwts-lowlat"
   mkdir -p "$out/tmp"
   export TMPDIR="$out/tmp"
   pin=$(cat pto_isa.pin)
@@ -44,23 +41,23 @@
   git -C build/pto-isa fetch --no-tags --depth=1 "$old/build/pto-isa" "$pin"
   git -C build/pto-isa switch --detach FETCH_HEAD
   test "$(git -C build/pto-isa rev-parse HEAD)" = "$pin"
-  python3 -B tests/support/a6_calendar/fixed_compare.py prepare "$out" "$base" 2>&1 | tee "$out/prepare.log"
+  python3 -B tests/support/a6_calendar/hwts_compare.py prepare "$out" "$base" 2>&1 | tee "$out/prepare.log"
   echo "For step 2 run: cd '$dst'"
 )
 ~~~
 
-看到 `READY: SWA + C2A full, C/W, static calendar` 后，执行最后一行打印出的 `cd` 命令进入新仓库。
+看到 `READY: W / L / P / E, Lowlat` 后，执行最后一行打印出的 `cd` 命令。四组都保留 WaitSpr，未进入屏障的依赖仍使用原来的同步通路。
 
-## 2. 同卡执行和汇总
+## 2. 同卡采集和汇总
 
-使用已分配的 A6 设备。在队列环境先读完 `task-submit` 的帮助和规则。保持相同终端环境和设备号。每个队列任务只运行一个用例的一个阶段。
+在新仓库运行。使用已分配的设备号，队列环境先读完帮助和规则。每个队列任务只运行一次 Lowlat 的一个阶段。L2 校验通过才继续 L0。
 
 ~~~bash
 (
   set -eo pipefail
   cd "$(git rev-parse --show-toplevel)"
-  out="$PWD/build/fixed-compare"
-  test -f "$out/fixed.json" || { echo "Open the prepared simpler-a6-fixed checkout"; exit 1; }
+  out="$PWD/build/hwts-lowlat"
+  test -f "$out/hwts.json" || { echo "Open the prepared HWTS checkout"; exit 1; }
   export PYTHONPATH="$PWD/tests/support/a6_calendar:$PWD/python:$PWD" TMPDIR="$out/tmp"
   export ASCEND_GLOBAL_LOG_LEVEL=2
   unset ASCEND_MODULE_LOG_LEVEL ASCEND_SLOG_PRINT_TO_STDOUT
@@ -71,20 +68,30 @@
   else
     test "${TASK_DEVICE:?select an allocated A6 device}" = "$device"
   fi
-  python3 -B tests/support/a6_calendar/fixed_compare.py collect "$out" --device "$device" 2>&1 | tee -a "$out/collect.log"
+  python3 -B tests/support/a6_calendar/hwts_compare.py collect "$out" --device "$device" 2>&1 | tee -a "$out/collect.log"
 )
 ~~~
 
-脚本自动生成报告。普通队列中断后，在同一目录和设备继续执行第二段即可复用成功项。只重做汇总时，将最后一条 Python 命令里的 `collect` 换为 `report`，这一步只读已有样本。
+脚本自动生成报告。若仅在两趟之间中断，继续执行第二段会复用通过校验的记录。完整采集后可把 `collect` 换成 `report` 离线汇总。
 
-## 执行顺序和已检查内容
-
-每例先核对 L2，再跑正序和逆序 L0。C 是 HSCB 软件确认，W 是通用 HSCB 硬件等待。SWA 完成后按相同步骤测 C2A full。
-
-| 每例阶段 | 顺序 | 每组预热 + 正式 | 脚本检查 |
+| 阶段 | 顺序 | 每组预热 + 正式 | 检查内容 |
 | --- | --- | ---: | --- |
-| L2 排表检查 | C → W | 1 + 3 | Host 排表和绑定、实际落核、核内执行顺序、HSCB 组与阈值。两组不匹配时跳过该例 L0 |
-| L0 正序 | C → W | 3 + 10 | 每轮核对排表及绑定与 L2 一致，记录 AICore 和 Device |
-| L0 逆序 | W → C | 3 + 10 | 再核对一次，分顺序和合并报告均值、中位数与日志行数 |
+| L2 | W → L → P → E | 0 + 3 | 逐核顺序、每对实际通路、108 核逐次屏障、提前发送与接收的对应关系 |
+| L0 正序 | W → L → P → E | 1 + 10 | 每轮校验固定排表与绑定，统计 AICore 和 Device |
+| L0 逆序 | E → P → L → W | 1 + 10 | 交换顺序，检查分批均值和合并结果 |
 
-蓝区已在隔离目录编译两份 Host 库，使用上轮四份用例包完成准备和重复核验。逐文件检查确认仅替换 Host 库，C/W 的 WaitSpr 静态指令位置数仍为 0 / 24。模拟回执覆盖了 12 趟顺序、日志和数值校验、落核或阈值不同、跳过计时、断点续跑与设备失败停止。实际调度结果由本轮 A6 回填。
+## 蓝区已检查
+
+- A5 默认日历及 A6 四种运行库已编译，Lowlat 四组应用包准备、重复准备和反汇编检查通过。
+- 全图 Host 试排共 1,159 个任务、30,171 个执行成员。W 的投影依赖全走 HSCB。L/P/E 的逐核顺序和屏障位置一致，预计 38 对走 HWTS，另 5 对保留 HSCB。脚本用实际 L2 判断命中位置。
+- 测试覆盖通路校验、缺少信号、顺序错误、计时顺序、失败停止和复用成功项。A6 实际时延和退场情况由本轮实测确认。
+
+## 固定排表回填
+
+上次 SWA / C2A full 如已有结果，将其 `build/fixed-compare/feedback.md` 贴在下方，和 Lowlat 分开。
+
+<!-- 固定排表结果开始 -->
+
+待回填。
+
+<!-- 固定排表结果结束 -->
