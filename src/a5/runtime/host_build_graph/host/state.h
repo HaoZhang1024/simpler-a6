@@ -907,6 +907,17 @@ inline int publish_calendar_state(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
 #if defined(SIMPLER_PLATFORM_A6)
+        if constexpr (CALENDAR_USE_HSCB) {
+            // Static runs bypass the PGO cache and have no cache-event plan ID.
+            if (log_cache_events && range_inputs.size() == 1 && calendar_events.front().status == nullptr &&
+                !collect_sample && graph.invocations.empty()) {
+                LOG_INFO(
+                    "A6 static calendar: plan=%016" PRIx64 " binding=%016" PRIx64 " waits=%zu",
+                    calendar_plan_id(*range_inputs.front().plan), calendar_binding_id(calendar, counters),
+                    calendar.waits.size()
+                );
+            }
+        }
         if constexpr (CALENDAR_STRICT_HSCB) {
             LOG_INFO(
                 "A6 WaitSpr: groups=%u slots=%u task_gm=0 task_cntnotify=0", control->hscb_group_count,

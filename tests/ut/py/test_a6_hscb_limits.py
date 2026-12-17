@@ -338,7 +338,8 @@ class HscbLimitsTest(unittest.TestCase):
             calls.append("identify")
             return BOARD
 
-        def execute(runner, bundle, libraries, runtime, device, output, *, level, warmup, rounds):
+        def execute(runner, bundle, libraries, runtime, device, output, *, level, warmup, rounds, pgo):
+            self.assertEqual(pgo, "online")
             self.assertEqual((runtime, device, warmup, rounds), ("host_build_graph", 3, 1, 10))
             self.assertEqual((runner, bundle, libraries), images)
             calls.append(level)

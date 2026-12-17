@@ -163,6 +163,32 @@ TEST(A6CalendarHscb, MixedBindingSelectsBusinessWaitIndependently) {
     EXPECT_EQ(CALENDAR_COUNTER_MODE, SIMPLER_A6_HSCB_COUNTERS == 3 ? 5U : 3U);
 }
 
+TEST(A6CalendarHscb, BindingIdentityIgnoresRelocationButDetectsGroupsAndThresholds) {
+    RangeCalendarImage image;
+    image.bytes.resize(sizeof(CalendarRangeHeader));
+    image.completion.tasks.push_back({0, 4, 0});
+    PercounterCounter counter{};
+    counter.hscb_group_plus_one = 2;
+    counter.completion_notify_address = 0x10000;
+    counter.completion_notify_target = 4;
+    const auto offset = image.allocate<CalendarWait>(1);
+    image.waits.push_back({offset, RangeCalendarImage::WaitKind::COMPLETION, 0, 4});
+    const auto bound_id = [&]() {
+        image.store(offset, range_completion_wait(counter, 0));
+        return calendar_binding_id(image, &counter);
+    };
+    const auto initial = bound_id();
+    counter.completion_notify_address += sizeof(CalendarGmCounter);
+    EXPECT_EQ(bound_id(), initial);
+    counter.completion_notify_target = 5;
+    EXPECT_NE(bound_id(), initial);
+    counter.completion_notify_target = 4;
+    counter.hscb_group_plus_one = 1;
+    EXPECT_NE(bound_id(), initial);
+    counter.hscb_group_plus_one = 0;
+    EXPECT_NE(bound_id(), initial);
+}
+
 TEST(A6CalendarHscb, KeepsMixedCertificationAndPredicateSlotsOnGm) {
     constexpr uint32_t clusters = 2;
     const int32_t parent = 0;

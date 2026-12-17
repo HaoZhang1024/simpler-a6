@@ -4,7 +4,7 @@
 
 **Lowlat 的投影交接从 C 的 0.425 µs 缩短到 W 的 0.289 µs，下降 32.0%。整图 AICore L0 下降 0.38%。** 六段链和菱形的 AICore L0 分别下降 15.0% 和 16.1%。12 月 17 日复核确认 Lowlat 的 43 对交接按三轮均值比较全部缩短。五个业务图各组内部落核稳定，C/W 之间没有匹配排表，整图差值包含排表影响。
 
-[黄区原始回执和执行命令](https://github.com/HaoZhang1024/simpler-a6/blob/9ce9e27999feabc4c982a62c9d0e2f095dc39c49/docs/zh-cn/a6-calendar/README.md) · [离线回执](https://github.com/HaoZhang1024/simpler-a6/blob/ba97f763fc1c2bc255c2a5024eb84e767d2a51b9/docs/zh-cn/a6-calendar/README.md) · [黄区交接](README.md) · [采集与汇总](../../../tests/support/a6_calendar/mixed_suite.py)
+[黄区原始回执和执行命令](https://github.com/HaoZhang1024/simpler-a6/blob/9ce9e27999feabc4c982a62c9d0e2f095dc39c49/docs/zh-cn/a6-calendar/README.md) · [离线回执](https://github.com/HaoZhang1024/simpler-a6/blob/ba97f763fc1c2bc255c2a5024eb84e767d2a51b9/docs/zh-cn/a6-calendar/README.md) · [本轮固定排表对照](#固定排表对照) · [黄区交接](README.md) · [采集与汇总](../../../tests/support/a6_calendar/mixed_suite.py)
 
 运行库 `efda0038e`，八例输入和业务二进制 `f3a254a78`，PTO-ISA `b226bae3f`。Ascend960DT_966B7，设备 0，54C + 54V，CANN 9.3.0（1022）。48/48 趟通过，无中断。三组 N / C / W 分别使用 CntNotify、通用 HSCB 软件轮询、通用 HSCB 硬件等待。三份运行库中 WaitSpr 静态位置数为 0 / 0 / 24。W 只在已分到 HSCB 的业务等待上使用硬件指令，图中仍有 GM 路径。
 
@@ -77,7 +77,29 @@
 
 [匹配脚本](../../../tests/support/a6_calendar/mixed_audit.py#L22-L79)要求落核、核内执行顺序和带核号的等待记录同时相同。0/5 表示缺少匹配样本，不能把相应收益记为零。L0 和 L2 分开采集，因此 L2 的落核检查也无法证明某一轮 L0 使用了哪张排表。
 
-若要分离硬件等待的贡献，先选 SWA 和 C2A full 这两种情况。两组复用相同的排表及 HSCB 绑定，先核对 L2 再按 C→W、W→C 两种顺序采 L0。可先用 [runner 的 `--disable-pgo`](../../../tests/support/a6_calendar/swa/runner.cpp#L259-L273) 检查静态排表能否对齐，关闭 PGO 本身不保证两组落核一致。该对照单列，保留在线 PGO 的整图结果。
+### 固定排表对照
+
+**本轮要测量在同一份静态排表和同一套等待目标下，W 相对 C 节省多少 AICore 时间。** 12 月 17 日复核的五个业务图中，C/W 均为 0/5 轮可匹配。SWA 同时有落核和等待组合变化，C2A full 去掉核号后等待组合相同，两例分别代表这两种情况。
+
+| 用例 | 上轮在线 PGO，C / W 均值（µs） | 固定排表核对 | 正序 W−C（µs） | 逆序 W−C（µs） | 合并 W 相对 C |
+| --- | ---: | --- | ---: | ---: | ---: |
+| SWA | 211.785 / 208.950 | 待实测 | — | — | — |
+| C2A full | 354.623 / 351.991 | 待实测 | — | — | — |
+
+[黄区执行与回填](README.md) · [固定排表脚本](../../../tests/support/a6_calendar/fixed_compare.py)
+
+```text
+复用八例实验的 C/W 设备产物和两例冻结输入
+  → 仅重编 Host，让每次启动都记录排表和等待绑定标识
+  → 关闭在线 PGO，使用相同任务图和 54C + 54V 静态排表
+  → L2 验证 C/W 各 3 轮实际落核、每核执行顺序和等待目标
+  → 匹配后在同一张卡运行 L0，先 C → W，再 W → C
+  → 逐轮核对 Host 标识，分批和合并统计 AICore 与 Device
+```
+
+- **排表来源。** [runner](../../../tests/support/a6_calendar/swa/runner.cpp#L259-L273) 传入 `--disable-pgo`，设备上下文跳过在线排表缓存。[Host](../../../src/a5/runtime/host_build_graph/host/state.h#L436-L486) 按相同输入构造静态计划。这里重新生成并核验静态表，上一轮各自训练出的 PGO 表保留为实际性能参照。
+- **每次启动都核对。** [排表标识](../../../src/a5/runtime/host_build_graph/host/calendar_cache.h#L807-L811)涵盖各核行索引、执行行和同步信息。[绑定标识](../../../src/a5/runtime/host_build_graph/host/calendar_bind.cpp#L134-L156)记录逻辑槽、组、计数阈值和已绑定的等待条目，忽略不同进程分配的实际内存地址。L0 和 L2 都检查这些标识，含预热轮。L2 还检查真实泳道上的落核、核内顺序、等待组与阈值，确认观察到了 HSCB 等待。
+- **如何解读。** 每例每组有两次独立 L0 调用，每次 3 轮预热、10 轮正式。按两种顺序分别计算 W−C，再汇总 20 轮。负值代表 W 较快。顺序交换后方向改变时，先看各批波动。排表或绑定不匹配时省略收益。本次对照估计固定静态表下的等待路径差异，线上 PGO 选表的影响仍由上轮数据单列。
 
 ### 两个小图的交接与错峰
 

@@ -319,14 +319,14 @@ def _check_board(board):
         raise ValueError("A6 HSCB collection requires an allocated 54C+54V Ascend960")
 
 
-def _verify_numeric(folder, device, level, warmup, rounds, case):
+def _verify_numeric(folder, device, level, warmup, rounds, case, *, pgo_enabled=True):
     """Recover the native runner's per-round validation evidence from the saved files."""
     result = read_json(folder / "rank0/result.json")
     analytical = case["validation"]["kind"] == "analytical"
     required = {
         "passed": True,
         "numerical_validation": True,
-        "pgo_enabled": True,
+        "pgo_enabled": pgo_enabled,
         "snapshot_inputs": True,
         "isolated_case": True,
         "original_kernels": case["kernel_count"],
@@ -632,18 +632,31 @@ def _collect_pass(package, folder, record, completed):
         return
     warmup, rounds = record["warmup"], record["rounds"]
     level = LEVELS[name]
-    run_native(runner, bundle, libraries, RUNTIME, device, folder, level=level, warmup=warmup, rounds=rounds)
-    _verify_numeric(folder, device, level, warmup, rounds, build["case"])
+    run_native(
+        runner,
+        bundle,
+        libraries,
+        RUNTIME,
+        device,
+        folder,
+        level=level,
+        warmup=warmup,
+        rounds=rounds,
+        pgo="online" if record["pgo_enabled"] else "disabled",
+    )
+    _verify_numeric(folder, device, level, warmup, rounds, build["case"], pgo_enabled=record["pgo_enabled"])
     if name == "l2":
         record["clock_freq_hz"] = _clock(read_json(_round_trace(folder / "rank0", warmup)))
 
 
-def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS, *, backend="hscb"):
+def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS, *, backend="hscb", pgo_enabled=True):
     if name not in PASSES:
         raise ValueError(f"Unknown pass: {name}")
     if warmup < 0 or rounds <= 0:
         raise ValueError("Warmup must be nonnegative and formal rounds must be positive")
     if name == "ideal":
+        if not pgo_enabled:
+            raise ValueError("Use measured L2 traces for the static calendar")
         warmup, rounds = 0, 2
     if output.is_relative_to(package):
         raise ValueError("Capture output must be outside the prepared native inputs")
@@ -653,6 +666,7 @@ def run_pass(package, output, name, warmup=WARMUP, rounds=ROUNDS, *, backend="hs
     feedback = attempt / "feedback.json"
     report = {
         "status": "checking",
+        "pgo_enabled": pgo_enabled,
         "pass": name,
         "warmup": warmup,
         "rounds": rounds,

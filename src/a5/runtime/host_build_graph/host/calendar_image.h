@@ -139,6 +139,8 @@ bool bind_range_calendar(
     const std::vector<bool> &completes_on_return = {}
 );
 
+uint64_t calendar_binding_id(const RangeCalendarImage &image, const PercounterCounter *counters);
+
 CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task);
 
 }  // namespace simpler::percounter

@@ -10,6 +10,7 @@
  */
 
 #include "calendar_image.h"
+#include "host_build_graph/host/graph_cache.h"
 #include "scheduler/argument_replicas.h"
 
 #include <algorithm>
@@ -130,6 +131,29 @@ void calendar_hscb_clear_paced_waits(RangeCalendarImage &image, const CalendarRa
 }
 
 }  // namespace
+
+// A fresh launch relocates counter storage. Compare the logical slots and resolved
+// wait targets, including the HSCB group encoded in the upper half of each target.
+uint64_t calendar_binding_id(const RangeCalendarImage &image, const PercounterCounter *counters) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < image.completion.tasks.size(); ++i) {
+        const auto &task = image.completion.tasks[i];
+        const uint64_t fields[] = {
+            task.slot, counters[i].completion_notify_target, counters[i].hscb_group_plus_one,
+            counters[i].calendar_defer_bit
+        };
+        hash = graph_hash_bytes(hash, fields, sizeof(fields));
+    }
+    for (const auto &patch : image.waits) {
+        const auto wait = image.load<CalendarWait>(patch.offset);
+        const uint64_t fields[] = {
+            patch.offset, static_cast<uint64_t>(patch.kind), patch.index, wait.read_cmd & CALENDAR_WAIT_TAG_MASK,
+            wait.target
+        };
+        hash = graph_hash_bytes(hash, fields, sizeof(fields));
+    }
+    return hash;
+}
 
 CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task) {
     if constexpr (CALENDAR_USE_HSCB) {
