@@ -1,10 +1,44 @@
 # A5 与 A6 日历调度对比
 
+## A6 HWTS 四项独立对照
+
+[执行和回填](README.md#本轮回填) · [实验脚本](../../../tests/support/a6_calendar/hwts_factors.py) · [上轮全图 HWTS 结果](#a6-全图-hwts-对照)
+
+本轮固定全图 HWTS 和直接 HSCB，分别验证四个因素。六段 MIX 链观察首次 Cube → MIX 集合和整段核窗口。Lowlat 把模拟计算时长与调度代码分开测。B、F 各测一次正序和逆序，四项变化均与同批 F 比较。
+
+| 组 | 相对基准的唯一变化 | 六段 MIX 链 | Lowlat | 主要指标 |
+| --- | --- | --- | --- | --- |
+| B | 保留上轮 `fcc01e03b` 的 F 二进制 | 测 | 测 | 本批 B 与上轮的差值，B 与重编 F 的差值 |
+| F | 用本次源码重编 AICore，四项改动均关闭 | 测 | 测 | 本轮统一基准 |
+| S | 在 START 前准备满足条件的整核调用列表，START 后统一初始化 HSCB | 测 | — | S−F 的 AICore L0 和 Device L0 |
+| V | 单 Vector 的模拟时长由两个角色的较大值改为 V0 | — | 测 | V−F 的 L0、L2 关键路径和全卡空白 |
+| I | 开启 A6 kernel 入口指令预取 | 测 | 测 | I−F 的 L0，核对 PRELOAD 指令位置 |
+| R | 降低 HSCB Record 后读取进度时钟的频率 | — | 测 | R−F 的 L0、全卡空白与投影交接 |
+
+### 四组怎样隔离
+
+- **S**　[整核预绑定](../../../src/a5/runtime/host_build_graph/aicore/lane_loop.h)最多容纳 12 行。六段链有 106 个核各 4 行、2 个核各 5 行，均满足行数要求。实际还要检查物理 die、参数副本和绑定有效性。普通路径与提前绑定路径共享 START 后的初始化，初始化失败时保留错误上报和退出握手。L2 仍走带打点的执行路径，窗口行数无法反推出 S 在 L0 的命中核数。Lowlat 每核至少 137 行。
+- **V**　沿用 F 的全部二进制，保持 CSV、输入、任务顺序、参考输出和写回屏障。只在新包的 `schedule.bin` 中把高于 V0 的 V1 时长截到 V0，[原编排](../../../tests/support/a6_calendar/lowlat_1card/schedule.cpp)取两者较大值后恰好得到 V0。影响 85 个 MIX 任务、2,090 个 Vector 成员。蓝区按静态落核、核内顺序、依赖和同步启动重放，零间隙模型由 5935.907 降至 5905.964 µs，差 29.943 µs。实测 V−F 体现模拟计算负载变化，单列报告。
+- **I**　只在 kernel 入口地址变化等已有预取点启用 `__cce_scalar::preload`。构建后反汇编验证，只有 I 组包含 PRELOAD。指令位置数与设备运行时的执行次数分别统计。
+- **R**　[完成发布](../../../src/a5/runtime/host_build_graph/aicore/calendar_hscb.h)仍逐次执行输出屏障和 HSCB Record。每个核在第 1、17、33… 次 Record 后检查进度时钟。原进度阈值、AICPU 超时检测和退出检查保留，进度更新最多推迟到后续 15 次发布。此次只在固定 Lowlat 图评估该频率。六段链只有终点的 108 个成员各发一次 Record。
+
+### 判读与回填
+
+同一张卡关闭在线 PGO，L0 正序和逆序各取 10 个正式样本。先看 B 与 F 的重编差异，再看每组相对 F 的方向、均值和 P95。正反顺序结果相反时保留两批差值。L2 只用于解释时延变化。各组独立执行，单项收益不能直接相加。
+
+| 比较 | 观察项 | AICore L0 正序 / 逆序差值（µs） | Device L0 差值（µs） | 实测解释 |
+| --- | --- | --- | --- | --- |
+| B−F | 六段链、Lowlat 重编差异 | 待回填 | 待回填 | |
+| S−F | 六段链提前准备 | 待回填 | 待回填 | |
+| V−F | Lowlat 模拟计算 | 待回填 | 待回填 | |
+| I−F | 六段链、Lowlat 指令预取 | 待回填 | 待回填 | |
+| R−F | Lowlat 进度检查 | 待回填 | 待回填 | |
+
 ## A6 全图 HWTS 对照
 
 **12 月 18 日，同卡 15/15 趟通过。六段 MIX 链用 F 最快，HWTS 将 AICore L0 缩短 28.78%。Lowlat 用直接 HSCB 的 D 最快，较原混合计数 W 缩短 10.79%。在 D 上开启全图 HWTS 后，Lowlat 增加 93.811 µs（1.47%）。** 两种运行顺序的结论一致。
 
-[本轮交接](README.md#本轮回填) · [采集和汇总](../../../tests/support/a6_calendar/full_calendar.py) · [L2 校验](../../../tests/support/a6_calendar/full_hwts_evidence.py) · [六段链历次逐段数据](#六段-mix-链实测调度间隔)
+[原执行命令](https://github.com/HaoZhang1024/simpler-a6/blob/fcc01e03bc5ed56e9b0f86da7b2a0075cdfb413a/docs/zh-cn/a6-calendar/README.md) · [采集和汇总](../../../tests/support/a6_calendar/full_calendar.py) · [L2 校验](../../../tests/support/a6_calendar/full_hwts_evidence.py) · [六段链历次逐段数据](#六段-mix-链实测调度间隔)
 
 运行版本 `fcc01e03b`，回执 `673872643`。Ascend960DT_966B7，设备 0，54C + 54V，CANN 9.3.0（1022），Python 3.11.14，关闭在线 PGO，WARNING。两张图逐核顺序一致，D、F 初始排表相同，各批 L0 和 L2 核对了绑定。各组 L0 正序、逆序各 10 轮正式样本。以下时间均为 µs，差值用未舍入的样本计算。
 

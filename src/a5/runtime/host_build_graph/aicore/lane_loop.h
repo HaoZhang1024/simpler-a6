@@ -52,6 +52,11 @@ typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 384;
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_STRIDE_CYCLES = 4;
 
+// The isolated A6 comparison specializes one device image at a time.
+enum class A6CalendarProbe { Off, Stage, Preload, SampleProgress };
+inline constexpr auto calendar_probe = A6CalendarProbe::Off;
+static_assert(calendar_probe == A6CalendarProbe::Off || CALENDAR_FULL_HWTS);
+
 struct LaneConfig {
     uint32_t dispatch_replica{0};
     mutable bool defer_enabled{true};
@@ -82,6 +87,7 @@ struct LaneConfig {
     __gm__ volatile uint32_t *lifecycle_notify;
 #if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
     mutable uint32_t hscb_groups{0};
+    mutable uint32_t hscb_records{0};
     mutable uint64_t hscb_timeout_cycles{0};
     mutable uint64_t hscb_last_progress{0};
     mutable uint64_t hscb_last_exit_poll{0};
@@ -376,13 +382,12 @@ percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx
 
 #if defined(__CCE_AICORE__)
 inline __aicore__ void percounter_preload_calendar_entry(uint64_t function) {
-#if !defined(SIMPLER_PLATFORM_A6)
+#if defined(SIMPLER_PLATFORM_A6)
+    if constexpr (calendar_probe != A6CalendarProbe::Preload) return;
+#endif
     constexpr uint64_t instruction_window = 2048;
     const auto *code = reinterpret_cast<const void *>(function & ~(instruction_window - 1));
     __cce_scalar::preload(code, 1);
-#else
-    (void)function;
-#endif
 }
 #endif
 
@@ -618,15 +623,24 @@ inline __aicore__ void percounter_clear_mix_signal() {
 static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_window(
     LaneConfig &cfg, const PercounterLaneBinding &binding, uint32_t worker, CalendarLaunchWindow &window
 ) {
-    // The first hardware credit must follow group initialization in the lane executor.
-    if constexpr (CALENDAR_USE_HSCB) {
+    if constexpr (CALENDAR_USE_HSCB && calendar_probe != A6CalendarProbe::Stage) {
         if (cfg.control->hscb_group_count != 0) return false;
+    }
+    if constexpr (calendar_probe == A6CalendarProbe::Stage) {
+        if (binding.calendar_offset < sizeof(PercounterControl) ||
+            binding.calendar_offset % alignof(CalendarRangeHeader) != 0 ||
+            binding.calendar_offset > binding.image_bytes ||
+            binding.image_bytes - binding.calendar_offset < sizeof(CalendarRangeHeader))
+            return false;
     }
     if (binding.barrier_count == 0 || cfg.control->graph_invocation_count != 0 || binding.profiling_level ||
         cfg.pmu_reg_base || cfg.task_timing_slots || cfg.args_dump_enabled || !binding.valid_task_count)
         return false;
     // A nonzero binding.barrier_count requires a validated header and barrier table.
     const auto *header = scheduler_state_at<CalendarRangeHeader>(cfg.control, binding.calendar_offset);
+    if constexpr (calendar_probe == A6CalendarProbe::Stage) {
+        if (header->barrier_count != binding.barrier_count) return false;
+    }
     if (header->boundary_count || header->patch_offset || header->has_deferred_tasks ||
         header->execution_bytes > binding.image_bytes - binding.calendar_offset ||
         header->worker_count != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM || worker >= header->worker_count)
@@ -1034,9 +1048,22 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
 #endif
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
 #if defined(__CCE_AICORE__)
+        bool groups_ready = true;
+#if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
+        // Staged and ordinary lanes share one reset after START, before issuing any credit.
+        if constexpr (early && calendar_probe == A6CalendarProbe::Stage) {
+            cfg.lifecycle_notify = lifecycle;
+            groups_ready = cfg.lane_context && control->completion_counter_mode == CALENDAR_COUNTER_MODE &&
+                           control->cluster_count == cfg.cluster_count &&
+                           control->aiv_per_cluster == cfg.aiv_per_cluster &&
+                           percounter_hscb_start(cfg, static_cast<uint32_t>(block_idx));
+        }
+#endif
         // START certifies the full worker count checked against the header.
         // The staged calls need no topology-dependent Graph patching.
-        if (staged) {
+        if (!groups_ready) {
+            percounter_publish_lane_error(control, SchedulerGraphResult::INVALID_ARGUMENTS);
+        } else if (staged) {
             cfg.lifecycle_notify = lifecycle;
             percounter_prefetch_arguments(
                 reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch

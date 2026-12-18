@@ -160,22 +160,24 @@ def counts(case, stage):
     return ("l2", 2, 10) if stage == "trace" else ("l0", 3, 10)
 
 
-def one(root, case, arm, stage):
+def one(root, case, arm, stage, *, matrix=None, control=None):
     waitspr.configure_logging()
-    if (
-        arm not in CASES[case]
-        or mixed.manifest_hash(root / arm, case) != read_json(root / "full.json")["arms"][arm]["packages"][case]
-    ):
+    if matrix is None:
+        if arm not in CASES[case]:
+            raise ValueError("Unsupported full-calendar arm")
+        matrix = read_json(root / "full.json")
+    backend = MODES[control or arm]
+    if mixed.manifest_hash(root / arm, case) != matrix["arms"][arm]["packages"][case]:
         raise ValueError("Wrong package or unsupported arm")
     out = step_dir(root, case, arm, stage)
     action, warmup, rounds = counts(case, stage)
     if case == CHAIN:
-        limits.run_pass(package(root, arm, case), out, action, warmup, rounds, backend=MODES[arm], pgo_enabled=False)
+        limits.run_pass(package(root, arm, case), out, action, warmup, rounds, backend=backend, pgo_enabled=False)
         return
     out.mkdir(parents=True)
     info = dict(passed=False, host=platform.node(), log_environment={k: os.environ.get(k) for k in waitspr.LOG_ENV})
     try:
-        lowlat.run(root / arm / LOW, action, info, backend=MODES[arm], output=out)
+        lowlat.run(root / arm / LOW, action, info, backend=backend, output=out)
         info["passed"] = True
     finally:
         save_json(out / "feedback.json", info)
@@ -203,7 +205,8 @@ def binding(native, arm, count):
     return dict(groups=groups, barriers=barriers, stamp=stamps[0], kinds=kinds)
 
 
-def read_step(root, case, arm, stage, matrix, device, cohort):
+def read_step(root, case, arm, stage, matrix, device, cohort, *, control=None):
+    mode = control or arm
     folder = step_dir(root, case, arm, stage)
     name, warmup, rounds = counts(case, stage)
     if case == CHAIN:
@@ -226,7 +229,7 @@ def read_step(root, case, arm, stage, matrix, device, cohort):
             or info["pgo"] is not False
             or len(info["checks"]) != rounds
             or info["package"] != matrix["arms"][arm]["packages"][case]
-            or info["backend"] != MODES[arm]
+            or info["backend"] != MODES[mode]
             or info["revision"] != matrix["revision"]
         ):
             raise ValueError(f"{arm}/{stage}: invalid Lowlat checks or changed inputs")
@@ -243,10 +246,10 @@ def read_step(root, case, arm, stage, matrix, device, cohort):
             native, device, limits.LEVELS[name], warmup, rounds, info["build"]["case"], pgo_enabled=False
         )
     cohort.update(identity)
-    bind = binding(native, arm, warmup + rounds)
+    bind = binding(native, mode, warmup + rounds)
     if stage != "trace":
         return dict(bind=bind, samples=limits.l0_samples(native / "rank0", warmup, rounds), info=count_info(native))
-    return read_trace(native, case, arm, bind, warmup, rounds)
+    return read_trace(native, case, mode, bind, warmup, rounds)
 
 
 def read_trace(native, case, arm, bind, warmup, rounds):

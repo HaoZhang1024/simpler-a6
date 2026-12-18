@@ -54,7 +54,7 @@ def overlay(source, arm):
     return source
 
 
-def compile_core(folder, arm, *, backend="hscb"):
+def compile_core(folder, arm, *, backend="hscb", specialize=None):
     from simpler_setup.platform_info import load_build_config  # noqa: PLC0415
     from simpler_setup.runtime_builder import _DEFAULT_PROFILING_CONFIG, RuntimeBuilder  # noqa: PLC0415
 
@@ -67,6 +67,8 @@ def compile_core(folder, arm, *, backend="hscb"):
     dest = folder / "host_build_graph/aicore"
     shutil.copytree(original.parent, dest, ignore=shutil.ignore_patterns("__pycache__"))
     code = overlay(original.read_text(encoding="utf-8"), arm)
+    if specialize is not None:
+        code = specialize(code)
     header = dest / original.name
     header.write_text(code, encoding="utf-8")
     includes[includes.index(sources[0])] = str(dest)

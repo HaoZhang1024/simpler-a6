@@ -36,7 +36,7 @@ COUNTERS = {"L": 6, "P": 7, "E": 8}
 STEPS = {"trace": "WLPE", "forward": "WLPE", "reverse": "EPLW"}
 
 
-def disassembly(package, arm):
+def disassembly(package, arm, *, inspect_preload=False):
     compiler = shutil.which("bisheng")
     bundled = Path(compiler).with_name("llvm-objdump") if compiler else None
     tool = bundled if bundled and bundled.is_file() else shutil.which("llvm-objdump")
@@ -46,7 +46,10 @@ def disassembly(package, arm):
     code = subprocess.check_output([tool, "-d", core], text=True)
     waits = waitspr.instructions(code, "W")
     check_instructions(code, arm)
-    return dict(text=poll.text_digest(core), waitspr_sites=waits)
+    result = dict(text=poll.text_digest(core), waitspr_sites=waits)
+    if inspect_preload:
+        result["preload_sites"] = len(re.findall(r"\bPRELOAD\s+", code, re.IGNORECASE))
+    return result
 
 
 def check_instructions(code, arm):

@@ -2400,7 +2400,9 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
         return;
     }
 #if defined(SIMPLER_PLATFORM_A6) && defined(SIMPLER_A6_HSCB_COUNTERS)
-    if (!percounter_hscb_start(cfg, worker)) return;
+    if constexpr (calendar_probe != A6CalendarProbe::Stage || task_profile_compiled) {
+        if (!percounter_hscb_start(cfg, worker)) return;
+    }
 #endif
     const auto &lane = lanes[worker];
     CalendarSyncState boundaries{calendar->boundary_count};

@@ -131,6 +131,10 @@ inline __aicore__ void percounter_hscb_record(const LaneConfig &cfg, uint32_t gr
 #if defined(__CCE_AICORE__)
     percounter_memory_barrier();  // Publish member outputs before the hardware credit.
     percounter_hscb_command(group, 0);
+    // The comparison samples the progress clock on the first credit and every 16 thereafter.
+    if constexpr (calendar_probe == A6CalendarProbe::SampleProgress) {
+        if ((cfg.hscb_records++ & 15U) != 0) return;
+    }
     // Supervisor scans do not see hardware-only credits.
     const uint64_t now = get_sys_cnt_aicore();
     if (now - cfg.hscb_last_progress >= cfg.hscb_timeout_cycles / 4) {

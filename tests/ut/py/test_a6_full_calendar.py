@@ -19,6 +19,7 @@ here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here), str(here.parents[1] / "support/a6_calendar")]
 try:
     import full_calendar as suite
+    import hwts_factors as factors
     from test_a6_hscb_limits import BOARD, write_native_job
     from test_a6_waitspr import write_trace
 finally:
@@ -35,7 +36,10 @@ def host(native, arm, n, case):
         text += "A6 mixed WaitSpr: HSCB groups=8 GM watermark/fallback slots=25\n"
     else:
         text += f"A6 direct calendar: mode={9 if arm == 'D' else 10} barriers={cuts} groups={groups} slots={groups} "
-        text += f"cube=0 vector=0 mix={cuts} bridges=0\n"
+        if cuts == 367:
+            text += "cube=1 vector=175 mix=191 bridges=0\n"
+        else:
+            text += f"cube=0 vector=0 mix={cuts} bridges=0\n"
     p = folder / "host.997.log"
     p.write_text(text * n)
     return p
@@ -44,7 +48,7 @@ def host(native, arm, n, case):
 def test_rejects_incomplete_bindings(tmp_path):
     p = host(tmp_path, "F", 2, suite.LOW)
     assert suite.binding(tmp_path, "F", 2)["groups"] == 29
-    for stale in ("mode=10", "slots=29", "mix=367"):
+    for stale in ("mode=10", "slots=29", "mix=191"):
         p = host(tmp_path, "F", 2, suite.LOW)
         p.write_text(p.read_text().replace(stale, stale.split("=")[0] + "=1"))
         with pytest.raises(ValueError, match="binding"):
@@ -72,30 +76,41 @@ def test_rejects_changed_order_or_static_plan():
             suite.verify_plans({"D": {"trace": data}, "F": {"trace": data | different}})
 
 
-def test_replay_mixed_chain_and_lowlat(tmp_path, monkeypatch):
+@pytest.mark.parametrize("single_factor", [False, True])
+def test_replay_mixed_chain_and_lowlat(tmp_path, monkeypatch, single_factor):
+    runner = factors if single_factor else suite
+    cases = runner.CASES
+    controls = {arm: "F" for arms in cases.values() for arm in arms} if single_factor else {a: a for a in suite.MODES}
     visits = []
     builds = {}
-    matrix = dict(revision="local", arms={a: dict(packages={}) for a in suite.MODES})
-    for case, arms in suite.CASES.items():
+    matrix = dict(
+        revision="local",
+        baseline="prior",
+        matched=False,
+        arms={a: dict(packages={}, preload_sites=int(a == "I")) for a in controls},
+    )
+    for case, arms in cases.items():
         for arm in arms:
             target = suite.package(tmp_path, arm, case)
             target.mkdir(parents=True)
             data = dict(
-                bundle="bundle", case=suite.limits.FULL_WAVE_CASE, runtime_receipt=dict(backend=suite.MODES[arm])
+                bundle="bundle",
+                case=suite.limits.FULL_WAVE_CASE,
+                runtime_receipt=dict(backend=suite.MODES[controls[arm]]),
             )
             builds[target] = data
             suite.save_json(target / ("build.json" if case == suite.LOW else "prepared.json"), data)
             matrix["arms"][arm]["packages"][case] = suite.mixed.manifest_hash(tmp_path / arm, case)
-    suite.save_json(tmp_path / "full.json", matrix)
+    suite.save_json(tmp_path / ("factors.json" if single_factor else "full.json"), matrix)
 
     def submit(queue, device, cmd):
         case, arm, stage = cmd[-3:]
         visits.append((case, arm, stage))
-        suite.one(tmp_path, case, arm, stage)
+        runner.one(tmp_path, case, arm, stage)
 
     def run_native(*paths, level, warmup, rounds, pgo):
         assert pgo == "disabled"
-        arm = visits[-1][1]
+        arm = controls[visits[-1][1]]
         native = paths[-1]
         write_native_job(native, level, warmup, rounds)
         host(native, arm, warmup + rounds, suite.CHAIN)
@@ -126,9 +141,9 @@ def test_replay_mixed_chain_and_lowlat(tmp_path, monkeypatch):
     def low_run(target, action, info, backend, output):
         case, arm, stage = visits[-1]
         name, warmup, n = suite.counts(case, stage)
-        assert name == action and backend == suite.MODES[arm]
+        assert name == action and backend == suite.MODES[controls[arm]]
         write_native_job(output, 0, warmup, n)
-        host(output, arm, warmup + n, case)
+        host(output, controls[arm], warmup + n, case)
         info.update(
             action=name,
             backend=backend,
@@ -146,14 +161,14 @@ def test_replay_mixed_chain_and_lowlat(tmp_path, monkeypatch):
     def analyze(native, case, warmup, n):
         if case == suite.CHAIN:
             return actual(native, case, warmup, n)
-        arm = native.parents[2].name
+        arm = controls[native.parents[2].name]
         row = dict(
             window_us=7000,
             blank_us=42,
             critical_us=4600,
             gaps_us=[0.2] * 43,
             hwts_waits=int(arm == "F"),
-            hscb_waits=1234,
+            hscb_waits=17628,
             prebound=12515,
             proj_prebound=720,
             projection_counter_pairs=7,
@@ -170,10 +185,20 @@ def test_replay_mixed_chain_and_lowlat(tmp_path, monkeypatch):
     monkeypatch.setattr(suite.limits, "identify_board", lambda _: BOARD)
     monkeypatch.setattr(suite.limits, "run_native", run_native)
     monkeypatch.setattr(suite.full_hwts_evidence, "analyze", analyze)
+    if single_factor:
+        monkeypatch.setattr(factors, "check_matrix", lambda *_: None)
     with patch.dict(suite.os.environ, {}):
-        suite.collect(tmp_path, 3, submit=True)
-        suite.collect(tmp_path, 3, submit=True)
-        suite.collect(tmp_path, 3, submit=False)
+        runner.collect(tmp_path, 3, submit=True)
+        runner.collect(tmp_path, 3, submit=True)
+        runner.collect(tmp_path, 3, submit=False)
+    if single_factor:
+        assert len(visits) == len(set(visits)) == 27
+        assert "".join(arm for _, arm, _ in visits) == "BFSIBFSIISFB" + "BFVIRBFVIRRIVFB"
+        text = (tmp_path / "feedback.md").read_text(encoding="utf8")
+        assert "五处间隔" in text and "投影间隔" in text and "正序" in text
+        with pytest.raises(ValueError, match="device"):
+            runner.collect(tmp_path, 2, submit=False)
+        return
     assert len(visits) == len(set(visits)) == 15
     assert "".join(arm for _, arm, _ in visits) == "DFDFFD" + "WDFWDFFDW"
     text = (tmp_path / "feedback.md").read_text(encoding="utf8")
@@ -181,4 +206,4 @@ def test_replay_mixed_chain_and_lowlat(tmp_path, monkeypatch):
     assert "434 / 434" in text and "108 / 108" in text
     assert "每轮 O-B 预绑定 —" in text and text.count("720.0/860") == 2
     with pytest.raises(ValueError, match="device"):
-        suite.collect(tmp_path, 2, submit=False)
+        runner.collect(tmp_path, 2, submit=False)
