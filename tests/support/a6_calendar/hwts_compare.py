@@ -168,9 +168,10 @@ def verify(root):
     return matrix
 
 
-def run_one(root, arm, stage):
-    target = root / arm
-    if fingerprint(target / "prepared/build.json") != read_json(root / "hwts.json")["arms"][arm]["package"]:
+def run_one(root, arm, stage, *, label=None):
+    label = label or arm
+    target = root / label
+    if fingerprint(target / "prepared/build.json") != read_json(root / "hwts.json")["arms"][label]["package"]:
         raise ValueError("Changed package before device run")
     waitspr.configure_logging()
     folder = target / stage
@@ -188,8 +189,9 @@ def run_one(root, arm, stage):
         save_json(folder / "feedback.json", info)
 
 
-def read_step(root, arm, stage, matrix, device, cohort):
-    folder = root / arm / stage
+def read_step(root, arm, stage, matrix, device, cohort, *, label=None):
+    label = label or arm
+    folder = root / label / stage
     if not folder.exists():
         return None
     info = read_json(folder / "feedback.json")
@@ -202,7 +204,7 @@ def read_step(root, arm, stage, matrix, device, cohort):
         or info["rounds"] != rounds
         or len(info["checks"]) != rounds
         or info["warmup"] != lowlat.WARMUP[action]
-        or info["package"] != matrix["arms"][arm]["package"]
+        or info["package"] != matrix["arms"][label]["package"]
         or info["backend"] != MODES[arm]
         or info["board"]["device"] != device
         or info["pgo"] is not False

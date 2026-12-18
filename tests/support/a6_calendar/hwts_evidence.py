@@ -140,7 +140,19 @@ def _round(raw, arm, links, rows):
                 entered_by_return=sum(t <= returned for t in starts),
             )
         )
+    # The host derives this marker from the executed window's binding
+    # timestamps. An ordinary binding can also be prefetched, so its timing
+    # relative to kernel entry alone cannot prove a window was used.
+    bound = {_member(e) for records in ends.values() for e in records if e.get("window_prebound")}
+    issuers = {key for records in signals.values() for _, _, key in records}
+    receivers = {key for records in waits.values() for _, _, key in records}
+    if receivers & bound:
+        raise ValueError("A hardware acquire was consumed in a prebound window")
+    producers = {a for (a, _), route in zip(links, routes) if route == "HWTS"}
     timing = {
+        "prebound_rows": len(bound),
+        "prebound_senders": len(issuers & bound),
+        "prebound_projection_senders": sum(key[0] in producers for key in issuers & bound),
         "generations": generations,
         "wait_entry_spread_us": [
             (max(group) - min(group)) * us for group in zip(*([begin for begin, _, _ in waits[w]] for w in WORKERS))

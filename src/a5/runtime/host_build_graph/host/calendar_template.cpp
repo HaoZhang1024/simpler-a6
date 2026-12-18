@@ -476,12 +476,10 @@ bool emit_template(
             auto row = image.load<CalendarExecutionRow>(offset);
             if (observers[percounter_order_task_id(rows[i].entry)] == CompletionObserver::BarrierOnly)
                 row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
-            // Keep the issuing row and the matching acquire outside prebound
-            // windows. Both must run through the same lane interpreter.
-            const bool at_mix_cut =
-                CALENDAR_HWTS_MIX && !result.partial.empty() &&
-                (result.partial[i].entry >= 0 || (i + 1 < indices[worker + 1] && result.partial[i + 1].entry >= 0));
-            if (!at_mix_cut && calendar_can_bind(row)) {
+            // The receive ends the preceding window. Its last call may issue
+            // the signal, but the lane interpreter must perform the acquire.
+            const bool mix_receive = CALENDAR_HWTS_MIX && (row.flags & CALENDAR_EXEC_BARRIER_RECEIVE);
+            if (!mix_receive && calendar_can_bind(row)) {
                 if (!(row.flags & (CALENDAR_EXEC_COMPLETION_BARRIER | CALENDAR_EXEC_BARRIER_ONLY_COMPLETION)))
                     following = 0;
                 row.flags |= CALENDAR_EXEC_WINDOW;

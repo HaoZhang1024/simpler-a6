@@ -203,7 +203,14 @@ TEST(A6CalendarHscb, MixCutRequiresEveryLaneAndKeepsUncoveredInputs) {
             ++seen;
             ASSERT_GT(i, 0U);
             EXPECT_FALSE(percounter_window_row(row));
-            EXPECT_FALSE(percounter_window_row(image.load<CalendarExecutionRow>(offset - sizeof(row))));
+            const auto sender = image.load<CalendarExecutionRow>(offset - sizeof(row));
+            EXPECT_EQ(percounter_window_row(sender), calendar_can_bind(sender));
+            if (worker >= clusters) EXPECT_TRUE(percounter_window_row(sender));
+            if (percounter_window_row(sender)) EXPECT_EQ(calendar_window_length(sender), 1U);
+            for (uint32_t j = 0; j < i; ++j) {
+                const auto before = image.load<CalendarExecutionRow>(lane.rows_offset + j * sizeof(row));
+                EXPECT_LE(j + calendar_window_length(before), i);
+            }
             EXPECT_EQ(row.dispatch_and_barriers & CALENDAR_BARRIER_TAG_MASK, 1U);
             if (worker < clusters) EXPECT_EQ(row.wait_count, 0U);
         }

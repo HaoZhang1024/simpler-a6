@@ -201,7 +201,7 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
     const auto emit_task_event = [&](size_t worker, const PercounterTaskEvent &event,
                                      const PercounterTaskTiming *timing = nullptr,
                                      const PercounterL2TaskTiming *l2 = nullptr, size_t source_worker = SIZE_MAX,
-                                     const PercounterWaitObservation *skipped_wait = nullptr) {
+                                     const PercounterWaitObservation *skipped_wait = nullptr, bool prebound = false) {
         const auto &header = headers[worker];
         const uint64_t id = percounter_order_task_id(event.entry);
         const auto block = percounter_order_block_idx(event.entry);
@@ -215,6 +215,7 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
                     << ",\"task_id\":" << TaskId::to_uint64(token) << ",\"block_index\":" << block
                     << ",\"block_count\":" << blocks << ",\"worker_id\":" << worker
                     << ",\"cluster_index\":" << header.cluster_index << ",\"cluster_lane\":" << header.cluster_lane;
+        if (prebound) task_events << ",\"window_prebound\":true";
         if (timing != nullptr) {
             task_events << ",\"dispatch_cycles\":" << timing->dispatch << ",\"kernel_start_cycles\":" << timing->start
                         << ",\"finish_cycles\":" << timing->scheduler_finish(layout.profiling_level);
@@ -261,7 +262,8 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             header.task_committed > layout.task_record_capacity || header.task_dropped != 0)
             throw std::runtime_error("invalid or truncated percounter task timing");
         uint32_t registration = 0;
-        const auto emit_task = [&](const PercounterTaskTiming &task, const PercounterL2TaskTiming *l2) {
+        const auto emit_task = [&](const PercounterTaskTiming &task, const PercounterL2TaskTiming *l2,
+                                   bool prebound = false) {
             ++registration;
             const uint64_t finish = task.scheduler_finish(layout.profiling_level);
             if (task.dispatch == 0 || task.start < task.dispatch || finish < task.start)
@@ -278,7 +280,8 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             if (task.kernel_end < task.start || task.kernel_end > finish)
                 throw std::runtime_error("invalid percounter kernel return timestamp");
             emit_task_event(
-                worker, {task.kernel_end, task.entry, task.start, PercounterTaskEventKind::KernelEnd}, &task, l2
+                worker, {task.kernel_end, task.entry, task.start, PercounterTaskEventKind::KernelEnd}, &task, l2,
+                SIZE_MAX, nullptr, prebound
             );
             // A named HWTS wait is the sole input check. Its exact interval
             // is already present in the row, including a late MIX acquire.
@@ -303,7 +306,7 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             if (uint64_t{header.task_committed} * sizeof(PercounterWindowTiming) > layout.task_record_stride)
                 throw std::runtime_error("invalid window L2 timing count");
             for (const auto &t : read_records<PercounterWindowTiming>(owner, task_offset, header.task_committed)) {
-                emit_task(t.row.timing, &t.row);
+                emit_task(t.row.timing, &t.row, CALENDAR_PREISSUE_MIX && t.bind_begin != 0);
                 if (t.bind_begin == 0) continue;
                 const auto key = t.row.timing.entry;
                 emit_task_event(worker, {t.bind_begin, key, t.bind_end, PercounterTaskEventKind::HandoffLoadBinding});

@@ -1,5 +1,33 @@
 # A5 与 A6 日历调度对比
 
+## Lowlat 恢复屏障前的预绑定
+
+**蓝区已恢复 1,018 行预绑定资格。** 上轮的提前发送组 E 在 38 个共同位置比 W 平均快 12 ns，整图 AICore L0 多 6.470 µs。此次保持 E 的同步位置和等待机制，测量恢复预绑定后的整图变化。[黄区执行与回填](README.md) · [同卡对照脚本](../../../tests/support/a6_calendar/prebind_compare.py)
+
+| 组 | 投影交接方式 | 静态可预绑定行数 | 本轮共同位置均值 / P95 | 本轮 AICore L0 | 本轮 Device L0 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| W | 冻结的 HSCB + WaitSpr | 8,913 | 待测 | — | — |
+| E | 冻结的 HWTS 提前发送 | 7,895 | 待测 | — | — |
+| E2 | HWTS 提前发送，恢复发送行预绑定 | 8,913 | 待测 | — | — |
+
+### 实现
+
+```text
+Host 遇到接收屏障的行 → 截断预绑定窗口，接收行单独等待
+  → 前一行满足原有预绑定条件时，可作为窗口里的最后一次调用
+  → 最后一次调用返回 → 输出可见 → 发布所需完成计数
+  → 若下一行接收 MIX 屏障，发出本核提前信号并保存已发送状态
+  → 接收行消费该状态，只等放行一次 → 检查其他输入 → 启动后继
+```
+
+[Host 排表](../../../src/a5/runtime/host_build_graph/host/calendar_template.cpp#L470-L493)沿用原来的依赖和窗口准入条件，接收行阻止窗口跨过屏障。A6 的 L、P、E 三种实验模式都恢复发送行资格。只有 E 在上一行提前发送。[预绑定路径](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1375-L1394)和[普通路径](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2161-L2193)共用提前发送函数。窗口结束时[把已发送状态交给下一行](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1686-L1706)，普通窗口和末行沿用原流程。
+
+### 证据和判断标准
+
+- 蓝区用同一份 [Lowlat 任务表](../../../tests/support/a6_calendar/lowlat_1card/schedule.csv)生成 W、L、P、E 排表。按核号和核内序号核对全部 30,171 行，恢复的 1,018 行恰好是此前失去资格的 1,018 行，全部在 Vector 核上。其中 608 行属于 O-A，另 410 行来自其他任务。E2 和 E 同样有 38 对屏障，另 5 对保留 HSCB。核内顺序、绑定标识和等待数不变。
+- [L2 导出](../../../src/a5/runtime/host_build_graph/host/profiling.cpp#L302-L317)用实际窗口绑定记录标记 `window_prebound`。[分析脚本](../../../tests/support/a6_calendar/hwts_evidence.py)将其与同一任务、块、核上的提前发送事件对应，单列 O-A 命中数。静态资格、L2 实际命中和 L0 耗时分开报告。L2 不增加一类设备侧打点。
+- 使用原 W 和 E 二进制，重新同卡测量。三组各采 3 轮 L2，确认核内顺序相同，E/E2 每次提前信号与下一行等待对应，屏障位置及 HSCB 目标一致。随后按正反顺序各采 10 轮正式 L0。**E2−E** 判断恢复预绑定的净收益，**E2−W** 判断能否超过 WaitSpr。若两次方向不同，保留分批数据。
+
 ## Lowlat HWTS 提前同步
 
 **12 月 18 日回执。提前发信号使 HWTS 在 38 个共同位置的交接均值从 929 ns 降至 279 ns。当前 HSCB + WaitSpr 已经是 291 ns，HWTS 平均只再省 12 ns，整图 AICore L0 反而多 6.470 µs（+0.09%）。** 当前 Lowlat 保留 W 作为性能基准。E 验证了提前发送的价值，本批未观察到它相对 W 的整图提速。
@@ -54,10 +82,10 @@ L0 先 W→L→P→E，再 E→P→L→W，每组每次预热 1 轮、正式 10 
 ### 为什么交接略快，整图仍未提速
 
 1. **同步范围扩大。** 每次 O-A 只有 16 个 MIX 块（32 个执行成员），O-B 有 20 个接收成员。W 只要求直接消费者等计数。E 的 38 次屏障覆盖每个核，合计 4,104 个核次，其中 760 个对应 O-B，其余 3,344 个对应其他任务行。交接指标只观察第一个 O-B 启动，其他核的放行和后续执行不会完整反映在这项指标里。
-2. **相同落核仍可能走不同的调用路径。** 蓝区用[同一张任务表](../../../tests/support/a6_calendar/lowlat_1card/schedule.csv)重建 W/E 静态日历，按核号和核内行号比对 30,171 个执行成员，任务号和块号一致。[Host 排表](../../../src/a5/runtime/host_build_graph/host/calendar_template.cpp#L470-L494)让屏障前一行和接收行都走普通执行路径，避免[提前发送](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2149-L2182)或等待被预绑定窗口跳过。按 `percounter_window_row` 判定，允许走[预绑定调用路径](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1665-L1690)的行从 8,913 降至 7,895。这类行减少了 11.4%。减少的 1,018 行全是屏障前的 Vector 行，其中 608 行是 O-A（38 × 16），另 410 行属于其他任务。O-A 启动前多出的准备工作落在交接计时起点之前。这是静态资格变化，现有回执没有给出实际命中次数和耗时。
+2. **相同落核仍可能走不同的调用路径。** 蓝区用[同一张任务表](../../../tests/support/a6_calendar/lowlat_1card/schedule.csv)重建 W/E 静态日历，按核号和核内行号比对 30,171 个执行成员，任务号和块号一致。[原 E 组 Host 排表](https://github.com/HaoZhang1024/simpler-a6/blob/e1b47330caedb6f0aed28ffa359f7b5c61ab4d52/src/a5/runtime/host_build_graph/host/calendar_template.cpp#L470-L494)让屏障前一行和接收行都走普通执行路径，避免[提前发送](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L2149-L2182)或等待被预绑定窗口跳过。按 `percounter_window_row` 判定，允许走[预绑定调用路径](../../../src/a5/runtime/host_build_graph/aicore/calendar_loop.h#L1665-L1690)的行从 8,913 降至 7,895。这类行减少了 11.4%。减少的 1,018 行全是屏障前的 Vector 行，其中 608 行是 O-A（38 × 16），另 410 行属于其他任务。O-A 启动前多出的准备工作落在交接计时起点之前。这是静态资格变化，现有回执没有给出实际命中次数和耗时。
 3. **L2 采集影响需单列。** E 每轮额外记录 4,104 次提前发送，四组的事件构成不同。E 对 W 的整图 L2 多 90.679 µs，远高于独立采集的 L0 差值。判断实际整图性能用 L0。现有结果不足以把 6.470 µs 全部分配给屏障指令、预绑定变化或尾部等待。
 
-下一步若继续归因，优先在 W 上只取消同一批行的预绑定资格，保留原 HSCB 计数、落核和执行顺序。先对比原 W，量出调用路径变化的代价，再与 E 对比同步范围和时机。此项为分析建议，尚未安排上卡。
+12 月 18 日后续选择直接恢复屏障发送行的预绑定，使用原 E 作为对照。见[恢复预绑定的实现与验证](#lowlat-恢复屏障前的预绑定)。
 
 ## 12 月 16 日 · A6 通用 WaitSpr 八例实测
 

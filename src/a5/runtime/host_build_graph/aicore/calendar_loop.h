@@ -1118,6 +1118,15 @@ inline __aicore__ void percounter_observe_calendar_range(__gm__ void *begin, __g
     percounter_memory_barrier();
 }
 
+// Both dispatch paths issue the next MIX arrival after the output fence
+// and any required DONE. The next ordinary row consumes it exactly once.
+template <bool CompactL2>
+static inline __aicore__ void percounter_preissue_mix(const LaneConfig &cfg, uint64_t entry) {
+    const auto begin = percounter_l2_begin<CompactL2>(cfg);
+    percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+    percounter_l2_interval<CompactL2>(cfg, PercounterTaskEventKind::HandoffSignalBarrier, entry, begin);
+}
+
 #if defined(__CCE_AICORE__)
 // Each phase's bindings are immutable once START or its Graph entry gate admits it.
 // The block context becomes live at each call.
@@ -1251,7 +1260,7 @@ template <bool Trace = false, typename Stage = std::nullptr_t>
 static inline __aicore__ bool percounter_issue_window(
     const LaneConfig &cfg, const CalendarLocalCall *calls, uint32_t count, bool last, CalendarBarrierKind signaled,
     const uint64_t *entries = nullptr, uint32_t row_index = 0, uint32_t first_sequence = 1, uint32_t sequence_base = 0,
-    Stage stage = nullptr
+    Stage stage = nullptr, bool preissue_mix = false
 ) {
 #if defined(__DAV_CUBE__)
     constexpr bool cube = true;
@@ -1377,6 +1386,9 @@ static inline __aicore__ bool percounter_issue_window(
                 percounter_ssbuf_store_field(&cfg.ssbuf->cube_progress, first_sequence + i);
             if constexpr (Trace)
                 cfg.profile_completion_event = (get_sys_cnt_aicore() << 2) | 2U | uint64_t{local.done != 0};
+            if constexpr (CALENDAR_PREISSUE_MIX) {
+                if (preissue_mix && i + 1 == count) percounter_preissue_mix<Trace>(cfg, task_entry);
+            }
             if (exit == CalendarBarrierKind::None) return;
             if (cube || exit != CalendarBarrierKind::Mix) {
                 percounter_signal_calendar_barrier(exit);
@@ -1438,7 +1450,7 @@ static inline __aicore__ bool percounter_execute_call_window(
     bool last, CalendarBarrierKind signaled, uint64_t prefetched_entry, bool arguments_prefetched,
     CalendarSyncState &boundaries, uint32_t row_index, uint32_t first_sequence, uint32_t sequence_base,
     uint32_t remaining, CalendarBatch<Trace> &batch, CalendarBatch<Trace> &later, uint32_t &staged,
-    uint32_t &early_count
+    uint32_t &early_count, bool preissue_mix
 ) {
     auto *calls = batch.calls;
     auto *entries = batch.entries;
@@ -1493,7 +1505,7 @@ static inline __aicore__ bool percounter_execute_call_window(
         }
     };
     return percounter_issue_window<Trace>(
-        cfg, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base, stage
+        cfg, calls, count, last, signaled, entries, row_index, first_sequence, sequence_base, stage, preissue_mix
     );
 }
 #endif
@@ -1673,11 +1685,13 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                                                  );
                 early_count = 0;
                 if (count != 0) {
+                    const bool preissue_mix = CALENDAR_PREISSUE_MIX && cfg.barrier_count && count < row_count - i &&
+                                              (row[count].flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0;
                     if (!percounter_execute_call_window<compact_l2, stage_next>(
                             cfg, dispatch_base, row, count, !PlainCalls || i + count == lane.business_end,
                             signaled_entry, successor_prefetched_entry, successor_arguments_prefetched, boundaries, i,
                             sequence_base + i - phase_begin + 1, sequence_base, row_count - i, batches[selected],
-                            batches[stage_next ? selected ^ 1U : 0U], staged, early_count
+                            batches[stage_next ? selected ^ 1U : 0U], staged, early_count, preissue_mix
                         ))
                         return false;
                     if constexpr (stage_next) {
@@ -1685,7 +1699,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                     }
                     // The window has acquired the prior release and fenced its last output.
                     if (issue_sync) boundaries.issue(cfg);
-                    signaled_entry = CalendarBarrierKind::None;
+                    signaled_entry = preissue_mix ? CalendarBarrierKind::Mix : CalendarBarrierKind::None;
                     successor_prefetched_entry = 0;
                     successor_arguments_prefetched = false;
                     i += count - 1;
@@ -2173,12 +2187,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 publish_completion(true);
                 credited = true;
                 if (preissue_mix) {
-                    const auto begin = percounter_l2_begin<compact_l2>(cfg);
                     signaled_entry = CalendarBarrierKind::Mix;
-                    percounter_signal_calendar_barrier(signaled_entry);
-                    percounter_l2_interval<compact_l2>(
-                        cfg, PercounterTaskEventKind::HandoffSignalBarrier, entry, begin
-                    );
+                    percounter_preissue_mix<compact_l2>(cfg, entry);
                 }
                 // Keep the L2 stores out of the interval from kernel return
                 // to the hardware signal. The ordinary tail acquires it below.
