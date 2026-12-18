@@ -580,7 +580,7 @@ inline __aicore__ void percounter_signal_calendar_barrier(CalendarBarrierKind ki
 #if defined(__CCE_AICORE__)
 #if defined(SIMPLER_PLATFORM_A6)
     // The scalar SyncAll path is the control for the pipelined MIX handoff.
-    if constexpr (!CALENDAR_PIPE_MIX) {
+    if constexpr (!CALENDAR_PIPE_MIX && !CALENDAR_FULL_HWTS) {
         pipe_barrier(PIPE_ALL);
 #if defined(__DAV_CUBE__)
         wait_intra_block(PIPE_S, CALENDAR_VECTOR_TO_CUBE);
@@ -619,7 +619,7 @@ inline __aicore__ void percounter_signal_calendar_barrier(CalendarBarrierKind ki
 inline __aicore__ void percounter_wait_calendar_barrier(CalendarBarrierKind kind) {
 #if defined(__CCE_AICORE__)
 #if defined(SIMPLER_PLATFORM_A6)
-    if constexpr (!CALENDAR_PIPE_MIX) {
+    if constexpr (!CALENDAR_PIPE_MIX && !CALENDAR_FULL_HWTS) {
 #if defined(__DAV_CUBE__)
         wait_flag_dev(PIPE_S, CALENDAR_CUBE_BARRIER);
         set_intra_block(PIPE_S, CALENDAR_CUBE_TO_VECTOR);
@@ -2314,8 +2314,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (!bound) return false;
         }
 #if !defined(__CPU_SIM)
-        if (!CALENDAR_USE_HSCB && signaled_entry == CalendarBarrierKind::None && cfg.barrier_count != 0 &&
-            !task_timing && !args_dump && has_successor) {
+        if ((!CALENDAR_USE_HSCB || CALENDAR_FULL_HWTS) && signaled_entry == CalendarBarrierKind::None &&
+            cfg.barrier_count != 0 && !task_timing && !args_dump && has_successor) {
             const auto *next = row + 1;
             const bool inspect_entry = call_prepared ? (next_metadata.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 :
                                        PlainCalls    ? (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0 :

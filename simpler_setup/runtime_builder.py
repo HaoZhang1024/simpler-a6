@@ -34,6 +34,8 @@ A6_COMPLETION_BACKENDS = (
     "hscb-hwts-entry",
     "hscb-hwts-pipe",
     "hscb-hwts-early",
+    "hscb-direct",
+    "hscb-direct-hwts",
 )
 _DEFAULT_PROFILING_CONFIG = {
     "SIMPLER_DFX": "1",

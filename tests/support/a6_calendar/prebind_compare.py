@@ -74,7 +74,7 @@ def prepare(root, base):
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 if label == "E2":
                     print("Building E2", flush=True)
-                    staged = hwts.prepare_arm(src, source[arm], Path(tmp), arm)
+                    staged = hwts.prepare_runtime(src, source[arm], Path(tmp), hwts.MODES[arm])
                 else:
                     # Only the package checkout changes. Keep the binary build receipt intact.
                     staged = Path(tmp) / "prepared"

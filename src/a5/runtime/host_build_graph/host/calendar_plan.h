@@ -52,14 +52,18 @@ struct CalendarPlan {
     std::shared_ptr<const range_calendar_detail::PreparedOrdinaryCalendar> prepared;
 };
 
+inline constexpr uint32_t calendar_full_mix_mask = (1U << PLATFORM_CORES_PER_BLOCKDIM) - 1U;
+
 inline CalendarBarrierKind calendar_barrier_kind(const TaskInput &task, uint32_t clusters) {
-    if (PLATFORM_AIV_CORES_PER_BLOCKDIM != 2 || !task.barrier_resources_available || task.has_predicate)
+    if ((PLATFORM_AIV_CORES_PER_BLOCKDIM != 2 && !CALENDAR_FULL_HWTS) || !task.barrier_resources_available ||
+        task.has_predicate)
         return CalendarBarrierKind::None;
     if (task.is_mix)
-        return task.active_mask == 7 && task.block_num == static_cast<int32_t>(clusters) ? CalendarBarrierKind::Mix :
-                                                                                           CalendarBarrierKind::None;
+        return task.active_mask == calendar_full_mix_mask && task.block_num == static_cast<int32_t>(clusters) ?
+                   CalendarBarrierKind::Mix :
+                   CalendarBarrierKind::None;
     if (task.active_mask == 1 && task.block_num == static_cast<int32_t>(clusters)) return CalendarBarrierKind::Cube;
-    if (task.active_mask == 2 && task.block_num == static_cast<int32_t>(2 * clusters))
+    if (task.active_mask == 2 && task.block_num == static_cast<int32_t>(PLATFORM_AIV_CORES_PER_BLOCKDIM * clusters))
         return CalendarBarrierKind::Vector;
     return CalendarBarrierKind::None;
 }
@@ -69,7 +73,7 @@ namespace calendar_detail {
 constexpr uint32_t lane_count = PLATFORM_CORES_PER_BLOCKDIM;
 constexpr uint32_t vector_lanes = PLATFORM_AIV_CORES_PER_BLOCKDIM;
 constexpr uint32_t mask_count = 1U << lane_count;
-constexpr uint32_t full_mix_mask = mask_count - 1;
+constexpr uint32_t full_mix_mask = calendar_full_mix_mask;
 static_assert(vector_lanes == 1 || vector_lanes == 2);
 
 struct TaskShape {

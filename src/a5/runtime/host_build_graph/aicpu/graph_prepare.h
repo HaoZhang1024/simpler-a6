@@ -103,7 +103,7 @@ inline bool validate_calendar_barrier_table_partition(
         reinterpret_cast<const CalendarBarrierKind *>(reinterpret_cast<const uint8_t *>(&calendar) + barrier_offset);
     cache_invalidate_range(kinds + lo, static_cast<size_t>(hi - lo) * sizeof(*kinds));
     for (uint32_t i = lo; i < hi; ++i) {
-        if (CALENDAR_USE_HSCB && kinds[i] != CalendarBarrierKind::Mix) return false;
+        if (CALENDAR_USE_HSCB && !CALENDAR_FULL_HWTS && kinds[i] != CalendarBarrierKind::Mix) return false;
         const auto raw_kind = static_cast<uint32_t>(kinds[i]);
         if (raw_kind < static_cast<uint32_t>(CalendarBarrierKind::Cube) ||
             raw_kind > static_cast<uint32_t>(CalendarBarrierKind::VectorToMix))

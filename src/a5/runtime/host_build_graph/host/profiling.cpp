@@ -306,7 +306,7 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
             if (uint64_t{header.task_committed} * sizeof(PercounterWindowTiming) > layout.task_record_stride)
                 throw std::runtime_error("invalid window L2 timing count");
             for (const auto &t : read_records<PercounterWindowTiming>(owner, task_offset, header.task_committed)) {
-                emit_task(t.row.timing, &t.row, CALENDAR_PREISSUE_MIX && t.bind_begin != 0);
+                emit_task(t.row.timing, &t.row, (CALENDAR_PREISSUE_MIX || CALENDAR_DIRECT_HSCB) && t.bind_begin != 0);
                 if (t.bind_begin == 0) continue;
                 const auto key = t.row.timing.entry;
                 emit_task_event(worker, {t.bind_begin, key, t.bind_end, PercounterTaskEventKind::HandoffLoadBinding});

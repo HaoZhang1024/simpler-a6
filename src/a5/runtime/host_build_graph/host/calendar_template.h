@@ -53,7 +53,7 @@ struct RangeCalendarTemplate {
         int32_t collect_cube{-1};
     };
     std::vector<PartialWave> partial;
-    std::vector<uint32_t> collect_mask;
+    std::vector<uint64_t> collect_mask;
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;

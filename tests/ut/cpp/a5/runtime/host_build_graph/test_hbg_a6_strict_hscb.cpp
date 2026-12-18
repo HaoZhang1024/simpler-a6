@@ -23,7 +23,7 @@ struct StrictBinding : testing::Test {
     static constexpr uint32_t clusters = 54;
     struct Tables {
         PercounterControl control{};
-        std::array<PercounterCounter, 16> counters{};
+        std::array<PercounterCounter, CALENDAR_HSCB_GROUP_LIMIT + 8> counters{};
     } tables;
     RangeCalendarImage image;
     std::vector<bool> synchronous;
@@ -32,6 +32,8 @@ struct StrictBinding : testing::Test {
         std::vector<CalendarPhase> phases;
         ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
         ASSERT_EQ(phases.size(), 1U);
+        for (auto &task : phases[0].tasks)
+            task.barrier_resources_available = CALENDAR_FULL_HWTS;
         auto plan = std::make_shared<CalendarPlan>();
         ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
         ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
@@ -115,6 +117,17 @@ TEST_F(StrictBinding, RejectsUncertifiedKernelBeforeLaunch) {
     EXPECT_FALSE(bind());
 }
 
+TEST_F(StrictBinding, BindsEveryIndependentChainWithinBudget) {
+    std::vector<TaskInput> tasks(CALENDAR_HSCB_GROUP_LIMIT);
+    for (auto &t : tasks)
+        t.active_mask = 1;
+    ASSERT_NO_FATAL_FAILURE(make(tasks));
+    ASSERT_TRUE(bind());
+    EXPECT_EQ(tables.control.hscb_group_count, CALENDAR_HSCB_GROUP_LIMIT);
+    EXPECT_EQ(tables.counters.back().hscb_group_plus_one, 0U);
+    EXPECT_EQ(tables.counters[tasks.size() - 1].hscb_group_plus_one, tasks.size());
+}
+
 TEST_F(StrictBinding, RejectsMoreIndependentChainsThanHardwareBudget) {
     std::vector<TaskInput> tasks(CALENDAR_HSCB_GROUP_LIMIT + 1);
     for (auto &t : tasks)
@@ -143,7 +156,15 @@ TEST_F(StrictBinding, ValidatesFullWaveCreditsAndFinalWatermark) {
     ASSERT_NO_FATAL_FAILURE(make(tasks));
     ASSERT_TRUE(bind());
     EXPECT_EQ(tables.control.hscb_group_count, 1U);
-    EXPECT_EQ(tables.counters[5].completion_notify_target, 434U);
+    EXPECT_EQ(image.barrier_count, CALENDAR_FULL_HWTS ? 5U : 0U);
+    if constexpr (CALENDAR_FULL_HWTS) {
+        EXPECT_EQ(image.waits.size(), 1U);
+        for (int i = 0; i < 5; ++i)
+            EXPECT_EQ(tables.counters[i].hscb_group_plus_one, 0U);
+        EXPECT_EQ(tables.counters[5].completion_notify_target, 108U);
+    } else {
+        EXPECT_EQ(tables.counters[5].completion_notify_target, 434U);
+    }
     for (const auto &p : image.waits)
         EXPECT_EQ(image.load<CalendarWait>(p.offset).target >> 32, 1U);
 }

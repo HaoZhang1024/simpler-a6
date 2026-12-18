@@ -254,7 +254,7 @@ bool emit_template(
     result.rows = plan.rows;
     result.joins = plan.joins;
     auto &schedule = result.barrier_schedule;
-    if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2) {
+    if constexpr (PLATFORM_AIV_CORES_PER_BLOCKDIM == 2 || CALENDAR_DIRECT_HSCB) {
         if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
     } else {
         // A6 uses the local MIX joins and the planned completion waits.
@@ -427,7 +427,7 @@ bool emit_template(
                     if (!(flags & CALENDAR_ROW_AUX)) return false;
                     mix_delta |= CALENDAR_ROW_COLLECT;
                     const auto cluster = calendar_detail::worker_cluster(clusters, worker);
-                    if (lane == 1 && (result.collect_mask[task] & (1u << cluster)))
+                    if (lane == 1 && (result.collect_mask[task] & (uint64_t{1} << cluster)))
                         mix_delta |= CALENDAR_ROW_LOCAL_CUBE;
                 }
             }

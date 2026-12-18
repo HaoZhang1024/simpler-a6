@@ -167,7 +167,7 @@ bool build_range_calendar(
 
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     const bool has_graph = graphs.invocation_count != 0;
-    if constexpr (CALENDAR_HWTS_MIX) {
+    if constexpr (CALENDAR_HWTS_MIX || CALENDAR_DIRECT_HSCB) {
         if (has_graph || inputs.size() != 1 || inputs.front().sample || pmu_outer_tasks != nullptr) return false;
     }
     if (inputs.size() > CALENDAR_COUNT_MASK - workers || (!has_graph && inputs.size() > 1)) return false;

@@ -96,10 +96,9 @@ def frozen(base):
     return src, original
 
 
-def prepare_arm(src, original, folder, arm):
+def prepare_runtime(src, original, folder, mode):
     from simpler_setup.a6_calendar_manifest import verified_build  # noqa: PLC0415
 
-    mode = MODES[arm]
     runtime = build_calendar_runtime(mode)
     receipt = verified_build(REPO, runtime, mode)
     core, header = poll.compile_core(folder / "work", "C", backend=mode)
@@ -136,7 +135,7 @@ def prepare(root, base):
         if not target.exists():
             print(f"Building {arm} {mode}", flush=True)
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                dest = prepare_arm(src, original, Path(tmp), arm)
+                dest = prepare_runtime(src, original, Path(tmp), mode)
                 target.parent.mkdir(exist_ok=True)
                 dest.rename(target)
         data = lowlat.verify(target, mode)

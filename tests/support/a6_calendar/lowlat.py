@@ -48,7 +48,16 @@ OPERATIONS = {
 COMM_BLOCKS = ((), (40, 60), (7,), (8,), (8,), (64,), (1,), (1,), (1,))
 PASSES = {"normal": (0, 10), "l2": (2, 3), "drop": (0, 1)}
 WARMUP = {"normal": 1, "l2": 0, "drop": 0}
-BACKENDS = ("cntnotify", "hscb", "hscb-mixed-waitspr", "hscb-hwts-entry", "hscb-hwts-pipe", "hscb-hwts-early")
+BACKENDS = (
+    "cntnotify",
+    "hscb",
+    "hscb-mixed-waitspr",
+    "hscb-hwts-entry",
+    "hscb-hwts-pipe",
+    "hscb-hwts-early",
+    "hscb-direct",
+    "hscb-direct-hwts",
+)
 
 
 class Row(NamedTuple):
@@ -258,7 +267,8 @@ def hscb_waits(events, members, backend):
             if member not in members.get(task, ()) or not 0 <= event["group"] < groups or event["threshold"] <= 0:
                 raise ValueError("Invalid HSCB wait evidence")
             waits[task].append((event["worker_id"], event["block_index"], event["group"], event["threshold"]))
-    if not waits or not 0 < groups <= 8:
+    limit = 32 if backend in ("hscb-direct", "hscb-direct-hwts") else 8
+    if not waits or not 0 < groups <= limit:
         raise ValueError("No corroborated HSCB waits in this calendar")
     if any(not 0 <= t["group"] < groups or not 0 < t["target"] <= t["observed"] for t in terminal):
         raise ValueError("Invalid HSCB terminal watermark")

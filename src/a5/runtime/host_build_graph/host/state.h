@@ -356,7 +356,7 @@ inline int publish_calendar_state(
             input.sync_start = slot.task_attrs.requires_sync_start();
             input.has_predicate = slot.task_attrs.has_predicate();
             input.may_defer = slot.may_defer;
-            input.barrier_resources_available = PLATFORM_AIV_CORES_PER_BLOCKDIM == 2;
+            input.barrier_resources_available = PLATFORM_AIV_CORES_PER_BLOCKDIM == 2 || CALENDAR_FULL_HWTS;
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -924,7 +924,25 @@ inline int publish_calendar_state(
                 control->hscb_group_count
             );
         }
-        if constexpr (CALENDAR_STRICT_HSCB) {
+        if constexpr (CALENDAR_DIRECT_HSCB) {
+            if (log_cache_events) {
+                std::array<uint32_t, 6> kinds{};
+                for (uint32_t i = 0; i < calendar_header.barrier_count; ++i) {
+                    const auto kind = calendar.load<CalendarBarrierKind>(
+                        calendar_header.barrier_kinds_offset + i * sizeof(CalendarBarrierKind)
+                    );
+                    if (kind == CalendarBarrierKind::None || static_cast<uint32_t>(kind) >= kinds.size())
+                        return PTO_RUNTIME_ERR_INTERNAL;
+                    ++kinds[static_cast<uint32_t>(kind)];
+                }
+                LOG_INFO(
+                    "A6 direct calendar: mode=%" PRIu64
+                    " barriers=%u groups=%u slots=%u cube=%u vector=%u mix=%u bridges=%u",
+                    CALENDAR_COUNTER_MODE, calendar_header.barrier_count, control->hscb_group_count,
+                    calendar_header.notify_slots_count, kinds[1], kinds[2], kinds[3], kinds[4] + kinds[5]
+                );
+            }
+        } else if constexpr (CALENDAR_STRICT_HSCB) {
             LOG_INFO(
                 "A6 WaitSpr: groups=%u slots=%u task_gm=0 task_cntnotify=0", control->hscb_group_count,
                 calendar_header.notify_slots_count

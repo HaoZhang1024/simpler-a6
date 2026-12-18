@@ -152,7 +152,7 @@ std::optional<std::vector<size_t>> order_calendar_cuts(
             parents[cuts + existing[i]].push_back(cuts + existing[i - 1]);
     }
     for (uint32_t worker = 0; worker < table.worker_count; ++worker) {
-        const uint32_t lane = worker < clusters ? 0U : 1U + (worker - clusters) % 2U;
+        const uint32_t lane = calendar_detail::worker_lane(clusters, worker);
         size_t previous = count;
         for (uint32_t i = table.indexes[worker]; i < table.indexes[worker + 1]; ++i) {
             const auto &row = table.rows[i];
@@ -533,7 +533,9 @@ void plan_calendar_entry_barriers(
     }
     for (size_t task = 0; task < task_count; ++task) {
         const auto &inputs = phase.fanins[task];
-        if (kinds[task] != CalendarBarrierKind::Mix || join_roles[task] != 7 || inputs.empty()) continue;
+        if (kinds[task] != CalendarBarrierKind::Mix || join_roles[task] != calendar_detail::full_mix_mask ||
+            inputs.empty())
+            continue;
         const int32_t producer = inputs.size() == 1 ? inputs.front() : covered[task];
         if (producer < 0 || static_cast<size_t>(producer) >= task ||
             (kinds[producer] != CalendarBarrierKind::Cube && kinds[producer] != CalendarBarrierKind::Vector) ||
@@ -651,7 +653,7 @@ void plan_vector_collect(
     const CalendarPhase &phase, RangeCalendarTemplate &table, const WorkerRows &blocks,
     const std::vector<std::vector<uint32_t>> &sinks, const std::vector<CalendarBarrierKind> &schedule, uint32_t clusters
 ) {
-    if (clusters > 32 || phase.invocation >= 0 || table.partial.empty() || table.entry_kinds.empty()) return;
+    if (clusters > 64 || phase.invocation >= 0 || table.partial.empty() || table.entry_kinds.empty()) return;
     const auto &tasks = phase.tasks;
     const auto id = [&](uint32_t i) {
         return static_cast<uint32_t>(percounter_order_task_id(table.rows[i].entry));
@@ -686,7 +688,7 @@ void plan_vector_collect(
     }
     // A Cube can only return to a Vector cut it has already observed.
     // No member may have to execute a later kernel to complete that cut.
-    std::vector<uint32_t> masks(tasks.size());
+    std::vector<uint64_t> masks(tasks.size());
     for (uint32_t c = 0; c < tasks.size(); ++c) {
         const auto &cube = tasks[c];
         if (cube.active_mask != 1 || cube.sync_start || cube.fanin_count != 1 || sinks[c].size() != 1 ||
@@ -708,13 +710,14 @@ void plan_vector_collect(
             continue;
         // Each sending Cube waits for this very cut. It has no other
         // outstanding dependency and must next rejoin the same full MIX.
-        uint32_t following = UINT32_MAX, mask = 0;
+        uint32_t following = UINT32_MAX;
+        uint64_t mask = 0;
         bool valid = true;
         for (auto [w, i] : blocks[c]) {
             const auto &r = table.partial[i];
-            if (w >= clusters || (mask & (1u << w)) || r.entry != prior || r.relay_source != src || !r.relay_token ||
-                table.rows[i].local_join != CALENDAR_NO_JOIN || r.exit >= 0 || i + 1 == table.indexes[w + 1] ||
-                table.partial[i + 1].prefix >= 0) {
+            if (w >= clusters || (mask & (uint64_t{1} << w)) || r.entry != prior || r.relay_source != src ||
+                !r.relay_token || table.rows[i].local_join != CALENDAR_NO_JOIN || r.exit >= 0 ||
+                i + 1 == table.indexes[w + 1] || table.partial[i + 1].prefix >= 0) {
                 valid = false;
                 break;
             }
@@ -725,7 +728,7 @@ void plan_vector_collect(
                 valid = false;
                 break;
             }
-            mask |= 1u << w;
+            mask |= uint64_t{1} << w;
         }
         if (!valid || !mask) continue;
         uint32_t next_worker = clusters;
@@ -765,8 +768,8 @@ void try_join_vector_fork(
     const auto task_at = [&](uint32_t i) {
         return static_cast<uint32_t>(percounter_order_task_id(table.rows[i].entry));
     };
-    if (!can_pair(full) || phase.tasks[full].active_mask != 7 || blocks[full].size() != workers ||
-        table.entry_kinds[full] != CalendarBarrierKind::Mix)
+    if (!can_pair(full) || phase.tasks[full].active_mask != calendar_detail::full_mix_mask ||
+        blocks[full].size() != workers || table.entry_kinds[full] != CalendarBarrierKind::Mix)
         return;
     auto &part = table.partial;
     const auto pos = bounds[blocks[full].front().second].before;
@@ -792,7 +795,7 @@ void try_join_vector_fork(
         fork_source = part[i].entry;
         reader_row[c] = i + 1;
         if (std::find(producers.begin(), producers.end(), t) == producers.end()) producers.push_back(t);
-        if (task.active_mask == 7) {
+        if (task.active_mask == calendar_detail::full_mix_mask) {
             if (exit_key == UINT32_MAX) exit_key = t;
             if (task.fanin_ids[0] != part[i].relay_source) return;
             if (reader_row[c] < full_row[c]) {
@@ -801,15 +804,16 @@ void try_join_vector_fork(
                 narrow_mix = next;
             }
         } else if (task.active_mask != 1 || task.fanin_ids[0] != fork_source || reader_row[c] == full_row[c]) return;
-        const auto src = part[task.active_mask == 7 ? i : i + 1].relay_source;
+        const auto src = part[task.active_mask == calendar_detail::full_mix_mask ? i : i + 1].relay_source;
         if (src < 0 || (vector_parent >= 0 && vector_parent != src)) return;
         vector_parent = src;
     }
     if (narrow_mix == UINT32_MAX || exit_key == UINT32_MAX || producers.size() < 3 || !can_pair(narrow_mix) ||
         !can_pair(vector_parent) || phase.tasks[fork_source].active_mask != 2 ||
         phase.tasks[narrow_mix].block_num >= static_cast<int32_t>(clusters) ||
-        phase.tasks[narrow_mix].active_mask != 7 || phase.tasks[vector_parent].active_mask != 2 ||
-        phase.tasks[vector_parent].fanin_count != 1 || phase.tasks[vector_parent].fanin_ids[0] != fork_source)
+        phase.tasks[narrow_mix].active_mask != calendar_detail::full_mix_mask ||
+        phase.tasks[vector_parent].active_mask != 2 || phase.tasks[vector_parent].fanin_count != 1 ||
+        phase.tasks[vector_parent].fanin_ids[0] != fork_source)
         return;
 
     // Assign every participant to a producer exit or a passive
@@ -991,7 +995,7 @@ void add_partial_barriers(
                 const auto group = table.rows[i].local_join;
                 if (group == CALENDAR_NO_JOIN || group >= table.joins.size()) return false;
                 const auto &join = table.joins[group];
-                if (!join.arrive[0] || (!join.arrive[1] && !join.arrive[2]) ||
+                if (!join.arrive[0] || (!join.arrive[1] && (calendar_detail::vector_lanes == 1 || !join.arrive[2])) ||
                     (join.leader_lane & CALENDAR_JOIN_RELEASE_ONLY))
                     return false;
             }
@@ -1040,11 +1044,13 @@ void add_partial_barriers(
         passive[f] = tail;
     };
     for (uint32_t f = 0; f < tasks; ++f) {
-        if (sinks[f].size() != 1 || phase.tasks[f].active_mask != 7 || blocks[f].size() != workers ||
-            !table.has_entry(f) || table.entry_kinds[f] != CalendarBarrierKind::Mix || !can_pair(f))
+        if (sinks[f].size() != 1 || phase.tasks[f].active_mask != calendar_detail::full_mix_mask ||
+            blocks[f].size() != workers || !table.has_entry(f) || table.entry_kinds[f] != CalendarBarrierKind::Mix ||
+            !can_pair(f))
             continue;
         const uint32_t g = sinks[f].front();
-        if (phase.tasks[g].active_mask == 7 && !blocks[g].empty() && blocks[g].size() < workers && can_pair(g))
+        if (phase.tasks[g].active_mask == calendar_detail::full_mix_mask && !blocks[g].empty() &&
+            blocks[g].size() < workers && can_pair(g))
             find_companion(f, g);
     }
 
@@ -1065,7 +1071,7 @@ void add_partial_barriers(
         if (start + 1 == table.indexes[worker + 1] || table.partial[start].entry < 0) return false;
         const auto group = id(start + 1);
         if (!table.has_entry(group) || table.entry_kinds[group] != CalendarBarrierKind::Mix ||
-            phase.tasks[group].active_mask != 7 || blocks[group].size() != workers)
+            phase.tasks[group].active_mask != calendar_detail::full_mix_mask || blocks[group].size() != workers)
             return false;
         std::fill(before_mix.begin(), before_mix.end(), 0U);
         for (const auto &[w, i] : blocks[group]) {
@@ -1091,7 +1097,7 @@ void add_partial_barriers(
             if (id(i) == t) continue;
             // No peer arrivals, unrelated input waits or later releases.
             if (table.rows[i].local_join != CALENDAR_NO_JOIN || row.relay_source != ready ||
-                phase.tasks[id(i)].active_mask != 7 || phase.tasks[id(i)].sync_start)
+                phase.tasks[id(i)].active_mask != calendar_detail::full_mix_mask || phase.tasks[id(i)].sync_start)
                 return false;
         }
         return true;
@@ -1124,7 +1130,8 @@ void add_partial_barriers(
             source.active_mask == 2 && std::any_of(sinks[t].begin(), sinks[t].end(), [&](auto id) {
                 const auto &reader = phase.tasks[id];
                 return reader.active_mask == 2 ||
-                       ((reader.active_mask == 1 || (reader.active_mask == 7 && !reader.sync_start)) &&
+                       ((reader.active_mask == 1 ||
+                         (reader.active_mask == calendar_detail::full_mix_mask && !reader.sync_start)) &&
                         phase.fanins[id].size() == 1 && !blocks[id].empty() && covers_local_work(t, id));
             });
         // Every Vector can arrive at the end of a full single wave,
@@ -1164,11 +1171,11 @@ void add_partial_barriers(
                 return true;
             }
             if (table.partial.empty()) return false;
-            if (!target.is_mix || target.active_mask != 7 || target.sync_start ||
+            if (!target.is_mix || target.active_mask != calendar_detail::full_mix_mask || target.sync_start ||
                 target.block_num >= static_cast<int32_t>(clusters))
                 return false;
             const auto parent = ordinary[t].front();
-            if (phase.tasks[parent].active_mask != 7 ||
+            if (phase.tasks[parent].active_mask != calendar_detail::full_mix_mask ||
                 std::any_of(phase.fanins[t].begin(), phase.fanins[t].end(), [&](int32_t id) {
                     return !phase.tasks[id].active_mask && !phase.tasks[id].inline_completed;
                 }))
@@ -1443,16 +1450,18 @@ bool plan_calendar_barriers(
     constexpr int32_t first = -1;
     constexpr int32_t different = -2;
     constexpr int32_t unplaced = -3;
-    constexpr uint32_t any_role = 7;
+    constexpr uint32_t any_role = calendar_detail::full_mix_mask;
     std::vector<int32_t> previous(task_count, unplaced);
-    std::vector<std::array<int32_t, 3>> previous_by_role;
+    std::vector<std::array<int32_t, calendar_detail::lane_count>> previous_by_role;
     std::vector<uint32_t> join_roles;
     std::vector<CalendarBarrierKind> kinds;
     std::vector<bool> eligible;
     std::vector<uint64_t> via;
     std::optional<CalendarWaitChains> chains;
     if (has_candidate) {
-        previous_by_role.resize(task_count, {unplaced, unplaced, unplaced});
+        previous_by_role.resize(task_count);
+        for (auto &prior : previous_by_role)
+            prior.fill(unplaced);
         join_roles.assign(task_count, any_role);
         kinds.reserve(task_count);
         for (const auto &task : phase.tasks)
@@ -1479,7 +1488,7 @@ bool plan_calendar_barriers(
         else if (record != prior) record = different;
     };
     for (uint32_t worker = 0; worker < table.worker_count; ++worker) {
-        const uint32_t role = worker < clusters ? 0U : 1U + (worker - clusters) % 2U;
+        const uint32_t role = calendar_detail::worker_lane(clusters, worker);
         int32_t prior = first;
         for (uint32_t row = table.indexes[worker]; row < table.indexes[worker + 1]; ++row) {
             const auto task = percounter_order_task_id(table.rows[row].entry);
@@ -1496,7 +1505,7 @@ bool plan_calendar_barriers(
                 else {
                     if (join >= table.joins.size()) return false;
                     const auto &arrivals = table.joins[join].arrive;
-                    for (uint32_t lane = 0; lane < 3; ++lane)
+                    for (uint32_t lane = 0; lane < calendar_detail::lane_count; ++lane)
                         if (arrivals[lane] == 0) join_roles[task] &= ~(1U << lane);
                 }
             }
@@ -1518,7 +1527,7 @@ bool plan_calendar_barriers(
             };
             if (covers(previous[task])) covered[task] = previous[task];
             else if (phase.tasks[task].is_mix) {
-                for (uint32_t role = 0; role < 3; ++role) {
+                for (uint32_t role = 0; role < calendar_detail::lane_count; ++role) {
                     if ((join_roles[task] & (1U << role)) == 0) continue;
                     const int32_t producer = previous_by_role[task][role];
                     if (!covers(producer)) continue;
@@ -1565,7 +1574,11 @@ bool plan_calendar_barriers(
                     return prior == first || prior == producer || (prior >= 0 && ordered(producer, prior));
                 }))
                 continue;
-            if (kind == CalendarBarrierKind::Vector && (priors[1] != producer || priors[2] != producer)) continue;
+            if (kind == CalendarBarrierKind::Vector &&
+                !std::all_of(priors.begin() + 1, priors.end(), [producer](int32_t p) {
+                    return p == producer;
+                }))
+                continue;
             if (handoffs.empty()) handoffs.resize(task_count, CalendarBarrierKind::None);
             handoffs[task] =
                 kind == CalendarBarrierKind::Cube ? CalendarBarrierKind::CubeToMix : CalendarBarrierKind::VectorToMix;
@@ -1578,7 +1591,7 @@ bool plan_calendar_barriers(
             };
             std::vector<uint32_t> receiver_counts(task_count);
             for (uint32_t worker = 0; worker < table.worker_count; ++worker) {
-                const uint32_t lane = worker < clusters ? 0U : 1U + (worker - clusters) % 2U;
+                const uint32_t lane = calendar_detail::worker_lane(clusters, worker);
                 const uint32_t begin = table.indexes[worker];
                 const uint32_t end = table.indexes[worker + 1];
                 int32_t next = static_cast<int32_t>(task_count);
@@ -1605,7 +1618,8 @@ bool plan_calendar_barriers(
             for (size_t task = 0; task < task_count; ++task) {
                 const auto kind = handoffs[task];
                 if (kind == CalendarBarrierKind::None) continue;
-                const uint32_t expected = kind == CalendarBarrierKind::CubeToMix ? 2 * clusters : clusters;
+                const uint32_t expected =
+                    kind == CalendarBarrierKind::CubeToMix ? calendar_detail::vector_lanes * clusters : clusters;
                 auto &consumer = consumers[covered[task]];
                 if (receiver_counts[task] != expected || consumer != first) {
                     handoffs[task] = CalendarBarrierKind::None;
@@ -1629,7 +1643,7 @@ bool plan_calendar_barriers(
                 const auto kind = handoffs[consumer];
                 const bool to_cube = kind == CalendarBarrierKind::VectorToMix;
                 auto &pending = to_cube ? pending_to_cube : pending_to_vector;
-                const uint32_t notifications = to_cube ? 2U : 1U;
+                const uint32_t notifications = to_cube ? calendar_detail::vector_lanes : 1U;
                 if (pending + notifications > flag_capacity) {
                     handoffs[consumer] = CalendarBarrierKind::None;
                     continue;
@@ -1695,7 +1709,7 @@ bool plan_calendar_barriers(
     }
 
     for (uint32_t worker = 0; worker < table.worker_count; ++worker) {
-        const uint32_t role = worker < clusters ? 0U : 1U + (worker - clusters) % 2U;
+        const uint32_t role = calendar_detail::worker_lane(clusters, worker);
         for (uint32_t i = table.indexes[worker]; i < table.indexes[worker + 1]; ++i) {
             auto &row = table.rows[i];
             if (row.local_join == CALENDAR_NO_JOIN) continue;
